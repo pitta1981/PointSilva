@@ -47,24 +47,6 @@ signals:
     void selectionComplete(SelectionResult result);
 
 private:
-    // Project world point → screen (y from bottom, VTK display coords).
-    // Returns false (sx=sy=-1) if the point is behind the camera.
-    static void project(double x, double y, double z,
-                        const double mvp[16], int W, int H,
-                        double& sx, double& sy);
-
-    // Conservative AABB test: would any part of this node's bbox project
-    // into the screen region covered by the lasso polygon?
-    // Implemented as an AABB–AABB overlap of the projected bbox with the
-    // polygon's bounding box (fast; no false negatives).
-    static bool bboxMightOverlapLasso(const float* bmin, const float* bmax,
-                                      const double mvp[16], int W, int H,
-                                      const std::vector<std::array<int,2>>& poly);
-
-    // Ray-casting point-in-polygon (screen space, 2D).
-    static bool pip(float px, float py,
-                    const std::vector<std::array<int,2>>& poly);
-
     OocCloud* cloud_;
     bool      running_ = false;
 };
