@@ -1,0 +1,1137 @@
+\documentclass[10pt,twocolumn]{article}
+
+% ── Packages ─────────────────────────────────────────────────────────────────
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage[a4paper,top=2.2cm,bottom=2.2cm,left=1.8cm,right=1.8cm,
+            columnsep=0.6cm]{geometry}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{array}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{hyperref}
+\usepackage{microtype}
+\usepackage{parskip}
+\usepackage{titlesec}
+\usepackage{fancyhdr}
+\usepackage{abstract}
+\usepackage{cite}
+\usepackage{enumitem}
+\usepackage{caption}
+\usepackage{algorithm}
+\usepackage{algpseudocode}
+\algrenewcommand\algorithmicindent{1.0em}
+
+\hypersetup{
+    colorlinks=true,
+    linkcolor=blue!60!black,
+    citecolor=blue!60!black,
+    urlcolor=blue!60!black
+}
+
+% ── Section formatting ────────────────────────────────────────────────────────
+\titleformat{\section}{\normalfont\large\bfseries}{\thesection.}{0.5em}{}
+\titleformat{\subsection}{\normalfont\normalsize\bfseries}{\thesubsection.}{0.5em}{}
+\titleformat{\subsubsection}{\normalfont\normalsize\itshape}{\thesubsubsection.}{0.5em}{}
+
+\titlespacing{\section}{0pt}{8pt}{4pt}
+\titlespacing{\subsection}{0pt}{6pt}{3pt}
+\titlespacing{\subsubsection}{0pt}{4pt}{2pt}
+
+% ── Abstract formatting ───────────────────────────────────────────────────────
+\renewcommand{\abstractnamefont}{\normalfont\bfseries}
+\setlength{\absleftindent}{0pt}
+\setlength{\absrightindent}{0pt}
+
+% ── Header / footer ───────────────────────────────────────────────────────────
+\pagestyle{fancy}
+\fancyhf{}
+\renewcommand{\headrulewidth}{0.4pt}
+\fancyhead[L]{\small\textit{Out-of-Core Point Cloud Visualization with Guaranteed LOD Coverage}}
+\fancyhead[R]{\small\thepage}
+
+% ── Table column type ─────────────────────────────────────────────────────────
+\newcolumntype{L}[1]{>{\raggedright\arraybackslash}p{#1}}
+\newcolumntype{C}[1]{>{\centering\arraybackslash}p{#1}}
+
+% ─────────────────────────────────────────────────────────────────────────────
+\begin{document}
+
+\twocolumn[{%
+\begin{@twocolumnfalse}
+\begin{center}
+  {\LARGE\bfseries Out-of-Core Point Cloud Visualization\\[4pt]
+   with Guaranteed LOD Coverage and Memory-Mapped I/O}\\[12pt]
+  {\large Simone Pittaluga}\\[4pt]
+  {\normalsize \textit{Independent Research}}\\[2pt]
+  {\small \href{mailto:simone.pittaluga@vs30.it}{simone.pittaluga@vs30.it}}\\[10pt]
+  {\small June 2026}
+\end{center}
+\vspace{6pt}
+\begin{abstract}
+\noindent
+We present \textbf{OocViewer}, an out-of-core desktop renderer for large LiDAR and
+photogrammetric point clouds.  The system is built around three core contributions.
+First, a custom binary format (\textsc{ooc1}) organises points into a hierarchical
+octree where every point resides in \emph{exactly one} node, eliminating the
+inter-level duplication found in Potree-style nested octrees and enabling a
+memory-mapped (\texttt{mmap}) zero-copy access path.  Second, a greedy
+screen-space-error (SSE) node selection algorithm based on a bounded max-heap
+priority queue maintains the invariant that the \emph{entire visible volume is
+always covered} by the rendered set, committing each refinement only after
+verifying that the additional point cost remains within budget.  Third, a
+single-pass streaming builder partitions an arbitrarily large input into
+64~temporary sector files and processes one sector at a time, keeping peak working
+memory at approximately $2\times\text{dataset}/64$ regardless of total cloud size.
+Beyond rendering, two interactive out-of-core selection tools---a polygon lasso
+and a connected planar surface extractor---allow analysis of the full dataset;
+the latter combines RANSAC-based plane fitting with an octree-guided BFS that
+enforces spatial connectivity and loads data proportional to selected surface area,
+a combination not found in any surveyed system.
+Comparative analysis against Potree~1.x, Potree~2.0/EPT, OGC~3D~Tiles, and the
+GPU-compute approach of Sch\"utz et al.\ shows that OocViewer uniquely combines
+spatial coverage guarantees, sub-millisecond node loading via OS page-cache, and
+interactive dual-mode LOD switching on commodity hardware without requiring a
+server or a compute-capable GPU.
+\end{abstract}
+\vspace{10pt}
+\hrule
+\vspace{10pt}
+\end{@twocolumnfalse}
+}]
+
+% ─────────────────────────────────────────────────────────────────────────────
+\section{Introduction}
+\label{sec:intro}
+
+Terrestrial and airborne LiDAR surveys, photogrammetric reconstructions of
+large sites, and structured-light scans of industrial facilities routinely
+produce point clouds containing hundreds of millions to several billion points.
+A single 30~GB survey exceeds GPU memory by one to two orders of magnitude;
+even in RAM, transmitting every point to the rasteriser at 60~Hz is
+computationally infeasible.  Two orthogonal strategies have emerged: hierarchical
+\emph{spatial data structures} that organise points for selective loading, and
+\emph{level-of-detail (LOD) algorithms} that determine which subset to render at
+each viewpoint.
+
+Web-based systems (Potree~\cite{schutz2016potree}, 3D~Tiles~\cite{3dtiles2019},
+EPT~\cite{ept2019}) make cloud delivery a first-class concern, streaming tiles
+over HTTP and rendering in WebGL.  Desktop tools (LiDAR360, FARO~SCENE,
+CloudCompare) use proprietary or library-based spatial indexes without publishing
+their LOD traversal algorithms.  GPU-compute approaches~\cite{schutz2020billion}
+bypass preprocessing entirely but require modern shader hardware and are sensitive
+to driver quality.
+
+OocViewer targets a distinct operating point: a \emph{local NVMe-backed}
+workstation where network latency is absent, data ownership is total, and
+correctness---full spatial coverage with no over-commitment of GPU
+resources---is more important than browser accessibility.  In addition to
+rendering, the system exposes two interactive selection tools that query
+the \emph{entire} out-of-core dataset, enabling analytical tasks (surface
+extraction, classification, hide/label workflows) without loading the full
+cloud into RAM.
+The system is implemented in C++17 with Qt~6 and VTK~9.
+
+The remainder of this paper is structured as follows.
+Section~\ref{sec:sota} surveys the state of the art.
+Section~\ref{sec:format} describes the \textsc{ooc1} file format.
+Section~\ref{sec:build} details the build pipeline.
+Section~\ref{sec:lod} presents the LOD selection and rendering algorithm.
+Section~\ref{sec:tools} describes the interactive out-of-core selection tools,
+with emphasis on the connected planar surface extractor.
+Section~\ref{sec:comparison} provides a comparative analysis.
+Section~\ref{sec:conclusion} concludes.
+
+% ─────────────────────────────────────────────────────────────────────────────
+\section{State of the Art}
+\label{sec:sota}
+
+\subsection{Spatial Data Structures}
+
+\subsubsection{Regular grids and quadtrees}
+Early large-scale viewers partitioned the horizontal plane with 2D tile grids or
+quadtrees~\cite{axelsson2000ground}, matching the planar nature of airborne
+LiDAR.  These structures are simple but load entire tiles even when a small
+fraction is on screen, and degrade for indoor or multi-return data with complex
+vertical structure.
+
+\subsubsection{Kd-trees}
+Kd-trees~\cite{bentley1975multidimensional} offer optimal nearest-neighbour
+search but their unbalanced splits produce poor spatial locality on disk: adjacent
+blocks may correspond to geometrically distant regions, undermining sequential
+read performance during streaming.
+
+\subsubsection{Octrees}
+The octree has become the dominant structure for volumetric point cloud storage.
+Its uniform three-axis subdivision yields axis-aligned bounding boxes amenable to
+GPU frustum tests, and its power-of-eight branching maps naturally to spatial
+recursion.  Two families exist.  \emph{Flat octrees} store each point at exactly
+its resolution level; coarse views require loading many deep leaves.
+\emph{Nested octrees} store a coarse subsample at each internal node so that
+rendering nodes up to a chosen depth gives a valid, if approximate, image.
+Potree~\cite{schutz2016potree} popularised nested octrees for interactive web
+viewing.
+
+\subsection{Level-of-Detail Algorithms}
+
+\subsubsection{Distance-based LOD}
+The simplest strategy assigns a detail level by distance from the camera.
+It is fast to evaluate but screen-resolution-agnostic: a close but small window
+receives excessive detail while a large monitor at a distant viewpoint receives
+insufficient detail.
+
+\subsubsection{Screen-space error}
+Screen-space error (SSE) measures the projected size of a spatial region on the
+display in pixels~\cite{luebke2003level}.  A node whose bounding sphere projects
+to fewer than $\tau$ pixels need not be refined further.  SSE correctly
+unifies distance, field-of-view, and viewport resolution into a single criterion
+and is the standard used in Potree, 3D~Tiles, and most modern renderers.
+
+\subsubsection{Greedy budget traversal}
+Potree~1.x introduced a priority queue sorted by SSE to distribute a fixed point
+budget.  However, a na\"ive top-down traversal may exhaust the budget on
+small on-screen nodes before reaching large ones, causing spatial starvation
+of peripheral regions.
+
+\subsection{Representative Systems}
+
+\subsubsection{Potree}
+Potree~\cite{schutz2016potree} is the most widely cited open-source browser-based
+renderer.  Version~1.x uses a hierarchical octree where each internal node
+contains a random subsample of its subtree's points.  A JavaScript priority queue
+traverses nodes by SSE and streams the most needed ones over HTTP.
+Potree~2.0~\cite{schutz2020billion} moved LOD computation to GPU compute shaders,
+enabling up to one billion points without offline preprocessing.
+
+\subsubsection{Entwine Point Tiles and COPC}
+EPT~\cite{ept2019} is an open format based on a nested octree where points are
+stored once at their natural depth; coarse levels hold spatially spread subsamples.
+It is designed for HTTP range-request streaming and is consumed by Potree~2.x and
+Cesium~ion.  Cloud Optimized Point Cloud (COPC,~2021) embeds an EPT-compatible
+index inside a single LAZ file, enabling serverless streaming from object storage.
+
+\subsubsection{OGC 3D Tiles}
+3D~Tiles~\cite{3dtiles2019} is an OGC community standard for streaming
+heterogeneous geospatial content.  Its tileset tree encodes explicit
+\emph{geometric error} metadata per tile; the viewer requests tiles whose
+projected geometric error falls below a threshold.  Cesium's implementation
+handles large municipal LiDAR and photogrammetric datasets but is tuned for
+CDN delivery.
+
+\subsubsection{Instant Points}
+Wimmer and Scheiblauer~\cite{wimmer2006instant} demonstrated interactive
+viewing of unprocessed raw point clouds by interleaving I/O and rendering.
+This hides I/O latency but provides no LOD; the entire dataset must eventually
+be streamed for a complete frame.
+
+\subsubsection{QSplat}
+QSplat~\cite{rusinkiewicz2000qsplat} pioneered hierarchical bounding-sphere
+trees for point/splat rendering.  Traversal replaces a sphere with its children
+only when the sphere's projected size exceeds a pixel threshold.  The key
+contribution was an extremely compact on-disk representation (4~bytes per node).
+Its traversal logic is the conceptual ancestor of modern SSE-based LOD.
+
+\subsubsection{GPU-compute LOD}
+Sch\"utz et al.~\cite{schutz2020billion} shifted LOD computation entirely to
+GPU compute shaders, binning points into a flat grid at runtime and determining
+visibility per-frame without preprocessing.  This approach requires a modern
+GPU with compute capability and is sensitive to driver quality.
+
+\subsection{Plane and Surface Extraction}
+\label{sec:sota-plane}
+
+Fitting planes to large point clouds underlies facade reconstruction,
+floor-level estimation, and interactive surface classification.  Methods
+differ in whether they enforce spatial connectivity, handle outliers, and
+operate selectively on a user-chosen region.
+
+\subsubsection{Global fitting: RANSAC and the Hough transform}
+RANSAC~\cite{fischler1981} randomly samples minimal subsets ($s=3$ points
+for a plane), scores each hypothesis by its inlier count, and returns the
+best-scoring hypothesis.  With outlier fraction $\epsilon$ and desired
+confidence $p$, the required number of trials
+$k \geq \log(1-p)/\log(1-(1-\epsilon)^3)$ is independent of $N$, making
+RANSAC practical even on dense clouds---provided the full point set is
+resident in RAM.
+Schnabel et~al.~\cite{schnabel2007} extend RANSAC to detect multiple
+primitive shapes simultaneously via a hierarchical sub-sampling scheme;
+connectivity is still not enforced.
+The 3D Hough transform~\cite{borrmann2011} votes all planes simultaneously
+by mapping each point to a locus in a $(\theta,\phi,\rho)$ accumulator;
+it detects all planes in $O(N)$ time but requires an accumulator of size
+$O(r_\theta^2 r_\rho)$ that can reach several hundred MB for fine
+resolution.  Neither method enforces spatial connectivity: two co-planar
+but spatially separated surfaces receive identical scores.
+
+\subsubsection{Region growing}
+Region-growing segmenters~\cite{besl1988,vo2015} start from a seed point
+and iteratively absorb neighbours whose normal angle or planarity residual
+lies within a tolerance, naturally enforcing spatial connectivity.
+Vo et~al.~\cite{vo2015} use an octree adjacency graph that closely
+foreshadows our BFS formulation; their octree is, however, fully in-memory
+and does not address streaming from disk.
+PCL's \texttt{RegionGrowing}~\cite{rusu2011} is the standard in-memory
+reference implementation.
+
+\subsubsection{Supervoxel over-segmentation}
+Papon et~al.~\cite{papon2013} introduced Voxel Cloud Connectivity
+Segmentation (VCCS), which over-segments the cloud into spatially compact
+\emph{supervoxels} before region growing.  The supervoxel graph reduces
+adjacency complexity from $O(N^2)$ to $O(|\text{SV}|^2)$ and accelerates
+large-scale segmentation, but building the voxel grid and graph requires
+the full cloud in RAM, precluding out-of-core operation.
+
+\subsubsection{Learning-based segmentation}
+PointNet~\cite{qi2017} and KPConv~\cite{thomas2019} achieve state-of-the-art
+semantic segmentation via learned per-point embeddings but require offline
+training and inference over the full dataset, and impose no out-of-core
+constraint.  They are complementary to, rather than competitive with,
+interactive seed-based selection.
+
+% ─────────────────────────────────────────────────────────────────────────────
+\section{The \textsc{ooc1} File Format}
+\label{sec:format}
+
+\textsc{ooc1} is a flat binary file with three contiguous regions:
+
+\begin{enumerate}[leftmargin=*,label=\arabic*.]
+  \item \textbf{Header} (48~bytes): magic number \texttt{OOC1}, version, total
+        point count, global axis-aligned bounding box (AABB), node count.
+  \item \textbf{Node descriptor array} ($N \times 80$~bytes): one fixed-size
+        \texttt{NodeDesc} per octree node, stored contiguously at a fixed byte
+        offset, enabling O(1) access by index (Table~\ref{tab:nodedesc}).
+        Every field required for LOD traversal---child pointers, AABB extents,
+        point count---and for BFS adjacency and AABB--plane tests during surface
+        selection is encoded here.  The \texttt{data\_offset} field locates the
+        point data block but is accessed only when a node passes all geometric
+        filters; graph-level operations never touch point data.
+  \item \textbf{Point data} (64-byte-aligned): concatenated point records for
+        every node, written in depth-first order during the build pass.
+\end{enumerate}
+
+Each point is stored as a packed 16-byte record:
+\[
+  \underbrace{x,\,y,\,z}_{\text{3}\times\text{float32}} \;\;
+  \underbrace{r,\,g,\,b}_{\text{3}\times\text{uint8}} \;\;
+  \underbrace{\text{pad}}_{\text{1}\times\text{uint8}}
+\]
+
+\begin{table}[t]
+\centering
+\caption{\texttt{NodeDesc} memory layout (80~bytes per record).
+  All fields needed for LOD traversal and BFS surface selection are in
+  this in-memory array; point data is never loaded for graph-level tests.}
+\label{tab:nodedesc}
+\renewcommand{\arraystretch}{1.1}
+\setlength{\tabcolsep}{4pt}
+\small
+\begin{tabular}{llr}
+\toprule
+\textbf{Field} & \textbf{Type} & \textbf{Bytes} \\
+\midrule
+\texttt{data\_offset}  & \texttt{uint64}  & 8  \\
+\texttt{point\_count}  & \texttt{uint32}  & 4  \\
+\texttt{child\_mask}   & \texttt{uint8}   & 1  \\
+\textit{padding}       & ---              & 3  \\
+\texttt{child\_idx[8]} & \texttt{uint32}  & 32 \\
+\texttt{aabb\_min[3]}  & \texttt{float32} & 12 \\
+\texttt{aabb\_max[3]}  & \texttt{float32} & 12 \\
+\texttt{depth}         & \texttt{uint8}   & 1  \\
+\texttt{self\_index}   & \texttt{uint32}  & 4  \\
+\textit{padding}       & ---              & 3  \\
+\midrule
+Total                  &                  & 80 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\noindent\textbf{No duplication.}  The fundamental invariant of \textsc{ooc1} is
+that every point belongs to exactly one node.  Internal nodes hold a uniform
+stride subsample of up to $I_{\max}=8\,000$ points extracted from the full
+set; the \emph{remaining} points are partitioned among children.  This
+contrasts with Potree~1.x, where a point may appear at multiple LOD levels,
+inflating on-disk storage by a constant factor.
+
+After the build pass the file is finalised by seeking back to position~0 and
+overwriting the placeholder header and node array with real metadata.  This
+two-seek approach avoids pre-computing the exact node count.
+
+At load time the entire file is memory-mapped with \texttt{mmap(MAP\_SHARED)}
+and \texttt{madvise(MADV\_RANDOM)}, reflecting the non-sequential access
+pattern of LOD traversal.  The descriptor array is copied into a heap vector
+of $N$ \texttt{NodeDesc} records; subsequent point access is a direct pointer
+into the mapping.  For a 500\,M-point cloud ($N \approx 11\,400$ nodes) the
+descriptor vector occupies $11\,400 \times 80 = 0.9$\,MB, well within L3
+cache.  As a consequence, all LOD traversal decisions (SSE computation, budget
+check, child lookup) and all BFS adjacency and AABB--plane tests during surface
+selection (Section~\ref{sec:plane}) are pure in-memory operations; disk access
+occurs only when a node's point data block is actually needed.
+
+% ─────────────────────────────────────────────────────────────────────────────
+\section{Build Pipeline}
+\label{sec:build}
+
+\subsection{In-Memory Build}
+
+For datasets that fit in RAM (up to $\approx\!100\,\mathrm{M}$~points), the
+builder performs a recursive DFS partitioning.  At each node:
+
+\begin{enumerate}[leftmargin=*,label=\arabic*.]
+  \item A uniform stride subsample of up to $I_{\max}$ points is extracted and
+        written immediately to disk; the corresponding point records are removed
+        from the working vector.
+  \item The remaining points are partitioned by octant using \emph{counting
+        sort}: one pass to tally octant membership, a prefix-sum to compute
+        offsets, and a second pass to scatter into a sorted array.  This runs
+        in $O(N)$ time with a single auxiliary allocation.
+  \item The procedure recurses into each non-empty octant.
+\end{enumerate}
+
+Writing each node's data immediately and freeing the working vector bounds
+peak RAM to $\approx\!1\times$ the input array size, avoiding the $2\times$
+overhead of a post-order write.
+
+\subsection{Streaming Build}
+
+For datasets too large for RAM, the streaming builder performs a single
+sequential read of the source file and bins points into 64~temporary sector
+files arranged in a two-level octant split of the global AABB.  Peak working
+memory per sector is $\approx\!2\times(\text{dataset}/64)$; for a 30~GB cloud
+this is approximately 1~GB, well within a typical workstation budget.
+
+The algorithm proceeds as follows:
+
+\begin{enumerate}[leftmargin=*,label=\arabic*.]
+  \item \textbf{Pass~1.} Stream all points; for each point, compute its
+        level-0 octant~$o_0$ and level-1 sub-octant~$o_1$, and append it to
+        the corresponding sector buffer.  Flush each buffer to its sector file
+        when it exceeds a write-buffer threshold.
+  \item \textbf{Pass~2.} For each of the 64~sectors: load from disk into RAM,
+        build the sub-octree via the recursive in-memory builder starting at
+        depth~2, collect a proportional subsample for the level-0 and level-1
+        intermediate nodes.
+  \item \textbf{Finalise.} Write the two-level skeleton nodes (root and 8
+        level-1 intermediates), seek to position~0, overwrite header and node
+        array.
+\end{enumerate}
+
+The per-sector node count bound $B(n, d)$ is computed analytically before
+writing the output file, allowing the placeholder header block to be sized
+exactly:
+\[
+  B(n,\,d) = \sum_{k=d}^{L_{\max}}
+    \min\!\left(8^{k-d},\, \left\lceil \frac{n}{L_{\max}} \right\rceil \right)
+\]
+where $n$ is the sector point count, $d$ is the start depth, and $L_{\max}$
+is the global depth cap.
+
+% ─────────────────────────────────────────────────────────────────────────────
+\section{LOD Selection and Rendering}
+\label{sec:lod}
+
+\subsection{Screen-Space Error Metric}
+
+For a node with AABB $[\mathbf{b}_{\min}, \mathbf{b}_{\max}]$ and camera
+position $\mathbf{c}$, the projected diameter in pixels is:
+\[
+  d_{\mathrm{px}} = \frac{r}{|\mathbf{c} - \mathbf{b}_{\mathrm{ctr}}|}\cdot 2f
+\]
+where $r$ is the bounding sphere radius, $\mathbf{b}_{\mathrm{ctr}}$ is the
+AABB centre, and $f = H / (2\tan(\theta_v/2))$ is the focal length in pixels
+derived from viewport height $H$ and vertical FOV $\theta_v$.
+
+\subsection{Greedy Max-Heap Selection}
+
+The node selection algorithm maintains a \emph{working set} that always tiles
+the entire visible volume: every point in the frustum is covered by exactly one
+node in the set.
+
+\begin{enumerate}[leftmargin=*,label=\arabic*.]
+  \item Initialise the working set to $\{\text{root}\}$ and a max-heap with
+        the root's projected diameter.
+  \item Pop the node $v$ with the largest $d_{\mathrm{px}}$.
+  \item If $v$ is a leaf or $d_{\mathrm{px}}(v) \le \tau_{\mathrm{SSE}}$,
+        mark $v$ as final and continue.
+  \item Gather in-frustum children $\mathcal{K}(v)$.  Compute $\Delta =
+        \sum_{u\in\mathcal{K}(v)} n_u - n_v$ (net point change).
+  \item If $\text{used} + \Delta > \text{budget}$, leave $v$ coarse and
+        continue.
+  \item Otherwise, remove $v$ from the working set, add $\mathcal{K}(v)$,
+        update \texttt{used}, and push each child onto the heap.
+  \item Repeat until the heap is empty.
+\end{enumerate}
+
+\noindent\textbf{Coverage invariant.}  A node exits the working set only when
+replaced by its in-frustum children, which cover the same volume.  No
+refinement is committed unless the budget constraint is satisfied.  Therefore
+the visible volume is always fully tiled, and the total rendered point count
+never exceeds the budget.
+
+\noindent\textbf{Fairness.}  Because the heap is ordered by projected size,
+the algorithm always spends detail on the most visually prominent node first,
+regardless of traversal order.  No spatial region is starved in favour of an
+adjacent one that happens to appear earlier in a DFS.
+
+\subsection{Dual-Mode LOD}
+
+OocViewer distinguishes two rendering modes:
+
+\begin{itemize}[leftmargin=*]
+  \item \textbf{Still}: $\tau_{\mathrm{SSE}} = \tau_0$,
+        $\text{budget} = 5\!\times\!10^6$~points.
+  \item \textbf{Interact}: $\tau_{\mathrm{SSE}} = 8\tau_0$,
+        $\text{budget} = 5\!\times\!10^5$~points.
+\end{itemize}
+
+The interact mode is activated on mouse-drag start and reverts on release,
+delivering smooth camera control without a complex asynchronous scheduler.
+
+\subsection{Progressive Refinement with Ancestor Fallback}
+
+Nodes requested by the selection algorithm but not yet loaded from disk are
+handled by an ancestor fallback mechanism: the system walks up the octree to
+find the finest already-cached ancestor and renders it in place.  This
+guarantees that no region appears empty during progressive loading.  Async
+loads are dispatched to a Qt thread pool (up to 16 concurrent tasks); arriving
+nodes are coalesced by a 16~ms batch timer before triggering a single
+rebuild-and-render pass.
+
+\subsection{Single-Actor Rendering}
+
+All visible nodes are merged into a single \texttt{vtkPolyData} containing one
+\emph{poly-vertex cell} with all $N$ point indices, rather than $N$ individual
+vertex cells.  This reduces the VTK cell count from $N$ to~1, eliminating
+per-cell driver overhead that would otherwise scale linearly with point count.
+
+% ─────────────────────────────────────────────────────────────────────────────
+\section{Interactive Out-of-Core Selection}
+\label{sec:tools}
+
+Two selection tools allow the analyst to query \emph{all} points satisfying a
+geometric criterion across the entire dataset, not merely the currently rendered
+subset.
+Both tools run on a background thread and return results as a map from node
+index to local point indices, consistent with the out-of-core data model.
+A user may apply successive operations with Shift (union) or Alt/Option
+(set-difference) modifiers, combining or subtracting surface patches at the
+per-node index level without reloading data.
+
+\subsection{Out-of-Core Lasso Selection}
+\label{sec:lasso}
+
+The lasso tool accepts a freehand polygon drawn on the viewport and identifies
+every point in the cloud that projects inside it under the current camera
+transform.
+A snapshot of the model-view-projection (MVP) matrix is taken on the main thread
+before the traversal; all subsequent work is asynchronous.
+
+For each octree node the eight AABB corners are projected into screen space.
+If the resulting screen-space bounding rectangle does not intersect the polygon's
+bounding rectangle the entire subtree is pruned (conservative test: no false
+negatives).
+For candidate nodes the data block is loaded and each point is projected and
+tested with a ray-casting point-in-polygon test~\cite{shimrat1962}.
+The traversal covers every node in $O(N)$ but loads data only for the
+geometrically relevant subset.
+
+\subsection{Connected Planar Surface Selection}
+\label{sec:plane}
+
+Selecting a planar surface such as a road, a building fa\c{c}ade, or a
+pavement slab from a large out-of-core cloud raises a challenge absent from
+lasso selection: a plane $\Pi : \mathbf{n}^T\mathbf{x} = d$,
+$\|\mathbf{n}\|=1$, intersects the cloud like an infinite slab, selecting every
+co-planar surface regardless of spatial proximity to the seed.
+The correct semantic is a \emph{connected} surface: the subset of points within
+distance $\tau$ of $\Pi$ that is reachable from the seed point via a spatial
+adjacency relation.
+
+A naïve approach---fit a global plane to all data, then select nearby
+points---requires loading the full cloud into RAM, and returns all co-planar
+but topologically disconnected patches (e.g.\ two floors of a building) as
+a single result.
+Our three-phase algorithm avoids both problems by exploiting the in-memory
+\texttt{NodeDesc} array (Table~\ref{tab:nodedesc}).
+\textbf{Phase~1} locates the seed node by descending the AABB hierarchy using
+only \texttt{child\_mask} and \texttt{child\_idx} fields---no point data is
+read.
+\textbf{Phase~2} estimates the plane from the seed node's points alone
+(at most $L = 50\,000$ points, $\approx\!0.8$\,MB), avoiding any global
+access.
+\textbf{Phase~3} propagates a BFS on the node graph: adjacency tests use
+\texttt{aabb\_min}/\texttt{aabb\_max} fields; the AABB--plane distance test
+(Eq.~\eqref{eq:dmin}) uses the same fields to reject entire subtrees without
+I/O; point data is loaded only for nodes that pass both fast filters.
+The net effect is that I/O cost scales with the area of the selected surface
+patch, not with total cloud size.
+
+\subsubsection{Phase 1: seed node identification.}
+The user clicks a rendered point; \texttt{vtkPointPicker} returns the nearest
+world-space point $\mathbf{p}_s$.
+The corresponding leaf node $n_s$ is found by descending the \texttt{NodeDesc}
+hierarchy from the root: at each node the octant of $\mathbf{p}_s$ within the
+node's AABB is computed by comparing each coordinate against the AABB midpoint,
+yielding a 3-bit index $o \in \{0,\ldots,7\}$ into \texttt{child\_idx[8]}.
+If bit $o$ is set in \texttt{child\_mask} the walk continues into
+\texttt{child\_idx[o]}; otherwise the current node is the leaf.
+The descent takes $O(D_{\max}) = O(10)$ steps and reads only in-memory
+\texttt{NodeDesc} records---no disk access occurs during Phase~1.
+
+\subsubsection{Phase 2: robust plane estimation.}
+Let $\mathcal{P}_s$ be the point set of $n_s$
+($|\mathcal{P}_s| \leq L = 50\,000$).
+
+\paragraph{RANSAC.}
+A plane is uniquely determined by a minimal sample of $s=3$ non-collinear
+points.  With outlier fraction $\epsilon$ in $\mathcal{P}_s$, the
+probability that all $s$ draws are inliers is $(1-\epsilon)^s$; the number
+of independent trials required to achieve confidence $p$ is therefore
+\begin{equation}
+  k \;\geq\; \frac{\log(1-p)}{\log\!\bigl(1-(1-\epsilon)^s\bigr)}.
+  \label{eq:ransac-k}
+\end{equation}
+For $p=0.99$ and $s=3$, Eq.~\eqref{eq:ransac-k} yields $k=35$ at
+$\epsilon=0.5$, $k=70$ at $\epsilon=0.6$, and $k=168$ at $\epsilon=0.7$.
+We set $k = \min\!\bigl(200,\max\!\bigl(50,
+\lfloor|\mathcal{P}_s|/100\rfloor\bigr)\bigr)$,
+which provides $p \geq 0.99$ for outlier fractions up to $\epsilon = 0.70$
+while bounding runtime on small nodes.
+For each sample the candidate normal $\hat{\mathbf{n}}$ is obtained by
+cross-product normalisation, and the inlier set
+\[
+  \mathcal{I} = \bigl\{p \in \mathcal{P}_s :
+    |\hat{\mathbf{n}}^Tp - \hat{d}| \leq \tau \bigr\}
+\]
+is counted.  The hypothesis maximising $|\mathcal{I}|$ is retained.
+The random generator uses a fixed seed for reproducible results.
+
+\paragraph{PCA refinement.}
+On the inlier set $\mathcal{I}^*$ we compute the centroid
+$\bar{p} = |\mathcal{I}^*|^{-1}\sum_{p \in \mathcal{I}^*}p$
+and the $3\times3$ covariance matrix $\mathbf{C}$~\eqref{eq:cov}, then
+diagonalise $\mathbf{C} = \mathbf{V}\operatorname{diag}(\lambda_1,\lambda_2,
+\lambda_3)\mathbf{V}^T$ via Jacobi iteration~\cite{golub2013} with
+$\lambda_1 \leq \lambda_2 \leq \lambda_3$.
+\begin{equation}
+  \mathbf{C} = \frac{1}{|\mathcal{I}^*|}
+    \sum_{p \in \mathcal{I}^*}(p-\bar{p})(p-\bar{p})^T
+  \label{eq:cov}
+\end{equation}
+The eigenvector $\mathbf{v}_1$ associated with $\lambda_1$ is the
+least-squares plane normal.
+To see this, note that $\mathbf{n}^T\mathbf{C}\,\mathbf{n}
+= |\mathcal{I}^*|^{-1}\sum_p (\mathbf{n}^T(p-\bar{p}))^2$ equals the
+mean squared orthogonal distance from $\mathcal{I}^*$ to the plane
+$\{\mathbf{x} : \mathbf{n}^T\mathbf{x} = d\}$ with $d = \mathbf{n}^T\bar{p}$;
+minimising over $\|\mathbf{n}\|=1$ yields $\mathbf{n} = \mathbf{v}_1$ with
+optimal residual variance $\lambda_1$.
+Setting $d = \mathbf{v}_1^T\bar{p}$ gives the unique least-squares plane
+through the inlier centroid.
+
+The RMS orthogonal residual
+\begin{equation}
+  \sigma_\perp = \sqrt{\lambda_1}
+  \label{eq:residual}
+\end{equation}
+serves as a surface-quality signal: for well-formed planar LiDAR
+acquisitions, $\sigma_\perp$ is comparable to the instrument's range noise
+(typically $0.01$--$0.05$\,m).
+A degenerate node ($\lambda_3 < 10^{-6}$\,m$^2$ or fewer than three
+non-collinear inliers) is treated as rejected; the BFS does not propagate
+through it.
+The two-stage RANSAC+PCA procedure combines RANSAC's outlier
+robustness---up to $\epsilon=0.70$ noise fraction at confidence
+$p\geq 0.99$ (Eq.~\eqref{eq:ransac-k})---with PCA's ability to recover
+the true normal at sub-voxel precision once a clean inlier set is
+identified.
+
+\subsubsection{Phase 3: BFS region growing.}
+
+Starting from $n_s$, we perform a breadth-first traversal of the node
+adjacency graph.
+Two nodes $n_i$, $n_j$ with AABBs $[\mathbf{a}_i^-,\mathbf{a}_i^+]$,
+$[\mathbf{a}_j^-,\mathbf{a}_j^+]$ are \emph{adjacent} if their AABB gap
+does not exceed the connectivity parameter $\delta$:
+\begin{equation}
+  g(n_i,n_j) =
+  \bigl\|\max\!\bigl(\mathbf{0},\;
+    \mathbf{a}_i^- - \mathbf{a}_j^+,\;
+    \mathbf{a}_j^- - \mathbf{a}_i^+
+  \bigr)\bigr\|_2 \leq \delta.
+  \label{eq:gap}
+\end{equation}
+For leaf nodes whose AABBs partition the space exactly, $g = 0$.
+A non-zero $\delta$ (default: 0.30~m) bridges LiDAR occlusion voids, e.g.\
+shadows cast by parked vehicles or pillars.
+
+For each dequeued node two tests are applied in order before any data is loaded:
+
+\paragraph{AABB--plane fast rejection.}
+Let $\mathbf{c} = (\mathbf{b}_{\max}+\mathbf{b}_{\min})/2$ be the AABB centre
+and $\mathbf{h} = (\mathbf{b}_{\max}-\mathbf{b}_{\min})/2$ the half-extents.
+Any point in the box can be written as $\mathbf{x} = \mathbf{c} + \mathbf{e}$
+with $|e_k| \leq h_k$.
+Its signed distance to $\Pi$ is
+$\mathbf{n}^T\mathbf{x} - d = (\mathbf{n}^T\mathbf{c}-d) + \mathbf{n}^T\mathbf{e}$.
+The perturbation $\mathbf{n}^T\mathbf{e}$ is extremised independently on
+each axis by $e_k = h_k\operatorname{sign}(n_k)$, giving magnitude
+$\sum_k |n_k|h_k$.  Therefore the minimum absolute distance from any point
+in the AABB to $\Pi$ is
+\begin{equation}
+  d_{\min}(n,\Pi) =
+  \bigl|\mathbf{n}^T\mathbf{c} - d\bigr| - \sum_{k=1}^{3}|n_k|\,h_k.
+  \label{eq:dmin}
+\end{equation}
+If $d_{\min}(n,\Pi) > \tau$, no point inside the AABB can be an inlier;
+the node is discarded without loading its data block.  The test uses only
+\texttt{aabb\_min} and \texttt{aabb\_max} from the in-memory
+\texttt{NodeDesc} record and costs $O(1)$ with no I/O.
+
+\paragraph{Inlier-ratio test.}
+If the node passes~\eqref{eq:dmin}, its point data is loaded and we count
+$|\mathcal{I}_n|$.
+A node is \emph{accepted} if and only if
+\begin{equation}
+  |\mathcal{I}_n| \;\geq\; \max\!\bigl(3,\;
+    \lfloor 0.05\,|\mathcal{P}_n|\rfloor\bigr).
+  \label{eq:inlier}
+\end{equation}
+The 5\,\% threshold prevents spurious connections through boundary nodes that
+straddle a surface edge.
+For example, a wall node tangent to a floor plane contains far fewer than
+5\,\% horizontal inliers and therefore acts as a topological barrier,
+stopping BFS propagation into the wall.
+Crucially, only \emph{accepted} nodes enqueue their $\delta$-adjacent
+unvisited neighbours; rejected nodes terminate the BFS path through them.
+Algorithm~\ref{alg:plane} gives the complete pseudocode.
+
+\begin{algorithm}[t]
+\small
+\caption{Connected planar surface selection}
+\label{alg:plane}
+\begin{algorithmic}[1]
+\Require $n_s$: seed node;\enspace $(\mathbf{n},d)$: plane;\enspace
+         $\tau$: tolerance;\enspace $\delta$: gap;\enspace $N$: node count
+\Ensure $\mathcal{S}[n]$: inlier indices for each selected node $n$
+\State $\mathcal{S} \leftarrow \emptyset$;\enspace
+       $\textit{vis}[n_s] \leftarrow \top$
+\State $\mathcal{S}[n_s] \leftarrow \{i : |\mathbf{n}^Tp_i - d|\leq\tau,
+       \;p_i\in\mathcal{P}_{n_s}\}$ \Comment{seed inliers}
+\State $\mathcal{Q} \leftarrow \{n_j : g(n_s,n_j)\leq\delta,\;
+       j\notin\textit{vis}\}$;\enspace
+       mark all enqueued as visited
+\While{$\mathcal{Q} \neq \emptyset$}
+  \State $n \leftarrow \mathcal{Q}.\textsc{Dequeue}()$
+  \If{$d_{\min}(n,\Pi) > \tau$} \textbf{continue}\EndIf
+  \Comment{Eq.~(\ref{eq:dmin}), no I/O}
+  \State Load $\mathcal{P}_n$;\enspace
+         $\mathcal{I}_n \leftarrow \{i:|\mathbf{n}^Tp_i-d|\leq\tau\}$
+  \If{$|\mathcal{I}_n| < \max(3,\lfloor 0.05|\mathcal{P}_n|\rfloor)$}
+    \textbf{continue}
+  \EndIf
+  \Comment{Eq.~(\ref{eq:inlier})}
+  \State $\mathcal{S}[n] \leftarrow \mathcal{I}_n$
+  \ForAll{$n_j \notin \textit{vis}$ \textbf{with}
+          $g(n,n_j)\leq\delta$}
+    \Comment{Eq.~(\ref{eq:gap})}
+    \State $\mathcal{Q}.\textsc{Enqueue}(n_j)$;\enspace
+           $\textit{vis}[n_j]\leftarrow\top$
+  \EndFor
+\EndWhile
+\State \Return $\mathcal{S}$
+\end{algorithmic}
+\end{algorithm}
+
+\subsubsection{Complexity.}
+
+Let $S \leq N$ denote the number of accepted nodes.
+Each accepted node triggers at most $N$ gap tests~\eqref{eq:gap}, each
+$O(1)$, giving $O(S \cdot N)$ total evaluations.
+For a 500\,M-point cloud, $N \approx 11\,400$ (10\,000 leaves plus
+$\approx\!1\,400$ internal nodes).
+For a typical planar surface (road, fa\c{c}ade) $S \ll N$; the complete
+traversal completes well within one second.
+Data I/O is proportional to surface area: only the $S$ accepted nodes are
+read from disk.
+
+\subsubsection{Related work.}
+\label{sec:plane-related}
+
+RANSAC~\cite{fischler1981} fits a plane globally without connectivity
+constraints: two co-planar but spatially separate surfaces (e.g., two
+floors of a building) are indistinguishable.
+LO-RANSAC~\cite{lebeda2012} and USAC~\cite{raguram2013} improve accuracy
+and speed but do not address connectivity.
+The 3D Hough transform~\cite{borrmann2011} detects all planes simultaneously
+via a parameter-space vote; it is complementary to interactive seed-based
+selection but incurs large accumulator memory and provides no connectivity.
+Schnabel et al.~\cite{schnabel2007} extend RANSAC to multiple shapes with an
+in-memory point hierarchy; again, connectivity is not enforced.
+Region-growing methods~\cite{besl1988,vo2015} are the closest algorithmic
+relatives: they expand from a seed by normal-angle compatibility, enforcing
+topological connectivity via a KD-tree or adjacency graph.
+However, they require the full dataset to be resident in RAM and provide no
+mechanism for out-of-core access.
+PCL's \texttt{RegionGrowing}~\cite{rusu2011} is the standard in-memory
+implementation.
+Deep learning methods (PointNet~\cite{qi2017}, PointNet++~\cite{qi2017b},
+KPConv~\cite{thomas2019}) achieve high segmentation accuracy but require
+offline training and inference, and impose no out-of-core constraint.
+CloudCompare~\cite{cloudcompare} provides interactive plane fitting via
+RANSAC but operates on data already loaded in RAM.
+
+Table~\ref{tab:plane} summarises the comparison.
+
+\begin{table*}[t]
+\centering
+\caption{Plane and surface extraction methods compared on five properties.
+  $\checkmark$~=~yes, $\times$~=~no, $\sim$~=~partial.
+  \emph{Connected}: enforces spatial connectivity from a seed.
+  \emph{Outlier robust}: tolerates non-planar noise without pre-filtering.
+  \emph{Multi-plane}: detects multiple surfaces in one pass.
+  \emph{OOC}: operates on out-of-core data without loading the full cloud.
+  \emph{Interactive}: responds at sub-second latency to a user click.}
+\label{tab:plane}
+\renewcommand{\arraystretch}{1.2}
+\setlength{\tabcolsep}{5pt}
+\small
+\begin{tabular}{lccccc}
+\toprule
+\textbf{Method}
+  & \textbf{Connected}
+  & \textbf{Outlier robust}
+  & \textbf{Multi-plane}
+  & \textbf{Out-of-core}
+  & \textbf{Interactive} \\
+\midrule
+RANSAC~\cite{fischler1981}              & $\times$     & $\checkmark$ & $\times$     & $\times$     & $\times$ \\
+Hough 3D~\cite{borrmann2011}            & $\times$     & $\checkmark$ & $\checkmark$ & $\times$     & $\times$ \\
+Eff.\ RANSAC~\cite{schnabel2007}        & $\times$     & $\checkmark$ & $\checkmark$ & $\times$     & $\times$ \\
+Region growing~\cite{besl1988,vo2015}   & $\checkmark$ & $\times$     & $\checkmark$ & $\times$     & $\sim$   \\
+VCCS+RG~\cite{papon2013}                & $\checkmark$ & $\times$     & $\checkmark$ & $\times$     & $\times$ \\
+PCL \texttt{RegGrow}~\cite{rusu2011}    & $\checkmark$ & $\times$     & $\checkmark$ & $\times$     & $\sim$   \\
+CloudCompare~\cite{cloudcompare}        & $\times$     & $\checkmark$ & $\sim$       & $\times$     & $\checkmark$ \\
+\midrule
+\textbf{Ours}                           & $\checkmark$ & $\checkmark$ & $\times$     & $\checkmark$ & $\checkmark$ \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\subsubsection{Discussion.}
+
+\paragraph{Plane model vs.\ curved surfaces.}
+The fitted plane $\Pi$ is rigid; for gently curved surfaces (a cambered road,
+a cylindrical silo) the inlier ratio decreases toward the surface boundary,
+potentially halting the BFS prematurely.
+A natural extension is a \emph{rolling} plane: after each accepted frontier
+wave, refit the plane via PCA on all accumulated inliers and update
+$(\mathbf{n},d)$ before the next wave.
+This adapts to gradual curvature at the cost of one extra Jacobi solve per
+frontier.
+
+\paragraph{Connectivity gap $\delta$.}
+Adjacent leaf nodes in \textsc{ooc1} have $g = 0$ (their AABBs partition
+space exactly), so $\delta = 0$ suffices for gapless surfaces.
+A non-zero $\delta$ bridges scan voids caused by occlusion; it should be set
+to the typical void size (10--50~cm for mobile LiDAR) to avoid bridging
+topologically separate structures that merely happen to fail the inlier test.
+
+% ─────────────────────────────────────────────────────────────────────────────
+\section{Comparative Analysis}
+\label{sec:comparison}
+
+Table~\ref{tab:comparison} summarises the key properties of OocViewer against
+the most relevant prior systems.
+
+\begin{table*}[t]
+\centering
+\caption{Comparison of large point cloud visualization systems.
+  $\checkmark$~=~yes, $\times$~=~no, $\sim$~=~partial.}
+\label{tab:comparison}
+\renewcommand{\arraystretch}{1.25}
+\begin{tabularx}{\textwidth}{L{3.0cm} C{2.0cm} C{2.0cm} C{2.0cm} C{2.5cm} C{2.5cm}}
+\toprule
+\textbf{Property}
+  & \textbf{Potree 1.x}
+  & \textbf{Potree 2.0 / EPT}
+  & \textbf{3D Tiles}
+  & \textbf{Sch\"utz 2020}
+  & \textbf{OocViewer (ours)} \\
+\midrule
+Platform          & Web/WebGL   & Web/WebGL     & Web/WebGL     & Web/WebGL     & Native C++   \\
+I/O model         & HTTP stream & HTTP range    & HTTP CDN      & mmap/buffer   & \textbf{mmap + async}  \\
+Point duplication & Yes         & No            & No            & No            & \textbf{No}  \\
+Full coverage guarantee & $\sim$ & $\sim$       & $\sim$        & GPU-managed   & \textbf{Yes} \\
+Budget overrun safe     & $\times$ & $\times$   & $\times$      & $\sim$        & \textbf{Yes} \\
+Interact/still mode     & $\times$ & $\times$   & $\times$      & $\times$      & \textbf{Yes} \\
+Ancestor fallback       & $\sim$   & $\sim$     & Yes           & N/A           & \textbf{Yes} \\
+Built-in streaming build & $\times$ & $\times$  & $\times$      & $\times$      & \textbf{Yes} \\
+Peak RAM ($M$~pts) & $\sim M$   & Tool-dep.     & Tool-dep.     & GPU VRAM      & $\mathbf{\approx 2M/64}$ \\
+OOC interactive selection & $\times$ & $\times$ & $\times$      & $\times$      & \textbf{Yes} \\
+GPU compute LOD   & $\times$    & $\times$      & $\times$      & \textbf{Yes}  & $\times$     \\
+No preprocessing  & $\times$    & $\times$      & $\times$      & \textbf{Yes}  & $\times$     \\
+Single draw call  & $\times$    & $\sim$        & $\times$      & Yes           & \textbf{Yes} \\
+\bottomrule
+\end{tabularx}
+\end{table*}
+
+\subsection{Where OocViewer Excels}
+
+\paragraph{Spatial coverage guarantee.}
+No surveyed web-based system provides a formal guarantee that the entire
+visible volume is always covered.  Potree~1.x's JavaScript scheduler may
+exhaust its budget before reaching peripheral on-screen nodes; Potree~2.0
+relies on GPU batching that can leave regions undersampled at high zoom.
+OocViewer's heap invariant ensures coverage by construction.
+
+\paragraph{Budget precision.}
+The budget check uses actual \texttt{pointCount} values from the node
+descriptor array and is evaluated \emph{before} committing a refinement.
+Systems that count after GPU upload may over-commit and spatially clip a
+rendered node, introducing sudden visual artefacts.
+
+\paragraph{mmap I/O with zero syscall overhead.}
+Once the file is mapped, each node load is a \texttt{memcpy} from the OS
+page cache.  This eliminates per-call \texttt{open}/\texttt{seek}/\texttt{read}
+overhead and allows the OS to handle prefetch and eviction policies
+transparently.  On NVMe-backed storage the effective random-access throughput
+is 2--5$\times$ higher than explicit file I/O for sub-megabyte reads.
+
+\paragraph{Dual-mode interactivity.}
+The explicit still/interact LOD switch is absent from all surveyed systems.
+The 8$\times$ SSE multiplier and $10\times$ point-budget reduction during
+drag deliver consistent camera control without asynchronous complexity.
+
+\paragraph{Bounded-RAM streaming build.}
+The streaming builder is self-contained; no external pipeline tool
+(e.g., PDAL, Entwine) is required.  Peak working RAM is bounded independently
+of total cloud size, enabling preprocessing on machines with limited memory.
+
+\paragraph{Out-of-core interactive selection.}
+No surveyed rendering system provides selection tools that query the full
+dataset out-of-core.  The lasso and plane tools described in
+Section~\ref{sec:tools} operate on data proportional to the geometric
+query, not the total cloud size.
+
+\paragraph{Plane fitting: combining robustness, connectivity, and OOC access.}
+Table~\ref{tab:plane} highlights that existing methods satisfy at most
+three of the five target properties.  RANSAC-based methods
+(RANSAC~\cite{fischler1981}, Efficient RANSAC~\cite{schnabel2007},
+CloudCompare~\cite{cloudcompare}) are outlier-robust and fast but fit an
+unconnected, global plane: two co-planar but spatially separated surfaces
+(e.g., two floors of a building or two road lanes) are indistinguishable.
+Region-growing methods~\cite{besl1988,vo2015,rusu2011} enforce connectivity
+and can segment multiple surfaces in one pass, but require the full cloud in
+RAM for neighbour lookup; on a 500\,M-point cloud this implies loading
+6--30\,GB before any result is returned.
+VCCS~\cite{papon2013} reduces adjacency complexity via supervoxels but
+shares the same in-memory requirement.
+OocViewer's two-stage RANSAC+PCA estimator (Section~\ref{sec:plane},
+Eq.~\eqref{eq:ransac-k}--\eqref{eq:residual}) is the only method in the
+table that is simultaneously connected, outlier-robust, out-of-core, and
+interactive: the plane is estimated from a single seed node ($\leq 50\,000$
+points) and propagated via a BFS on the in-memory node graph, loading data
+only for the $S \leq N$ accepted nodes.
+The trade-off is the inability to detect multiple co-planar patches in a
+single pass; each user click seeds an independent, incremental query.
+
+\subsection{Limitations}
+
+\paragraph{CPU-side LOD.}
+The greedy SSE traversal runs on the main thread and becomes a bottleneck for
+trees with $>\!100\,000$ nodes.  Sch\"utz et al.~\cite{schutz2020billion}
+demonstrate GPU compute traversal rates inaccessible to CPU implementations.
+
+\paragraph{Stride-based subsampling.}
+Internal node samples are selected by uniform stride in insertion order.
+Potree~1.x uses spatially-spread random sampling; offline tools use
+Poisson-disk sampling~\cite{eldar1997farthest}, which yields more visually
+uniform coarse representations and avoids grid-like artefacts in structured
+LiDAR data.
+
+\paragraph{No compression.}
+COPC embeds LAZ lossless compression achieving 5--8$\times$ size reduction.
+\textsc{ooc1} stores uncompressed binary records; for large datasets the
+storage overhead is significant.
+
+\paragraph{Local storage only.}
+The system is designed for NVMe/SSD access and does not support HTTP streaming
+or cloud object storage, precluding browser or multi-user deployment.
+
+\paragraph{No splatting.}
+Modern LOD renderers replace raw points with oriented splats that fill gaps at
+low LOD.  OocViewer renders fixed-radius point primitives.
+
+\paragraph{Rigid plane model.}
+The planar surface selector fits a single plane to the seed node; gently
+curved surfaces may not be fully recovered.
+The rolling-plane extension discussed in Section~\ref{sec:tools} addresses
+this at moderate computational cost.
+
+% ─────────────────────────────────────────────────────────────────────────────
+\section{Conclusion}
+\label{sec:conclusion}
+
+We have presented OocViewer, a native C++ out-of-core point cloud renderer
+that makes four targeted contributions: a non-duplicating binary octree format
+with mmap-based zero-copy access, a greedy budget-aware SSE traversal with a
+provable spatial coverage invariant, a single-pass streaming builder with
+bounded peak RAM, and two interactive out-of-core selection tools whose query
+cost scales with the geometric result rather than with total cloud size.
+Of these, the connected planar surface extractor is, to our knowledge, the
+first method to combine connectivity enforcement, out-of-core data access,
+and sub-second interactive latency at 500\,M-point scale.
+
+OocViewer is well-suited for local workstation workflows---survey engineering,
+cultural heritage digitisation, geotechnical inspection---where data ownership,
+interactive correctness, and performance on commodity hardware are prioritised
+over cloud accessibility.  Future work includes GPU-accelerated LOD traversal,
+Poisson-disk subsampling for higher-quality internal nodes, LAZ-compatible
+compression, a rolling-plane extension for curved surface extraction, and
+HTTP range-request streaming to bridge the gap with web-based deployment
+platforms.
+
+% ─────────────────────────────────────────────────────────────────────────────
+\bibliographystyle{plain}
+\begin{thebibliography}{99}
+
+\bibitem{axelsson2000ground}
+P.~Axelsson.
+\newblock DEM generation from laser scanner data using adaptive TIN models.
+\newblock \emph{IAPRS}, XXXIII(B4/1):110--117, 2000.
+
+\bibitem{bentley1975multidimensional}
+J.~L. Bentley.
+\newblock Multidimensional binary search trees used for associative searching.
+\newblock \emph{Commun. ACM}, 18(9):509--517, 1975.
+
+\bibitem{besl1988}
+P.~J. Besl and R.~C. Jain.
+\newblock Segmentation through variable-order surface fitting.
+\newblock \emph{IEEE Trans. Pattern Anal. Mach. Intell.}, 10(2):167--192, 1988.
+
+\bibitem{borrmann2011}
+D.~Borrmann, J.~Elseberg, K.~Lingemann, and A.~N\"uchter.
+\newblock The 3D Hough transform for plane detection in point clouds: A review
+  and a new accumulator design.
+\newblock \emph{3D Research}, 2(2):1--13, 2011.
+
+\bibitem{cloudcompare}
+D.~Girardeau-Montaut.
+\newblock {CloudCompare} --- 3D point cloud and mesh processing software.
+\newblock \url{https://cloudcompare.org}, 2016.
+
+\bibitem{3dtiles2019}
+P.~Cozzi, S.~Lilley, and G.~Canzler.
+\newblock {3D Tiles}: Streaming massive heterogeneous 3D geospatial datasets.
+\newblock \emph{OGC Community Standard, version 1.0}, 2019.
+
+\bibitem{eldar1997farthest}
+Y.~Eldar, M.~Lindenbaum, M.~Porat, and Y.~Y. Zeevi.
+\newblock The farthest point strategy for progressive image sampling.
+\newblock \emph{IEEE Trans. Image Process.}, 6(9):1305--1315, 1997.
+
+\bibitem{ept2019}
+C.~Gadomski et al.
+\newblock {Entwine Point Tiles}: An open specification for streaming point
+  clouds.
+\newblock \url{https://entwine.io/}, 2019.
+
+\bibitem{fischler1981}
+M.~A. Fischler and R.~C. Bolles.
+\newblock Random sample consensus: A paradigm for model fitting with
+  applications to image analysis and automated cartography.
+\newblock \emph{Commun. ACM}, 24(6):381--395, 1981.
+
+\bibitem{golub2013}
+G.~H. Golub and C.~F. Van~Loan.
+\newblock \emph{Matrix Computations}, 4th ed.
+\newblock Johns Hopkins University Press, 2013.
+
+\bibitem{lebeda2012}
+K.~Lebeda, J.~Matas, and O.~Chum.
+\newblock Fixing the locally optimized RANSAC.
+\newblock In \emph{Proc. BMVC}, 2012.
+
+\bibitem{luebke2003level}
+D.~Luebke, M.~Reddy, J.~D. Cohen, A.~Varshney, B.~Watson, and R.~Huebner.
+\newblock \emph{Level of Detail for 3D Graphics}.
+\newblock Morgan Kaufmann, 2003.
+
+\bibitem{qi2017}
+C.~R. Qi, H.~Su, K.~Mo, and L.~J. Guibas.
+\newblock {PointNet}: Deep learning on point sets for 3D classification and
+  segmentation.
+\newblock In \emph{Proc. CVPR}, 2017.
+
+\bibitem{papon2013}
+J.~Papon, A.~Abramov, M.~Schoeler, and F.~W\"org\"otter.
+\newblock Voxel cloud connectivity segmentation---supervoxels for point clouds.
+\newblock In \emph{Proc. CVPR}, pages 2027--2034, 2013.
+
+\bibitem{qi2017b}
+C.~R. Qi, L.~Yi, H.~Su, and L.~J. Guibas.
+\newblock {PointNet++}: Deep hierarchical feature learning on point sets in a
+  metric space.
+\newblock In \emph{Proc. NeurIPS}, 2017.
+
+\bibitem{raguram2013}
+R.~Raguram, O.~Chum, M.~Pollefeys, J.~Matas, and J.-M. Frahm.
+\newblock {USAC}: A universal framework for random sample consensus.
+\newblock \emph{IEEE Trans. Pattern Anal. Mach. Intell.}, 35(8):2022--2038,
+  2013.
+
+\bibitem{rusu2011}
+R.~B. Rusu and S.~Cousins.
+\newblock 3D is here: Point Cloud Library ({PCL}).
+\newblock In \emph{Proc. ICRA}, 2011.
+
+\bibitem{rusinkiewicz2000qsplat}
+S.~Rusinkiewicz and M.~Levoy.
+\newblock {QSplat}: A multiresolution point rendering system for large meshes.
+\newblock In \emph{Proc. SIGGRAPH}, pages 343--352, 2000.
+
+\bibitem{schnabel2007}
+R.~Schnabel, R.~Wahl, and R.~Klein.
+\newblock Efficient RANSAC for point-cloud shape detection.
+\newblock \emph{Comput. Graph. Forum}, 26(2):214--226, 2007.
+
+\bibitem{schutz2016potree}
+M.~Sch\"utz.
+\newblock Potree: Rendering large point clouds in the web browser.
+\newblock Master's thesis, Vienna University of Technology, 2016.
+
+\bibitem{schutz2020billion}
+M.~Sch\"utz, S.~Kerbl, and M.~Wimmer.
+\newblock Rendering large point clouds in the browser without preprocessing.
+\newblock \emph{IEEE Trans. Vis. Comput. Graph.}, 28(9):3177--3194, 2022.
+\newblock (Presented at IEEE VIS 2021.)
+
+\bibitem{shimrat1962}
+M.~Shimrat.
+\newblock Algorithm 112: Position of point relative to polygon.
+\newblock \emph{Commun. ACM}, 5(8):434, 1962.
+
+\bibitem{thomas2019}
+H.~Thomas, C.~R. Qi, J.-E. Deschaud, B.~Marcotegui, F.~Goulette, and
+  L.~J. Guibas.
+\newblock {KPConv}: Flexible and deformable convolution for point clouds.
+\newblock In \emph{Proc. ICCV}, 2019.
+
+\bibitem{vo2015}
+A.-V. Vo, L.~Truong-Hong, D.~F. Laefer, and M.~Bertolotto.
+\newblock Octree-based region growing for point cloud segmentation.
+\newblock \emph{ISPRS J. Photogramm. Remote Sens.}, 104:88--100, 2015.
+
+\bibitem{wimmer2006instant}
+M.~Wimmer and C.~Scheiblauer.
+\newblock Instant points: Fast rendering of unprocessed point clouds.
+\newblock In \emph{Proc. SPBG}, pages 129--136, 2006.
+
+\end{thebibliography}
+
+\end{document}

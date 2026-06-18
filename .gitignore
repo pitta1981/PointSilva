@@ -1,0 +1,12 @@
+.DS_Store
+build/
+build_apple/
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.dylib
+*.dll
+*.exe
+*.app
