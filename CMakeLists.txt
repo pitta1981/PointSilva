@@ -36,6 +36,26 @@ set(SOURCES
     MainWindow.cpp
 )
 
+# ── Optional: ONNX Runtime (KPConv AI semantic classification) ────────────────
+find_path(ONNXRUNTIME_INCLUDE_DIR
+    NAMES onnxruntime_cxx_api.h
+    HINTS
+        /opt/homebrew/include/onnxruntime
+        /opt/homebrew/Cellar/onnxruntime/1.26.0_1/include/onnxruntime
+        /usr/local/include/onnxruntime
+    PATH_SUFFIXES onnxruntime
+)
+find_library(ONNXRUNTIME_LIBRARY
+    NAMES onnxruntime
+    HINTS /opt/homebrew/lib /usr/local/lib
+)
+if(ONNXRUNTIME_INCLUDE_DIR AND ONNXRUNTIME_LIBRARY)
+    message(STATUS "ONNX Runtime: YES  (${ONNXRUNTIME_LIBRARY})")
+    list(APPEND SOURCES KPConvClassifier.cpp)
+else()
+    message(STATUS "ONNX Runtime: NO   (install via: brew install onnxruntime)")
+endif()
+
 if(APPLE)
     list(APPEND SOURCES MacTrackpad.mm)
 endif()
@@ -47,6 +67,12 @@ target_link_libraries(OocViewer PRIVATE
     Qt6::Core Qt6::Widgets Qt6::Concurrent
     ${VTK_LIBRARIES}
 )
+
+if(ONNXRUNTIME_INCLUDE_DIR AND ONNXRUNTIME_LIBRARY)
+    target_include_directories(OocViewer PRIVATE ${ONNXRUNTIME_INCLUDE_DIR})
+    target_link_libraries(OocViewer PRIVATE ${ONNXRUNTIME_LIBRARY})
+    target_compile_definitions(OocViewer PRIVATE HAVE_ONNXRUNTIME)
+endif()
 vtk_module_autoinit(TARGETS OocViewer MODULES ${VTK_LIBRARIES})
 
 # ── Optional: OpenMP acceleration for OOC build ─────────────────────────────
@@ -81,15 +107,22 @@ else()
 endif()
 
 # ── Optional: E57 support ────────────────────────────────────────────────────
-# Install libE57Format: https://github.com/asmaloney/libE57Format
-# Then: cmake .. -DE57Format_DIR=/path/to/libE57Format/install/lib/cmake/E57Format
+# Prefer a system-installed libE57Format; fall back to the bundled submodule.
+# If the submodule is missing: git submodule update --init --recursive
 find_package(E57Format QUIET)
+if(NOT E57Format_FOUND AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/external/libE57Format/CMakeLists.txt")
+    message(STATUS "E57 support:  building from submodule (external/libE57Format)")
+    set(E57_BUILD_TEST    OFF CACHE BOOL "" FORCE)
+    set(E57_BUILD_SHARED  OFF CACHE BOOL "" FORCE)
+    add_subdirectory(external/libE57Format EXCLUDE_FROM_ALL)
+    set(E57Format_FOUND TRUE)
+endif()
 if(E57Format_FOUND)
-    message(STATUS "E57 support:  YES (libE57Format found)")
+    message(STATUS "E57 support:  YES")
     target_link_libraries(OocViewer PRIVATE E57Format)
     target_compile_definitions(OocViewer PRIVATE HAVE_E57)
 else()
-    message(STATUS "E57 support:  NO  (install libE57Format to enable .e57 reading)")
+    message(STATUS "E57 support:  NO  (run: git submodule update --init --recursive)")
 endif()
 
 # ── Optional: LAZ support via PDAL ───────────────────────────────────────────

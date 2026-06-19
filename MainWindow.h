@@ -5,6 +5,9 @@
 #include "DensityMap.h"
 #include "PointMask.h"
 #include "NoiseFilter.h"
+#ifdef HAVE_ONNXRUNTIME
+#include "KPConvClassifier.h"
+#endif
 #include <QMainWindow>
 #include <QPoint>
 #include <QPointF>
@@ -63,6 +66,11 @@ private slots:
     // ── Noise filter ──────────────────────────────────────────────────────────
     void onNoiseClicked();
     void onNoiseDetectionComplete(SelectionResult result);
+#ifdef HAVE_ONNXRUNTIME
+    // ── KPConv AI classifier ──────────────────────────────────────────────────
+    void onKPConvToggled(bool on);
+    void onKPConvClassificationComplete(std::vector<SelectionResult> perClass);
+#endif
 
 private:
     void setupVtk(const QString& oocPath);
@@ -99,6 +107,10 @@ private:
     std::unique_ptr<DensityMap>     densityMap_;
     std::unique_ptr<PointMask>      pointMask_;
     std::unique_ptr<NoiseFilter>    noiseFilter_;
+#ifdef HAVE_ONNXRUNTIME
+    std::unique_ptr<KPConvClassifier> kpconvClassifier_;
+    std::vector<SelectionResult>      kpconvPerClass_;   // last classification result
+#endif
     SelectionResult                 lastSelection_;   // accumulated plane/lasso/noise selection
     // SelectionMode: New=replace current selection, Add=union, Subtract=set-difference.
     // The persistent mode is controlled by modeAddBtn_/modeSubBtn_; Shift/Alt override it.
@@ -121,6 +133,10 @@ private:
     QPushButton*     labelBtn_        = nullptr;   // label lastSelection_
     QPushButton*     unhideAllBtn_    = nullptr;   // clear entire mask
     QPushButton*     noiseBtn_        = nullptr;   // launch NoiseFilter
+#ifdef HAVE_ONNXRUNTIME
+    QPushButton*     kpconvBtn_       = nullptr;   // AI classify (KPConv)
+    bool             kpconvPicking_   = false;     // waiting for a pick click
+#endif
     // ── Selection mode toggle ─────────────────────────────────────────────────
     QPushButton*     modeAddBtn_      = nullptr;   // persistent Add mode
     QPushButton*     modeSubBtn_      = nullptr;   // persistent Subtract mode

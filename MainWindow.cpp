@@ -73,6 +73,7 @@ private:
 #include <cmath>
 #include <cstring>
 
+
 // ── Constructor ───────────────────────────────────────────────────────────────
 
 MainWindow::MainWindow(const QString& oocPath, QWidget* parent)
@@ -174,6 +175,28 @@ void MainWindow::setupVtk(const QString& oocPath)
     noiseFilter_ = std::make_unique<NoiseFilter>(cloud_.get(), this);
     connect(noiseFilter_.get(), &NoiseFilter::detectionComplete,
             this,               &MainWindow::onNoiseDetectionComplete);
+
+#ifdef HAVE_ONNXRUNTIME
+    kpconvClassifier_ = std::make_unique<KPConvClassifier>(cloud_.get(), this);
+    connect(kpconvClassifier_.get(), &KPConvClassifier::classificationComplete,
+            this, &MainWindow::onKPConvClassificationComplete);
+    connect(kpconvClassifier_.get(), &KPConvClassifier::classificationFailed,
+            this, [this](const QString& msg) {
+                if (kpconvBtn_) kpconvBtn_->setEnabled(true);
+                updateStatus("  ⚠ AI classify: " + msg);
+            });
+    connect(kpconvClassifier_.get(), &KPConvClassifier::classificationProgress,
+            this, [this](int done, int total, double eta) {
+                QString msg = QString("  ⏳ AI classify: tile %1/%2").arg(done).arg(total);
+                if (done < total && eta > 0.5) {
+                    int secs = static_cast<int>(std::round(eta));
+                    msg += (secs < 60)
+                        ? QString(" — ETA %1 s").arg(secs)
+                        : QString(" — ETA %1 min").arg(secs / 60);
+                }
+                updateStatus(msg);
+            });
+#endif
 }
 
 // ── Toolbar ───────────────────────────────────────────────────────────────────
@@ -306,6 +329,21 @@ void MainWindow::setupToolbar()
 
     tb->addSeparator();
 
+#ifdef HAVE_ONNXRUNTIME
+    // KPConv semantic classification
+    kpconvBtn_ = new QPushButton("🤖 AI Classify…");
+    kpconvBtn_->setCheckable(true);
+    kpconvBtn_->setToolTip(
+        "Click a point to semantically classify a 10 m sphere using KPConv\n"
+        "(Paris-Lille-3D, 10 classes: ground, buildings, poles, cars, …).\n\n"
+        "Results are shown per class. Pick a class in the dialog to\n"
+        "make it the active selection for Hide / Label.");
+    tb->addWidget(kpconvBtn_);
+    connect(kpconvBtn_, &QPushButton::toggled, this, &MainWindow::onKPConvToggled);
+
+    tb->addSeparator();
+#endif
+
     // Density toggle
     densityBtn_ = new QPushButton("◈ Density");
     densityBtn_->setCheckable(true);
@@ -414,6 +452,38 @@ bool MainWindow::eventFilter(QObject* obj, QEvent* ev)
             return true;   // consume: prevents VTK camera drag
         }
     }
+
+#ifdef HAVE_ONNXRUNTIME
+    if (obj == vtkWidget_ && kpconvPicking_
+        && ev->type() == QEvent::MouseButtonPress) {
+        auto* me = static_cast<QMouseEvent*>(ev);
+        if (me->button() == Qt::LeftButton) {
+            kpconvPicking_ = false;
+            if (kpconvBtn_) kpconvBtn_->setChecked(false);
+
+            const double dpr = vtkWidget_->devicePixelRatioF();
+            int* sz = renderWin_->GetSize();
+            int vtkX = static_cast<int>(std::lround(me->position().x() * dpr));
+            int vtkY = sz[1] - static_cast<int>(std::lround(me->position().y() * dpr));
+
+            vtkNew<vtkPointPicker> picker;
+            picker->SetTolerance(0.005);
+            if (!picker->Pick(vtkX, vtkY, 0, renderer_)) {
+                updateStatus("  ⚠ AI classify: no point picked — click closer to a visible point.");
+                return true;
+            }
+            double* wp = picker->GetPickPosition();
+            if (kpconvBtn_) kpconvBtn_->setEnabled(false);
+            updateStatus("  ⏳ AI classify: running KPConv inference…");
+            kpconvClassifier_->startClassification(
+                static_cast<float>(wp[0]),
+                static_cast<float>(wp[1]),
+                static_cast<float>(wp[2]),
+                10.0f);
+            return true;
+        }
+    }
+#endif
 
     return QMainWindow::eventFilter(obj, ev);
 }
@@ -817,6 +887,136 @@ void MainWindow::onNoiseDetectionComplete(SelectionResult result)
             .arg(result.byNode.size()));
 }
 
+// ── KPConv AI classifier ──────────────────────────────────────────────────────
+#ifdef HAVE_ONNXRUNTIME
+#include <QDialog>
+#include <QListWidget>
+#include <QDialogButtonBox>
+#include <QVBoxLayout>
+#include <QSettings>
+#include <QDir>
+#include <QFileDialog>
+
+void MainWindow::onKPConvToggled(bool on)
+{
+    if (!on) {
+        kpconvPicking_ = false;
+        updateStatus();
+        return;
+    }
+
+    // Resolve model path: use saved setting, or ask the user once.
+    QSettings settings("OocViewer", "OocViewer");
+    QString modelPath = settings.value("kpconv/modelPath").toString();
+
+    if (modelPath.isEmpty() || !QFileInfo::exists(modelPath)) {
+        modelPath = QFileDialog::getOpenFileName(
+            this,
+            "Select KPConv ONNX model",
+            modelPath.isEmpty() ? QDir::homePath() : QFileInfo(modelPath).path(),
+            "ONNX model (*.onnx);;All files (*)");
+        if (modelPath.isEmpty()) {
+            // User cancelled — uncheck the button
+            if (kpconvBtn_) kpconvBtn_->setChecked(false);
+            return;
+        }
+        settings.setValue("kpconv/modelPath", modelPath);
+    }
+
+    kpconvClassifier_->setModelPath(modelPath);
+
+    if (lassoOverlay_) lassoOverlay_->setActive(false);
+    if (lassoBtn_)     lassoBtn_->setChecked(false);
+    if (planeBtn_)     planeBtn_->setChecked(false);
+    planePicking_  = false;
+    kpconvPicking_ = true;
+    updateStatus("  🤖 Click a point to classify the surrounding 10 m sphere with KPConv…");
+}
+
+void MainWindow::onKPConvClassificationComplete(std::vector<SelectionResult> perClass)
+{
+    if (kpconvBtn_) kpconvBtn_->setEnabled(true);
+
+    kpconvPerClass_ = std::move(perClass);
+
+    // Count points per class
+    int total = 0;
+    for (auto& sr : kpconvPerClass_) total += sr.totalSelected;
+    if (total == 0) {
+        updateStatus("  ⚠ AI classify: no points classified.");
+        return;
+    }
+
+    // Build a colour-coded multi-actor overlay, one per class
+    if (selActor_) {
+        renderer_->RemoveActor(selActor_);
+        selActor_ = nullptr;
+    }
+    for (int c = 0; c < KPConvClassifier::NUM_CLASSES; ++c) {
+        const SelectionResult& sr = kpconvPerClass_[c];
+        if (sr.totalSelected == 0) continue;
+        uint8_t r, g, b;
+        KPConvClassifier::classColor(c, r, g, b);
+        highlightSelection(sr, r, g, b);
+    }
+
+    // Show a class-picker dialog
+    auto* dlg  = new QDialog(this);
+    dlg->setWindowTitle("KPConv classification — pick a class");
+    auto* list = new QListWidget(dlg);
+
+    for (int c = 0; c < KPConvClassifier::NUM_CLASSES; ++c) {
+        const SelectionResult& sr = kpconvPerClass_[c];
+        if (sr.totalSelected == 0) continue;
+        uint8_t r, g, b;
+        KPConvClassifier::classColor(c, r, g, b);
+        auto* item = new QListWidgetItem(
+            QString("%1  (%2 pts)")
+                .arg(KPConvClassifier::className(c))
+                .arg(sr.totalSelected));
+        item->setData(Qt::UserRole, c);
+        item->setBackground(QColor(r, g, b, 80));
+        list->addItem(item);
+    }
+    list->setCurrentRow(0);
+
+    auto* btns = new QDialogButtonBox(
+        QDialogButtonBox::Ok | QDialogButtonBox::Cancel, dlg);
+    auto* lay = new QVBoxLayout(dlg);
+    lay->addWidget(new QLabel("Select which class to use as active selection:", dlg));
+    lay->addWidget(list);
+    lay->addWidget(btns);
+
+    connect(btns, &QDialogButtonBox::accepted, dlg, &QDialog::accept);
+    connect(btns, &QDialogButtonBox::rejected, dlg, &QDialog::reject);
+
+    if (dlg->exec() == QDialog::Accepted && list->currentItem()) {
+        int chosenClass = list->currentItem()->data(Qt::UserRole).toInt();
+        lastSelection_ = kpconvPerClass_[chosenClass];
+
+        if (hideBtn_)  hideBtn_->setEnabled(!lastSelection_.byNode.empty());
+        if (labelBtn_) labelBtn_->setEnabled(!lastSelection_.byNode.empty());
+
+        uint8_t cr, cg, cb;
+        KPConvClassifier::classColor(chosenClass, cr, cg, cb);
+        // Re-draw with only the chosen class highlighted in its colour
+        if (selActor_) { renderer_->RemoveActor(selActor_); selActor_ = nullptr; }
+        highlightSelection(lastSelection_, cr, cg, cb);
+
+        updateStatus(
+            QString("  🤖 KPConv [%1]: %2 pts — Hide or Label")
+                .arg(KPConvClassifier::className(chosenClass))
+                .arg(lastSelection_.totalSelected));
+    } else {
+        // User cancelled — clear the overlay
+        if (selActor_) { renderer_->RemoveActor(selActor_); selActor_ = nullptr; }
+        renderWin_->Render();
+        updateStatus();
+    }
+    dlg->deleteLater();
+}
+#endif
+
 // ═════════════════════════════════════════════════════════════════════════════
 // File-open support  (added after initial implementation)
 // ═════════════════════════════════════════════════════════════════════════════
@@ -852,6 +1052,22 @@ void MainWindow::setupMenuBar()
     );
 
     fileMenu->addSeparator();
+#ifdef HAVE_ONNXRUNTIME
+    fileMenu->addAction("Set AI model (KPConv)…", this, [this] {
+        QSettings settings("OocViewer", "OocViewer");
+        QString current = settings.value("kpconv/modelPath").toString();
+        QString path = QFileDialog::getOpenFileName(
+            this, "Select KPConv ONNX model",
+            current.isEmpty() ? QDir::homePath() : QFileInfo(current).path(),
+            "ONNX model (*.onnx);;All files (*)");
+        if (!path.isEmpty()) {
+            settings.setValue("kpconv/modelPath", path);
+            if (kpconvClassifier_) kpconvClassifier_->setModelPath(path);
+            updateStatus("  🤖 AI model set: " + QFileInfo(path).fileName());
+        }
+    });
+    fileMenu->addSeparator();
+#endif
     fileMenu->addAction("&Quit", QKeySequence::Quit, qApp, &QApplication::quit);
 }
 
@@ -1029,6 +1245,12 @@ void MainWindow::openCloud(const QString& oocPath)
     pointMask_.reset();
     planePicking_ = false;
     if (planeBtn_) planeBtn_->setChecked(false);
+#ifdef HAVE_ONNXRUNTIME
+    kpconvClassifier_.reset();
+    kpconvPerClass_.clear();
+    kpconvPicking_ = false;
+    if (kpconvBtn_) { kpconvBtn_->setChecked(false); kpconvBtn_->setEnabled(true); }
+#endif
     QThreadPool::globalInstance()->waitForDone();
 
     // Reset density state for the new cloud
@@ -1066,6 +1288,32 @@ void MainWindow::openCloud(const QString& oocPath)
     connect(noiseFilter_.get(), &NoiseFilter::detectionComplete,
             this,               &MainWindow::onNoiseDetectionComplete);
     if (noiseBtn_) noiseBtn_->setEnabled(true);
+
+#ifdef HAVE_ONNXRUNTIME
+    // ── KPConv classifier ───────────────────────────────────────────────────
+    {
+        kpconvClassifier_ = std::make_unique<KPConvClassifier>(cloud_.get(), this);
+        connect(kpconvClassifier_.get(), &KPConvClassifier::classificationComplete,
+                this, &MainWindow::onKPConvClassificationComplete);
+        connect(kpconvClassifier_.get(), &KPConvClassifier::classificationFailed,
+                this, [this](const QString& msg) {
+                    if (kpconvBtn_) kpconvBtn_->setEnabled(true);
+                    updateStatus("  ⚠ AI classify: " + msg);
+                });
+        connect(kpconvClassifier_.get(), &KPConvClassifier::classificationProgress,
+                this, [this](int done, int total, double eta) {
+                    QString msg = QString("  ⏳ AI classify: tile %1/%2").arg(done).arg(total);
+                    if (done < total && eta > 0.5) {
+                        int secs = static_cast<int>(std::round(eta));
+                        msg += (secs < 60)
+                            ? QString(" — ETA %1 s").arg(secs)
+                            : QString(" — ETA %1 min").arg(secs / 60);
+                    }
+                    updateStatus(msg);
+                });
+        if (kpconvBtn_) kpconvBtn_->setEnabled(true);
+    }
+#endif
 
     // Reset selection state
     lastSelection_ = {};
