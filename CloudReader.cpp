@@ -5,6 +5,11 @@
 #include <cstring>
 #include <cmath>
 #include <algorithm>
+#include <future>
+
+#if defined(_OPENMP)
+#  include <omp.h>
+#endif
 
 // ── Platform memory query (used by shouldUseStreaming/availableSystemMemoryBytes) ──
 #if defined(_WIN32)
@@ -382,21 +387,56 @@ bool CloudReader::readLas(const QString& path, BatchCb cb, QString* error)
 
     f.seekg(hdr.offsetToPoints);
 
-    const size_t CHUNK = 65536;
-    std::vector<uint8_t>  buf(CHUNK * hdr.pointRecordLen);
-    std::vector<Point3f>  batch;
-    batch.reserve(CHUNK);
+    // ── Chunked read with parallel decode + read-ahead ───────────────────────
+    // Two independent speed-ups over the naive read-then-decode-then-read loop:
+    //   1. Read-ahead (double buffer): while the CPU decodes the current chunk,
+    //      a background thread reads the *next* chunk from disk, so I/O and
+    //      compute overlap instead of alternating (idle disk during decode,
+    //      idle CPU during read).
+    //   2. Parallel decode (OpenMP): the per-point scale/offset math and colour
+    //      are embarrassingly parallel — each point i writes only batch[i], so
+    //      the chunk is decoded across all cores with no synchronisation.
+    // Larger chunks (vs the old 64 k) amortise per-iteration and thread-spawn
+    // overhead and give OpenMP enough work per parallel region.
+    const size_t recLen = hdr.pointRecordLen;
+    const size_t CHUNK  = 1u << 20;   // 1 M points/chunk (~record-len × 1 MB)
 
+    std::vector<uint8_t> bufA(CHUNK * recLen), bufB(CHUNK * recLen);
+    std::vector<uint8_t>* cur = &bufA;
+    std::vector<uint8_t>* nxt = &bufB;
+
+    // Reads up to `want` points into buffer `b`; returns how many were read.
+    // Runs on this thread for the first chunk and on an async thread thereafter.
+    auto readChunk = [&f, recLen](std::vector<uint8_t>* b, int64_t want) -> size_t {
+        if (want <= 0) return 0;
+        const size_t toRead = static_cast<size_t>(want);
+        f.read(reinterpret_cast<char*>(b->data()),
+               static_cast<std::streamsize>(toRead * recLen));
+        return static_cast<size_t>(f.gcount()) / recLen;
+    };
+
+    std::vector<Point3f> batch;
     int64_t totalRead = 0;
-    while (totalRead < nPts) {
-        size_t toRead = static_cast<size_t>(std::min<int64_t>(CHUNK, nPts - totalRead));
-        f.read(reinterpret_cast<char*>(buf.data()),
-               static_cast<std::streamsize>(toRead * hdr.pointRecordLen));
-        if (!f && f.gcount() == 0) break;
-        size_t got = static_cast<size_t>(f.gcount()) / hdr.pointRecordLen;
 
-        for (size_t i = 0; i < got; ++i) {
-            const uint8_t* p = buf.data() + i * hdr.pointRecordLen;
+    // Prime the pipeline: read the first chunk synchronously.
+    size_t got = readChunk(cur, std::min<int64_t>(static_cast<int64_t>(CHUNK), nPts));
+
+    while (got > 0) {
+        // Kick off the next chunk's read NOW so it overlaps the decode below.
+        const int64_t remainingAfter = nPts - totalRead - static_cast<int64_t>(got);
+        std::future<size_t> nextRead;
+        if (remainingAfter > 0)
+            nextRead = std::async(std::launch::async, readChunk, nxt,
+                                  std::min<int64_t>(static_cast<int64_t>(CHUNK), remainingAfter));
+
+        // Decode the current chunk in parallel: point i is fully independent.
+        batch.resize(got);
+        const uint8_t* base = cur->data();
+#if defined(_OPENMP)
+#       pragma omp parallel for schedule(static)
+#endif
+        for (int64_t i = 0; i < static_cast<int64_t>(got); ++i) {
+            const uint8_t* p = base + static_cast<size_t>(i) * recLen;
 
             int32_t rawX, rawY, rawZ;
             std::memcpy(&rawX, p + 0, 4);
@@ -419,13 +459,15 @@ bool CloudReader::readLas(const QString& path, BatchCb cb, QString* error)
                 elevColor(t, r, g, b);
             }
 
-            batch.push_back({x, y, z, r, g, b, 0});
+            batch[static_cast<size_t>(i)] = {x, y, z, r, g, b, 0};
         }
+
         totalRead += static_cast<int64_t>(got);
-        cb(std::move(batch), nPts);
-        batch.clear();
-        batch.reserve(CHUNK);
-        if (got < toRead) break;   // short read = EOF
+        cb(std::move(batch), nPts);   // consumer copies elements out; buffer is reused
+
+        // Collect the read-ahead result and flip buffers for the next iteration.
+        got = (remainingAfter > 0) ? nextRead.get() : 0;
+        std::swap(cur, nxt);
     }
 
     qInfo() << "LAS: read" << totalRead << "/" << nPts << "points";

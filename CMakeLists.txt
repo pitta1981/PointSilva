@@ -64,9 +64,15 @@ endif()
 add_executable(OocViewer ${SOURCES})
 
 target_include_directories(OocViewer PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+
+# std::async / std::future in CloudReader need a threading runtime (pthread on
+# Unix). Qt already pulls it in transitively, but link it explicitly to be safe.
+find_package(Threads REQUIRED)
+
 target_link_libraries(OocViewer PRIVATE
     Qt6::Core Qt6::Widgets Qt6::Concurrent
     ${VTK_LIBRARIES}
+    Threads::Threads
 )
 
 if(ONNXRUNTIME_INCLUDE_DIR AND ONNXRUNTIME_LIBRARY)
