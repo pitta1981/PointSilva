@@ -166,12 +166,18 @@ static int allocNode(std::vector<NodeDesc>& nodes) {
 // ── OocCloud::buildNode ──────────────────────────────────────────────────────
 //   Recursive DFS octree builder.
 //
-//   Key design decisions vs. previous version:
-//   1. Node point data is written to outFile_ immediately and the vector freed,
-//      so peak RAM ≈ 1× input array (not 2×).
-//   2. The octant partition uses counting sort on the SAME vector (one alloc,
-//      one pass) instead of 8 separate push_back loops (two passes, 8 allocs).
-//   3. shrink_to_fit() calls are removed — they force realloc for no gain.
+//   Memory strategy (a node processing M points determines peak RAM):
+//   1. The internal-node subsample is extracted by compacting pts IN PLACE
+//      (survivors moved to the front, then pts.resize) — no second M-sized
+//      "remaining" buffer is allocated.
+//   2. The octant partition is a counting sort: pts (M) is scattered once into
+//      a single "sorted" buffer (M). Transient peak here is 2× M.
+//   3. pts is freed (swap-with-empty) right after the scatter, and "sorted" is
+//      freed right after the child slices are cut — so neither survives into the
+//      recursion. Without these explicit frees, clear() would keep the capacity
+//      alive and drive the root-level peak to ~3× M.
+//   4. Node point data is written to outFile_ immediately (writePoints), so the
+//      payload never accumulates across nodes.
 
 bool OocCloud::buildNode(std::vector<Point3f>& pts,
                           const float bmin[3], const float bmax[3],
@@ -240,9 +246,7 @@ bool OocCloud::buildNode(std::vector<Point3f>& pts,
         return writePoints(pts);
     }
 
-    // ── Extract subsample (every stride-th point) ────────────────────────────
-    // Build myPts and remaining in a single pass; remaining is written back
-    // into pts using move-semantics (avoids a second allocation).
+    // ── Extract subsample (every stride-th point), compacting in place ───────
     // Nodo interno: NON tiene tutti i punti, solo un sottocampione fino a
     // INTERNAL_MAX (es. per il LOD "da lontano" — vedi LodManager). "stride"
     // è il passo di campionamento: se count=800.000 e INTERNAL_MAX=8000,
@@ -253,28 +257,25 @@ bool OocCloud::buildNode(std::vector<Point3f>& pts,
 
     std::vector<Point3f> myPts;
     myPts.reserve(INTERNAL_MAX);
-    std::vector<Point3f> remaining;
-    remaining.reserve(static_cast<size_t>(count - INTERNAL_MAX));
 
+    // Ottimizzazione RAM: invece di allocare un secondo vettore "remaining"
+    // grande quanto pts per i punti non campionati (picco 2× pts, che alla
+    // radice sono gigabyte), si COMPATTA pts in place. I punti campionati
+    // vanno in myPts; i sopravvissuti vengono spostati in testa a pts stesso
+    // (writePos <= i sempre, quindi non si sovrascrive mai un punto non ancora
+    // letto). Point3f è POD (trivially copyable): l'assegnazione basta, niente
+    // move espliciti. Alla fine pts contiene i soli sopravvissuti in [0,writePos).
+    int64_t writePos = 0;
     for (int64_t i = 0; i < count; ++i) {
-        // Every stride-th point contributes to this internal node's resident
-        // sample (myPts), up to INTERNAL_MAX.
-        // Remaining points are deferred to child octants.
-        // Ogni punto va in UNA delle due liste, mai in entrambe: i punti del
-        // campione (myPts) vengono "consumati" qui e non scenderanno più nei
-        // figli; solo "remaining" verrà ripartito negli 8 sotto-ottanti sotto.
-        // std::move evita di copiare i 16 byte del punto: si sposta e basta.
         if (i % stride == 0 && static_cast<int>(myPts.size()) < INTERNAL_MAX)
-            myPts.push_back(std::move(pts[i]));
+            myPts.push_back(pts[static_cast<size_t>(i)]);
         else
-            remaining.push_back(std::move(pts[i]));
+            pts[static_cast<size_t>(writePos++)] = pts[static_cast<size_t>(i)];
     }
-    // Release both size and capacity so the next allocation (sorted) doesn't
-    // have to compete for RAM with the now-dead input array.
-    // pts è stato svuotato dai move sopra ma la sua capacità (memoria
-    // allocata) resterebbe riservata finché la variabile è viva; scambiandola
-    // con un vettore vuoto temporaneo ("dead") la libera immediatamente.
-    { std::vector<Point3f> dead; dead.swap(pts); }
+    pts.resize(static_cast<size_t>(writePos));
+    // pts è ora il nostro unico buffer di lavoro con i punti da ripartire.
+    // La sua capacity resta pari a count finché non viene liberato dopo lo
+    // scatter in "sorted" più sotto — nessun secondo array grande quanto pts.
 
     // Write this internal node's representative subsample now; the remainder
     // is what gets spatially repartitioned among children.
@@ -283,7 +284,7 @@ bool OocCloud::buildNode(std::vector<Point3f>& pts,
     // livello dell'octree indipendentemente da quanto dei figli è caricato.
     if (!writePoints(myPts)) return false;
 
-    // ── Partition remaining by octant using counting sort (O(N), 1 alloc) ───
+    // ── Partition surviving points by octant using counting sort (O(N)) ──────
     // Stessa identica idea di binning geometrico vista in buildStreaming
     // (centro della cella corrente -> 3 confronti -> chiave a 3 bit 0..7),
     // qui applicata ricorsivamente ad ogni livello dell'octree: cx/cy/cz sono
@@ -298,6 +299,8 @@ bool OocCloud::buildNode(std::vector<Point3f>& pts,
              | ((p.z >= cz) ? 4 : 0);
     };
 
+    const int64_t remCount = writePos;   // punti sopravvissuti da ripartire
+
     // Invece di 8 vector separati (un push_back loop per ottante, con 8
     // riallocazioni indipendenti), si usa un counting sort: prima si contano
     // quanti punti cadono in ciascun ottante (counts[0..7])...
@@ -308,10 +311,10 @@ bool OocCloud::buildNode(std::vector<Point3f>& pts,
     // 32-bit int once n × threadCount exceeds 2^31 (e.g. 67M pts × 32 threads).
     int64_t counts[8] = {};
 #if defined(_OPENMP)
-    const bool useParallelPartition = (!omp_in_parallel() && remaining.size() >= 100000);
+    const bool useParallelPartition = (!omp_in_parallel() && remCount >= 100000);
     int threadCount = 1;
     std::vector<std::array<int64_t, 8>> localCounts;
-    if (!remaining.empty() && useParallelPartition) {
+    if (remCount > 0 && useParallelPartition) {
         const int maxThreads = std::max(1, omp_get_max_threads());
         localCounts.assign(static_cast<size_t>(maxThreads), std::array<int64_t, 8>{});
 
@@ -325,21 +328,21 @@ bool OocCloud::buildNode(std::vector<Point3f>& pts,
             auto& local = localCounts[static_cast<size_t>(tid)];
             local.fill(0);
 
-            const int64_t n     = static_cast<int64_t>(remaining.size());
+            const int64_t n     = remCount;
             const int64_t start = (n * tid) / threadCount;
             const int64_t end   = (n * (tid + 1)) / threadCount;
             for (int64_t idx = start; idx < end; ++idx)
-                ++local[octKey(remaining[static_cast<size_t>(idx)])];
+                ++local[octKey(pts[static_cast<size_t>(idx)])];
         }
 
         for (int t = 0; t < threadCount; ++t)
             for (int i = 0; i < 8; ++i)
                 counts[i] += localCounts[static_cast<size_t>(t)][i];
     } else {
-        for (const auto& p : remaining) ++counts[octKey(p)];
+        for (const auto& p : pts) ++counts[octKey(p)];
     }
 #else
-    for (const auto& p : remaining) ++counts[octKey(p)];
+    for (const auto& p : pts) ++counts[octKey(p)];
 #endif
 
     // Prefix-sum → starting offsets.
@@ -354,14 +357,14 @@ bool OocCloud::buildNode(std::vector<Point3f>& pts,
     for (int i = 1; i < 8; ++i) offsets[i] = offsets[i-1] + counts[i-1];
 
     // Scatter into sorted array
-    // Una singola allocazione della dimensione esatta (remaining.size()),
-    // poi ogni punto viene scritto direttamente nella sua posizione finale
+    // Una singola allocazione della dimensione esatta (remCount), poi ogni
+    // punto viene scritto direttamente nella sua posizione finale
     // (pos[octKey(p)]++, che avanza dentro il blocco del suo ottante): alla
     // fine "sorted" contiene tutti i punti raggruppati per ottante, pronti
     // per essere tagliati a fette con offsets[i]/counts[i] più sotto.
-    std::vector<Point3f> sorted(remaining.size());
+    std::vector<Point3f> sorted(static_cast<size_t>(remCount));
 #if defined(_OPENMP)
-    if (!remaining.empty()) {
+    if (remCount > 0) {
         if (useParallelPartition && threadCount > 1) {
             // threadOffsets[t][oct] gives thread t a private contiguous write
             // interval inside octant oct. This removes the need for atomics.
@@ -378,11 +381,11 @@ bool OocCloud::buildNode(std::vector<Point3f>& pts,
             {
                 const int tid = omp_get_thread_num();
                 auto pos = threadOffsets[static_cast<size_t>(tid)];
-                const int64_t n     = static_cast<int64_t>(remaining.size());
+                const int64_t n     = remCount;
                 const int64_t start = (n * tid) / threadCount;
                 const int64_t end   = (n * (tid + 1)) / threadCount;
                 for (int64_t idx = start; idx < end; ++idx) {
-                    auto& p = remaining[static_cast<size_t>(idx)];
+                    auto& p = pts[static_cast<size_t>(idx)];
                     const int key = octKey(p);
                     // Point order inside one octant is not semantically
                     // relevant, only the partition boundaries are.
@@ -391,16 +394,20 @@ bool OocCloud::buildNode(std::vector<Point3f>& pts,
             }
         } else {
             int64_t pos[8]; std::copy(offsets, offsets + 8, pos);
-            for (auto& p : remaining) sorted[static_cast<size_t>(pos[octKey(p)]++)] = std::move(p);
+            for (auto& p : pts) sorted[static_cast<size_t>(pos[octKey(p)]++)] = std::move(p);
         }
     }
 #else
     {
         int64_t pos[8]; std::copy(offsets, offsets + 8, pos);
-        for (auto& p : remaining) sorted[static_cast<size_t>(pos[octKey(p)]++)] = std::move(p);
+        for (auto& p : pts) sorted[static_cast<size_t>(pos[octKey(p)]++)] = std::move(p);
     }
 #endif
-    remaining.clear();
+    // pts svuotato in "sorted": libera subito la sua capacity (era grande
+    // quanto il conteggio del nodo) invece di trascinarla per tutta la fase
+    // figli + ricorsione. Swap con un vettore vuoto è l'unico modo per
+    // restituire davvero la memoria (clear() manterrebbe la capacity).
+    { std::vector<Point3f> dead; dead.swap(pts); }
 
     // ── Recurse into non-empty octants ───────────────────────────────────────
     // Struttura di appoggio: raccoglie tutto il necessario per la chiamata
@@ -449,6 +456,13 @@ bool OocCloud::buildNode(std::vector<Point3f>& pts,
 
         children.push_back(std::move(child));
     }
+
+    // I punti sono ora tutti nelle slice dei figli (children[*].pts): "sorted"
+    // non serve più. Liberarne subito la capacity (grande quanto il nodo) evita
+    // che resti allocata in parallelo alla ricorsione sottostante, che a sua
+    // volta rialloca i propri buffer — senza questo swap il picco al livello
+    // radice sarebbe sorted(N) + children(N) durante tutta la ricorsione.
+    { std::vector<Point3f> dead; dead.swap(sorted); }
 
 #if defined(_OPENMP)
     // Si parallelizza SOLO al primo livello di split (level==0) e solo se
@@ -679,7 +693,7 @@ bool OocCloud::buildStreaming(const QString& outPath,
 
     // 2-level split → 64 sectors.
     // For a 1.28 B-point cloud: each sector ≈ 20 M pts = 320 MB.
-    // Peak RAM per sector ≈ 2× sector size (remaining + sorted in buildNode) ≈ 640 MB.
+    // Peak RAM per sector ≈ 2× sector size (pts + sorted transient in buildNode) ≈ 640 MB.
     // This is ~8× less than the original 8-sector approach (2.56 GB per sector).
     // In pratica: invece di dividere lo spazio una volta sola in 8 parti (8^1),
     // lo si divide due volte (8^2 = 64): ogni ottante di livello 0 viene a sua
