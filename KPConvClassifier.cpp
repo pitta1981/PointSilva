@@ -14,7 +14,7 @@
 static constexpr int N1 = 128;
 static constexpr int N2 = 32;
 static constexpr int N3 = 8;
-static constexpr int K  = 16;   // max neighbours per query point
+static constexpr int K  = 25;   // max neighbours per query point
 
 // ── Voxel sizes / search radii (from training config) ────────────────────────
 static constexpr float VS1 = 0.20f, VS2 = 0.40f, VS3 = 0.80f;

@@ -31,6 +31,7 @@ set(SOURCES
     LassoSelector.cpp
     LassoOverlay.cpp
     PlaneSelector.cpp
+    NeighborSearch.cpp
     PointMask.cpp
     NoiseFilter.cpp
     MainWindow.cpp

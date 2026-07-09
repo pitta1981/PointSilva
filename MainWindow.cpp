@@ -60,6 +60,7 @@ private:
 #include <QLabel>
 #include <QSlider>
 #include <QDoubleSpinBox>
+#include <QSpinBox>
 #include <QPushButton>
 #include <QTimer>
 #include <QStatusBar>
@@ -79,22 +80,37 @@ private:
 MainWindow::MainWindow(const QString& oocPath, QWidget* parent)
     : QMainWindow(parent)
 {
+    // The window is intentionally initialized in this order:
+    // 1) create VTK scene + data back-end,
+    // 2) create UI controls bound to that back-end,
+    // 3) trigger first camera fit + first LOD render.
+    //
+    // This prevents early UI callbacks from firing against null subsystems.
     setWindowTitle("OOC Viewer  —  " + QFileInfo(oocPath).fileName());
+    // setupVtk è il punto in cui il .ooc viene effettivamente aperto e la
+    // nuvola di punti caricata (vedi cloud_->load più sotto): tutto il resto
+    // (toolbar, menu, primo render) dipende dal fatto che cloud_ sia pronto.
     setupVtk(oocPath);
     setupToolbar();
     setupMenuBar();
 
     // Debounce timer: when the camera stops moving, do a full-quality update.
+    // Timer "single shot" riarmato ad ogni InteractionEvent (vedi cbInteract
+    // in setupVtk): se non arriva un altro evento entro 120 ms la camera è
+    // considerata ferma e scatta onCameraStill(), che passa il LodManager
+    // dalla LOD "interattiva" (budget punti ridotto, SSE più permissivo,
+    // per restare fluido durante drag/zoom) alla LOD "ferma" (piena qualità).
     stillTimer_ = new QTimer(this);
     stillTimer_->setSingleShot(true);
     stillTimer_->setInterval(120);   // ms
     connect(stillTimer_, &QTimer::timeout, this, &MainWindow::onCameraStill);
 
     // Initial render
-    fitCamera();
-    lodMgr_->updateScene();
-    renderWin_->Render();
-    updateStatus();
+    // Primo disegno della nuvola, eseguito una sola volta all'avvio:
+    fitCamera();             // posiziona la camera per inquadrare l'intero bounding box della nuvola
+    lodMgr_->updateScene();  // sceglie i nodi visibili per la camera appena impostata e ricostruisce l'actor
+    renderWin_->Render();    // chiede a VTK/OpenGL di disegnare il frame sullo schermo
+    updateStatus();          // aggiorna la status bar (es. conteggio punti/nodi visibili)
 }
 
 MainWindow::~MainWindow() = default;
@@ -104,21 +120,35 @@ MainWindow::~MainWindow() = default;
 void MainWindow::setupVtk(const QString& oocPath)
 {
     // ── Widget + render window ───────────────────────────────────────────────
+    // Widget Qt che ospita la scena VTK; diventa il widget centrale della
+    // finestra (occupa tutto lo spazio sotto toolbar/menu).
     vtkWidget_ = new QVTKOpenGLNativeWidget(this);
     setCentralWidget(vtkWidget_);
 
+    // Render window VTK collegata al widget Qt: è la superficie su cui VTK
+    // disegna effettivamente (OpenGL).
     renderWin_ = vtkSmartPointer<vtkGenericOpenGLRenderWindow>::New();
     vtkWidget_->setRenderWindow(renderWin_);
 
+    // Renderer: contiene attori/camera per una singola vista 3D; qui se ne
+    // usa uno solo, con sfondo grigio-blu scuro.
     renderer_ = vtkSmartPointer<vtkRenderer>::New();
     renderer_->SetBackground(0.12, 0.12, 0.14);
     renderWin_->AddRenderer(renderer_);
 
+    // Ownership model:
+    // - Qt owns vtkWidget_ as central widget.
+    // - vtkWidget_ owns the underlying interactor lifecycle.
+    // - vtkSmartPointer-owned VTK objects use ref-counting and are safe across
+    //   callback registration as long as this MainWindow exists.
+
     // ── Custom interactor style (trackball) ──────────────────────────────────
     //   Lasso drawing is handled by the Qt overlay below, not by VTK events.
+    // Stile di interazione custom (rotazione/pan/zoom "a trackball" attorno
+    // alla nuvola) al posto di quello di default di VTK.
     style_ = vtkSmartPointer<PointCloudInteractorStyle>::New();
 
-    auto* iren = vtkWidget_->interactor();
+    auto* iren = vtkWidget_->interactor();   // gestore eventi mouse/tastiera della render window
     iren->SetInteractorStyle(style_);
 
     // ── Lasso overlay (Qt) — sits on top of the VTK widget ───────────────────
@@ -130,53 +160,131 @@ void MainWindow::setupVtk(const QString& oocPath)
     };
     vtkWidget_->installEventFilter(this);   // resize overlay with the widget
 
+    // Lasso overlay is a pure Qt layer in front of VTK:
+    // - drawing and polygon acquisition are done in widget space,
+    // - point querying still happens in OOC data space after coordinate
+    //   conversion (see onLassoDrawn).
+
     // ── Bridge VTK interaction events to Qt slots ────────────────────────────
     //    vtkCallbackCommand carries a raw pointer to this MainWindow; safe
     //    because the observer is removed when iren is destroyed (which happens
     //    before ~MainWindow finishes).
+    // Questo è il meccanismo che collega "la camera si sta muovendo" alla
+    // scelta di livello di dettaglio (LOD) da mostrare: VTK non conosce Qt,
+    // quindi si usa un vtkCallbackCommand "a basso livello" (funzione C con
+    // client-data grezzo) invece di un Qt connect, e da lì si richiama il
+    // relativo slot su MainWindow.
     auto cbInteract = vtkSmartPointer<vtkCallbackCommand>::New();
     cbInteract->SetCallback([](vtkObject*, unsigned long, void* cd, void*) {
+        // Scatta ad OGNI variazione della camera durante il drag (rotazione,
+        // pan, zoom): passa il LodManager in modalità "interacting" (budget
+        // punti ridotto/SSE più permissivo) per restare fluido.
         reinterpret_cast<MainWindow*>(cd)->onCameraInteracting();
     });
     cbInteract->SetClientData(this);
 
     auto cbEnd = vtkSmartPointer<vtkCallbackCommand>::New();
     cbEnd->SetCallback([](vtkObject*, unsigned long, void* cd, void*) {
+        // Scatta al rilascio del mouse (fine interazione): richiede subito
+        // un render a piena qualità (lo stillTimer_ fa da rete di sicurezza
+        // nel caso l'evento di fine interazione non arrivi).
         reinterpret_cast<MainWindow*>(cd)->onCameraStill();
     });
     cbEnd->SetClientData(this);
 
+    // Registra i due callback come osservatori degli eventi dell'interactor:
+    // da qui in poi ogni movimento di camera aggiorna automaticamente cosa
+    // viene disegnato, senza bisogno di polling.
     iren->AddObserver(vtkCommand::InteractionEvent, cbInteract);
     iren->AddObserver(vtkCommand::EndInteractionEvent, cbEnd);
 
+    // Event bridge strategy:
+    // InteractionEvent gives responsive coarse updates while the camera moves.
+    // EndInteractionEvent and stillTimer_ converge to a full-quality refresh.
+
     // ── Point cloud logic ────────────────────────────────────────────────────
-    cloudPath_ = oocPath;
+    cloudPath_ = oocPath;               // percorso salvato per usi successivi (es. sidecar .ooc1mask)
     cloud_ = std::make_unique<OocCloud>();
+    // Questo è il vero e proprio "import" della nuvola in memoria: OocCloud
+    // apre il file .ooc, ne legge (tipicamente via mmap) l'indice
+    // dell'octree e i metadati dei nodi, senza necessariamente materializzare
+    // subito tutti i punti (i dati dei singoli nodi vengono poi caricati on
+    // demand da LodManager tramite loadNodeData). Se il file non è valido o
+    // non è leggibile, l'app termina con un errore fatale: da qui in poi
+    // cloud_ è garantito essere valido e utilizzabile da tutte le altre
+    // sottocomponenti (LodManager, selettori, ecc.).
     if (!cloud_->load(oocPath)) {
         qFatal("Cannot load OOC cloud: %s", qUtf8Printable(oocPath));
     }
 
+    // Da qui in poi la nuvola di punti è considerata "importata": tutto ciò
+    // che segue costruisce le sottocomponenti (LOD, selezione, maschere,
+    // classificatore AI) sopra a cloud_, già pronto.
+
+    // ── LodManager: il vero motore della visualizzazione ────────────────────
+    // È l'oggetto che decide, frame per frame, QUALI nodi dell'octree
+    // disegnare e con che dettaglio, e che li fonde in un SINGOLO vtkActor
+    // (una sola draw call) aggiunto a renderer_. Non carica mai l'intera
+    // nuvola: parte dai livelli alti (grossolani) e li raffina solo dove
+    // servono più dettagli (vedi selectNodes/SSE in LodManager.cpp).
+    // Da questo momento in poi tutto il rendering della nuvola passa da qui;
+    // MainWindow si limita a dirgli "la camera è cambiata, aggiornati"
+    // (vedi updateScene() più sotto e onCameraInteracting/onCameraStill).
     lodMgr_   = std::make_unique<LodManager>(cloud_.get(), renderer_, this);
+
+    // Selettori di query (lazo/piano): NON disegnano nulla direttamente, ma
+    // interrogano cloud_ in modo asincrono e producono un SelectionResult
+    // (nodo -> indici locali dei punti che rientrano nella selezione). Il
+    // rendering dell'evidenziazione avviene comunque tramite lodMgr_/actor
+    // dedicati creati dagli slot collegati sotto.
     lassoSel_ = std::make_unique<LassoSelector>(cloud_.get(), this);
     planeSel_ = std::make_unique<PlaneSelector>(cloud_.get(), this);
+    neighborSearch_ = std::make_unique<NeighborSearch>(cloud_.get(), this);
 
+    // Core responsibilities of runtime subsystems:
+    // - OocCloud: index metadata + node payload loading.
+    // - LodManager: visible node selection + VTK actor updates.
+    // - LassoSelector/PlaneSelector/NoiseFilter: asynchronous query engines
+    //   producing SelectionResult (nodeIdx -> local point indices).
+    // - NeighborSearch: K-nearest/radius query engine over the FULL octree,
+    //   producing a NeighborResult (resolved point coordinates directly).
+
+    // Quando una selezione asincrona finisce, gli slot sotto costruiscono la
+    // geometria di evidenziazione (fuori da questo blocco) e forzano un
+    // nuovo render: la selezione "si vede" solo dopo questo callback.
     connect(lassoSel_.get(), &LassoSelector::selectionComplete,
             this,            &MainWindow::onSelectionComplete);
     connect(planeSel_.get(), &PlaneSelector::selectionComplete,
             this,            &MainWindow::onPlaneSelectionComplete);
+    connect(neighborSearch_.get(), &NeighborSearch::queryComplete,
+            this,                 &MainWindow::onNeighborQueryComplete);
 
-    // PointMask
+    // ── PointMask: punti nascosti dalla visualizzazione ──────────────────────
+    // Bitmap persistente (un flag per punto) che marca i punti "nascosti"
+    // dall'utente (bottone Hide). Viene inizializzata sulla forma di cloud_ e
+    // ricaricata da un file sidecar accanto al .ooc, se presente.
     pointMask_ = std::make_unique<PointMask>();
     pointMask_->init(*cloud_);
     pointMask_->load(cloudPath_ + ".ooc1mask");
+    // Collegando la maschera al LodManager, quest'ultimo la consulta ad ogni
+    // rebuild dell'actor e scarta i punti mascherati PRIMA di caricarli in
+    // VTK: nascondere punti non serve solo a livello grafico, riduce anche i
+    // dati effettivamente inviati alla GPU.
     lodMgr_->setPointMask(pointMask_.get());
 
-    // NoiseFilter
+    // NoiseFilter: come i selettori, è un motore di query asincrono (rileva
+    // outlier/rumore) che non disegna nulla di per sé; il risultato viene
+    // poi trasformato in selezione/evidenziazione dallo slot collegato.
     noiseFilter_ = std::make_unique<NoiseFilter>(cloud_.get(), this);
     connect(noiseFilter_.get(), &NoiseFilter::detectionComplete,
             this,               &MainWindow::onNoiseDetectionComplete);
 
 #ifdef HAVE_ONNXRUNTIME
+    // Classificatore AI (KPConv, opzionale, richiede ONNXRuntime a compile
+    // time): assegna una classe semantica ai punti in background, tile per
+    // tile. Anche qui: nessun disegno diretto, solo segnali di
+    // avanzamento/completamento che aggiornano la status bar e (a
+    // classificazione completata) i colori/etichette mostrati dal LodManager.
     kpconvClassifier_ = std::make_unique<KPConvClassifier>(cloud_.get(), this);
     connect(kpconvClassifier_.get(), &KPConvClassifier::classificationComplete,
             this, &MainWindow::onKPConvClassificationComplete);
@@ -187,6 +295,8 @@ void MainWindow::setupVtk(const QString& oocPath)
             });
     connect(kpconvClassifier_.get(), &KPConvClassifier::classificationProgress,
             this, [this](int done, int total, double eta) {
+                // Messaggio di avanzamento mostrato nella status bar, con ETA
+                // stimata in secondi o minuti a seconda della durata residua.
                 QString msg = QString("  ⏳ AI classify: tile %1/%2").arg(done).arg(total);
                 if (done < total && eta > 0.5) {
                     int secs = static_cast<int>(std::round(eta));
@@ -329,6 +439,46 @@ void MainWindow::setupToolbar()
 
     tb->addSeparator();
 
+    // Neighbor search: K-nearest and radius queries against the FULL
+    // out-of-core octree (every point ever written to the .ooc file, not just
+    // the ones LodManager currently has loaded/visible).
+    knnBtn_ = new QPushButton("◎ K-NN");
+    knnBtn_->setCheckable(true);
+    knnBtn_->setToolTip(
+        "Click a point to find its K nearest neighbours across the FULL cloud\n"
+        "(out-of-core best-first octree search — not limited to visible points).");
+    tb->addWidget(knnBtn_);
+    connect(knnBtn_, &QPushButton::toggled, this, &MainWindow::onKnnToggled);
+
+    tb->addWidget(new QLabel(" k:"));
+    knnKSpin_ = new QSpinBox();
+    knnKSpin_->setRange(1, 100000);
+    knnKSpin_->setValue(20);
+    knnKSpin_->setFixedWidth(70);
+    knnKSpin_->setToolTip("Number of nearest neighbours to return.");
+    tb->addWidget(knnKSpin_);
+
+    radiusBtn_ = new QPushButton("○ Radius");
+    radiusBtn_->setCheckable(true);
+    radiusBtn_->setToolTip(
+        "Click a point to find all neighbours within a radius across the FULL\n"
+        "cloud (out-of-core octree search with AABB pruning).");
+    tb->addWidget(radiusBtn_);
+    connect(radiusBtn_, &QPushButton::toggled, this, &MainWindow::onRadiusToggled);
+
+    tb->addWidget(new QLabel(" r:"));
+    radiusSpin_ = new QDoubleSpinBox();
+    radiusSpin_->setRange(0.001, 1000.0);
+    radiusSpin_->setSingleStep(0.1);
+    radiusSpin_->setDecimals(3);
+    radiusSpin_->setValue(1.0);
+    radiusSpin_->setSuffix(" m");
+    radiusSpin_->setFixedWidth(85);
+    radiusSpin_->setToolTip("Search radius around the clicked point.");
+    tb->addWidget(radiusSpin_);
+
+    tb->addSeparator();
+
 #ifdef HAVE_ONNXRUNTIME
     // KPConv semantic classification
     kpconvBtn_ = new QPushButton("🤖 AI Classify…");
@@ -371,6 +521,8 @@ void MainWindow::setupToolbar()
 
 void MainWindow::onCameraInteracting()
 {
+    // Interacting mode typically favors responsiveness over visual completeness:
+    // LodManager may choose coarser nodes / fewer points while camera changes.
     lodMgr_->setInteracting(true);
     stillTimer_->start();   // (re)start debounce
     lodMgr_->updateScene();
@@ -380,6 +532,7 @@ void MainWindow::onCameraInteracting()
 
 void MainWindow::onCameraStill()
 {
+    // Still mode requests final quality for the current viewpoint.
     lodMgr_->setInteracting(false);
     lodMgr_->updateScene();
     renderWin_->Render();
@@ -389,6 +542,8 @@ void MainWindow::onCameraStill()
 void MainWindow::onSSEChanged(int val)
 {
     // Map slider 1..100 → SSE 0.5..20 px (log-ish)
+    // Lower SSE means stricter error tolerance -> more nodes refined ->
+    // higher point count and heavier rendering.
     curSSE_ = 0.5f + (val - 1) * 19.5f / 99.0f;
     if (lodMgr_) {
         lodMgr_->setSSEpx(curSSE_);
@@ -409,6 +564,8 @@ void MainWindow::onDensityToggled(bool on)
             densityMap_ = std::make_unique<DensityMap>();
             const QString sidecar = cloudPath_ + ".dens";
             if (!densityMap_->load(sidecar)) {
+                // First activation computes density for the whole cloud and
+                // persists it as sidecar; subsequent runs load instantly.
                 densityMap_->compute(*cloud_);
                 densityMap_->save(sidecar);   // cache for next session
             }
@@ -449,6 +606,20 @@ bool MainWindow::eventFilter(QObject* obj, QEvent* ev)
             planePicking_ = false;
             if (planeBtn_) planeBtn_->setChecked(false);
             onPlanePick(me->position(), me->modifiers());
+            return true;   // consume: prevents VTK camera drag
+        }
+    }
+
+    if (obj == vtkWidget_ && (knnPicking_ || radiusPicking_)
+        && ev->type() == QEvent::MouseButtonPress) {
+        auto* me = static_cast<QMouseEvent*>(ev);
+        if (me->button() == Qt::LeftButton) {
+            const bool isKnn = knnPicking_;
+            knnPicking_ = false;
+            radiusPicking_ = false;
+            if (knnBtn_)    knnBtn_->setChecked(false);
+            if (radiusBtn_) radiusBtn_->setChecked(false);
+            onNeighborPick(me->position(), isKnn);
             return true;   // consume: prevents VTK camera drag
         }
     }
@@ -503,6 +674,9 @@ void MainWindow::onLassoDrawn(const std::vector<QPoint>& qtPts,
 
     pendingLassoMode_ = currentMode(mods);
 
+    // Selection mode is captured now (at draw completion) so asynchronous work
+    // later cannot be affected by UI state changes while selection runs.
+
     // Convert Qt widget-logical coords (origin top-left, y from top) → VTK
     // display coords (device pixels, y from bottom-left).
     int*  sz  = renderWin_->GetSize();
@@ -514,6 +688,8 @@ void MainWindow::onLassoDrawn(const std::vector<QPoint>& qtPts,
     for (const QPoint& p : qtPts) {
         int x = static_cast<int>(std::lround(p.x() * dpr));
         int y = H - static_cast<int>(std::lround(p.y() * dpr));
+        // VTK display coordinates use bottom-left origin; Qt widget points use
+        // top-left origin. Horizontal axis is shared, vertical is flipped.
         poly.push_back({x, y});
     }
 
@@ -522,6 +698,9 @@ void MainWindow::onLassoDrawn(const std::vector<QPoint>& qtPts,
                         : "";
     auto* cam = renderer_->GetActiveCamera();
     updateStatus(QString("  ⏳ Querying full cloud%1...").arg(modeStr));
+
+    // startSelection runs against all indexed nodes, not just currently loaded
+    // or visible points. This is the OOC-accurate behavior.
     lassoSel_->startSelection(poly, cam, sz[0], sz[1]);
 }
 
@@ -565,6 +744,9 @@ void MainWindow::onPlanePick(QPointF pos, Qt::KeyboardModifiers mods)
     float tol  = static_cast<float>(toleranceSpin_->value());
     float conn = static_cast<float>(connectSpin_->value());
 
+    // tol controls plane inlier thickness; conn controls graph-growth reach
+    // between neighboring nodes/patches.
+
     const char* modeStr = (pendingPlaneMode_ == SelectionMode::Add)      ? " [+add]"
                         : (pendingPlaneMode_ == SelectionMode::Subtract) ? " [-sub]"
                         : "";
@@ -600,20 +782,177 @@ void MainWindow::onPlaneSelectionComplete(SelectionResult result)
             .arg(lastSelection_.byNode.size()));
 }
 
+// ── Neighbor search (K-nearest / radius) ───────────────────────────────────────
+
+void MainWindow::onKnnToggled(bool on)
+{
+    knnPicking_ = on;
+    if (on) {
+        radiusPicking_ = false;
+        if (radiusBtn_) radiusBtn_->setChecked(false);
+        if (lassoOverlay_) lassoOverlay_->setActive(false);
+        if (lassoBtn_)     lassoBtn_->setChecked(false);
+        updateStatus("  ◎ Click a point to find its K nearest neighbours...");
+    } else {
+        updateStatus();
+    }
+}
+
+void MainWindow::onRadiusToggled(bool on)
+{
+    radiusPicking_ = on;
+    if (on) {
+        knnPicking_ = false;
+        if (knnBtn_) knnBtn_->setChecked(false);
+        if (lassoOverlay_) lassoOverlay_->setActive(false);
+        if (lassoBtn_)     lassoBtn_->setChecked(false);
+        updateStatus("  ○ Click a point to find neighbours within the radius...");
+    } else {
+        updateStatus();
+    }
+}
+
+void MainWindow::onNeighborPick(QPointF pos, bool isKnn)
+{
+    if (neighborSearch_->isRunning()) {
+        updateStatus("  ⚠ Neighbor search already running, please wait...");
+        return;
+    }
+
+    const double dpr = vtkWidget_->devicePixelRatioF();
+    int* sz = renderWin_->GetSize();
+    int vtkX = static_cast<int>(std::lround(pos.x() * dpr));
+    int vtkY = sz[1] - static_cast<int>(std::lround(pos.y() * dpr));
+
+    vtkNew<vtkPointPicker> picker;
+    picker->SetTolerance(0.005);
+    if (!picker->Pick(vtkX, vtkY, 0, renderer_)) {
+        updateStatus("  ⚠ No point picked — click closer to a visible point.");
+        return;
+    }
+
+    double* wp = picker->GetPickPosition();
+    const float x = static_cast<float>(wp[0]);
+    const float y = static_cast<float>(wp[1]);
+    const float z = static_cast<float>(wp[2]);
+
+    // The click only resolves a screen position to a 3-D point (it must land
+    // near currently-rendered geometry); the search that follows still walks
+    // the FULL out-of-core octree, so results are not limited to visible or
+    // already-loaded points.
+    if (isKnn) {
+        const int k = knnKSpin_->value();
+        updateStatus(QString("  ⏳ Searching %1 nearest neighbours...").arg(k));
+        neighborSearch_->findKNearest(x, y, z, k);
+    } else {
+        const float r = static_cast<float>(radiusSpin_->value());
+        updateStatus(QString("  ⏳ Searching neighbours within %1 m...").arg(r));
+        neighborSearch_->findInRadius(x, y, z, r);
+    }
+}
+
+void MainWindow::onNeighborQueryComplete(NeighborResult result)
+{
+    highlightNeighbors(result);
+
+    if (result.points.empty()) {
+        updateStatus("  ◎ Neighbor search: no points found.");
+        return;
+    }
+
+    const float dMin = result.distances.front();
+    const float dMax = result.distances.back();
+    updateStatus(
+        QString("  ◎ Neighbor search: %1 pts  (dist %2 – %3 m)")
+            .arg(result.points.size())
+            .arg(static_cast<double>(dMin), 0, 'f', 3)
+            .arg(static_cast<double>(dMax), 0, 'f', 3));
+}
+
+// Draws the query result directly from the resolved point coordinates —
+// unlike highlightSelection() this does NOT depend on which octree nodes
+// LodManager currently has cached, since NeighborSearch already read the
+// matching points itself while walking the tree.
+
+void MainWindow::highlightNeighbors(const NeighborResult& result)
+{
+    if (neighborActor_) {
+        renderer_->RemoveActor(neighborActor_);
+        neighborActor_ = nullptr;
+    }
+    if (result.points.empty()) {
+        renderWin_->Render();
+        return;
+    }
+
+    const vtkIdType n = static_cast<vtkIdType>(result.points.size());
+
+    auto vtk_pts = vtkSmartPointer<vtkPoints>::New();
+    vtk_pts->SetNumberOfPoints(n);
+
+    auto cols = vtkSmartPointer<vtkUnsignedCharArray>::New();
+    cols->SetNumberOfComponents(3);
+    cols->SetName("Colors");
+    cols->SetNumberOfTuples(n);
+
+    const unsigned char kColor[3] = {0, 220, 255};   // cyan, distinct from yellow selection
+    for (vtkIdType i = 0; i < n; ++i) {
+        const Point3f& p = result.points[static_cast<size_t>(i)];
+        vtk_pts->SetPoint(i, p.x, p.y, p.z);
+        cols->SetTypedTuple(i, kColor);
+    }
+
+    auto conn = vtkSmartPointer<vtkIdTypeArray>::New();
+    conn->SetNumberOfTuples(n);
+    std::iota(conn->GetPointer(0), conn->GetPointer(0) + n, vtkIdType(0));
+
+    auto offsets = vtkSmartPointer<vtkIdTypeArray>::New();
+    offsets->SetNumberOfTuples(2);
+    offsets->SetValue(0, 0);
+    offsets->SetValue(1, n);
+
+    auto verts = vtkSmartPointer<vtkCellArray>::New();
+    verts->SetData(offsets, conn);
+
+    auto poly = vtkSmartPointer<vtkPolyData>::New();
+    poly->SetPoints(vtk_pts);
+    poly->SetVerts(verts);
+    poly->GetPointData()->SetScalars(cols);
+
+    auto mapper = vtkSmartPointer<vtkPolyDataMapper>::New();
+    mapper->SetInputData(poly);
+    mapper->SetScalarVisibility(true);
+    mapper->SetColorModeToDirectScalars();
+
+    neighborActor_ = vtkSmartPointer<vtkActor>::New();
+    neighborActor_->SetMapper(mapper);
+    neighborActor_->GetProperty()->SetRepresentationToPoints();
+    neighborActor_->GetProperty()->SetPointSize(6.0f);
+    neighborActor_->GetProperty()->LightingOff();
+    renderer_->AddActor(neighborActor_);
+    renderWin_->Render();
+}
+
 void MainWindow::mergeSelection(SelectionResult& base, const SelectionResult& add)
 {
+    // byNode maps nodeIdx -> sorted unique local point indices.
+    // Merge is per-node union with deduplication.
     for (const auto& [nodeIdx, newIdxs] : add.byNode) {
         auto& existing = base.byNode[nodeIdx];
         existing.insert(existing.end(), newIdxs.begin(), newIdxs.end());
         std::sort(existing.begin(), existing.end());
         existing.erase(std::unique(existing.begin(), existing.end()), existing.end());
     }
+    // totalSelected is recomputed from structural truth (vector sizes) to avoid
+    // drift after add/subtract chains.
     base.totalSelected = 0;
     for (const auto& [_, v] : base.byNode) base.totalSelected += v.size();
 }
 
 void MainWindow::subtractSelection(SelectionResult& base, const SelectionResult& sub)
 {
+    // Subtraction is implemented as set difference per node.
+    // toRemove is hashed for O(1) average membership checks.
     for (const auto& [nodeIdx, subIdxs] : sub.byNode) {
         auto it = base.byNode.find(nodeIdx);
         if (it == base.byNode.end()) continue;
@@ -687,6 +1026,11 @@ void MainWindow::highlightSelection(const SelectionResult& result,
     }
     if (total == 0) return;
 
+    // Two-pass strategy:
+    // pass 1 counts drawable points in currently cached nodes,
+    // pass 2 writes exact tuples into pre-sized VTK arrays.
+    // This avoids repeated reallocation in VTK containers.
+
     auto vtk_pts = vtkSmartPointer<vtkPoints>::New();
     vtk_pts->SetNumberOfPoints(total);
 
@@ -722,6 +1066,11 @@ void MainWindow::highlightSelection(const SelectionResult& result,
     auto verts = vtkSmartPointer<vtkCellArray>::New();
     verts->SetData(offsets, conn);
 
+    // VTK poly-vertex encoding:
+    // - offsets = [0, k] means one cell spanning k point ids.
+    // - conn stores the k point ids [0..k-1].
+    // This is compact and efficient for pure point rendering.
+
     auto selPoly = vtkSmartPointer<vtkPolyData>::New();
     selPoly->SetPoints(vtk_pts);
     selPoly->SetVerts(verts);
@@ -748,6 +1097,11 @@ void MainWindow::clearHighlight()
     if (selActor_) {
         renderer_->RemoveActor(selActor_);
         selActor_ = nullptr;
+        renderWin_->Render();
+    }
+    if (neighborActor_) {
+        renderer_->RemoveActor(neighborActor_);
+        neighborActor_ = nullptr;
         renderWin_->Render();
     }
     updateStatus();
@@ -779,6 +1133,8 @@ void MainWindow::updateStatus(const QString& extra)
 void MainWindow::saveMask()
 {
     if (!pointMask_ || !lodMgr_) return;
+    // Persist sidecar first, then notify LOD manager so visible actors can be
+    // re-colored/hidden according to updated mask flags.
     pointMask_->save(cloudPath_ + ".ooc1mask");
     if (unhideAllBtn_) unhideAllBtn_->setEnabled(!pointMask_->isEmpty());
     lodMgr_->maskChanged();
@@ -1101,6 +1457,7 @@ void MainWindow::onOpenFile()
     QString oocPath;
 
     if (ext == "ooc") {
+        // Native fast path: file is already indexed.
         oocPath = chosen;
     } else if (CloudReader::canRead(chosen)) {
         // Convert raw file to .ooc with a progress dialog
@@ -1124,6 +1481,10 @@ void MainWindow::onOpenFile()
             bool useStreaming = bbox.valid
                 && bbox.estimatedPoints * static_cast<int64_t>(sizeof(Point3f))
                    > STREAM_THRESHOLD_BYTES;
+
+            // Heuristic decision:
+            // - in-memory path is simpler/faster for moderate datasets,
+            // - streaming path caps peak RAM for very large datasets.
 
             QProgressDialog dlg(
                 "Reading " + QFileInfo(chosen).fileName() + "…",
@@ -1187,6 +1548,8 @@ void MainWindow::onOpenFile()
                     auto tot = totalPts.load();
                     dlg.setValue(tot > 0 ? int(readPts.load() * 95 / tot) : 0);
                 } else {
+                    // Keep UI responsive and provide coarse progress estimate
+                    // from consumed points before actual octree sort/build.
                     auto tot = totalPts.load();
                     dlg.setValue(tot > 0 ? int(readPts.load() * 80 / tot) : 0);
                 }
@@ -1241,10 +1604,15 @@ void MainWindow::openCloud(const QString& oocPath)
     lodMgr_.reset();
     lassoSel_.reset();
     planeSel_.reset();
+    neighborSearch_.reset();
     noiseFilter_.reset();
     pointMask_.reset();
     planePicking_ = false;
     if (planeBtn_) planeBtn_->setChecked(false);
+    knnPicking_ = false;
+    radiusPicking_ = false;
+    if (knnBtn_)    knnBtn_->setChecked(false);
+    if (radiusBtn_) radiusBtn_->setChecked(false);
 #ifdef HAVE_ONNXRUNTIME
     kpconvClassifier_.reset();
     kpconvPerClass_.clear();
@@ -1252,6 +1620,9 @@ void MainWindow::openCloud(const QString& oocPath)
     if (kpconvBtn_) { kpconvBtn_->setChecked(false); kpconvBtn_->setEnabled(true); }
 #endif
     QThreadPool::globalInstance()->waitForDone();
+
+    // waitForDone is critical before replacing cloud_: worker lambdas may still
+    // dereference old cloud pointers until thread-pool jobs are drained.
 
     // Reset density state for the new cloud
     densityMap_.reset();
@@ -1271,10 +1642,13 @@ void MainWindow::openCloud(const QString& oocPath)
     lodMgr_   = std::make_unique<LodManager>(cloud_.get(), renderer_, this);
     lassoSel_ = std::make_unique<LassoSelector>(cloud_.get(), this);
     planeSel_ = std::make_unique<PlaneSelector>(cloud_.get(), this);
+    neighborSearch_ = std::make_unique<NeighborSearch>(cloud_.get(), this);
     connect(lassoSel_.get(), &LassoSelector::selectionComplete,
             this,            &MainWindow::onSelectionComplete);
     connect(planeSel_.get(), &PlaneSelector::selectionComplete,
             this,            &MainWindow::onPlaneSelectionComplete);
+    connect(neighborSearch_.get(), &NeighborSearch::queryComplete,
+            this,                 &MainWindow::onNeighborQueryComplete);
 
     // ── PointMask: init from metadata, then try to load existing sidecar ──────
     pointMask_ = std::make_unique<PointMask>();
@@ -1325,6 +1699,8 @@ void MainWindow::openCloud(const QString& oocPath)
     if (lassoBtn_)     lassoBtn_->setChecked(false);
 
     // Fit view and render
+    // Camera reset guarantees first frame consistency when switching between
+    // clouds with very different extents.
     fitCamera();
     lodMgr_->updateScene();
     renderWin_->Render();

@@ -115,6 +115,12 @@ private:
     // Memory-mapped file handle (set by load(), released by destructor/next load).
     void*  mappedFile_ = nullptr;
     size_t mappedSize_ = 0;
+#ifdef _WIN32
+    void*  mapObject_  = nullptr; // HANDLE to the Windows file-mapping object
+#endif
+
+    void unmapFile();
+    bool mapFile(const QString& path);
 
     // Parent index per node (-1 for root). Built in O(N) during load().
     std::vector<int32_t> parentOf_;

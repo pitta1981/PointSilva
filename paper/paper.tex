@@ -87,13 +87,16 @@ verifying that the additional point cost remains within budget.  Third, a
 single-pass streaming builder partitions an arbitrarily large input into
 64~temporary sector files and processes one sector at a time, keeping peak working
 memory at approximately $2\times\text{dataset}/64$ regardless of total cloud size.
-Beyond rendering, two interactive out-of-core selection tools---a polygon lasso
-and a connected planar surface extractor---allow analysis of the full dataset;
-the latter combines RANSAC-based plane fitting with an octree-guided BFS that
-enforces spatial connectivity and loads data proportional to selected surface area,
-a combination not found in any surveyed system.
+Beyond rendering, three interactive out-of-core query tools---a polygon lasso,
+a connected planar surface extractor, and a K-nearest-neighbour/radius point
+query---allow analysis of the full dataset.  The surface extractor combines
+RANSAC-based plane fitting with an octree-guided BFS that enforces spatial
+connectivity and loads data proportional to selected surface area, a combination
+not found in any surveyed system; the neighbour query reuses the same AABB
+branch-and-bound pruning to answer KNN and radius searches against the entire
+octree, not merely the currently rendered subset.
 Comparative analysis against Potree~1.x, Potree~2.0/EPT, OGC~3D~Tiles, and the
-GPU-compute approach of Sch\"utz et al.\ shows that OocViewer uniquely combines
+GPU-compute approach of Sch\"utz et al.~\cite{schutz2020billion} shows that OocViewer uniquely combines
 spatial coverage guarantees, sub-millisecond node loading via OS page-cache, and
 interactive dual-mode LOD switching on commodity hardware without requiring a
 server or a compute-capable GPU.
@@ -141,8 +144,9 @@ Section~\ref{sec:sota} surveys the state of the art.
 Section~\ref{sec:format} describes the \textsc{ooc1} file format.
 Section~\ref{sec:build} details the build pipeline.
 Section~\ref{sec:lod} presents the LOD selection and rendering algorithm.
-Section~\ref{sec:tools} describes the interactive out-of-core selection tools,
-with emphasis on the connected planar surface extractor.
+Section~\ref{sec:tools} describes the interactive out-of-core selection and
+query tools, with emphasis on the connected planar surface extractor and the
+KNN/radius neighbour query engine.
 Section~\ref{sec:comparison} provides a comparative analysis.
 Section~\ref{sec:conclusion} concludes.
 
@@ -511,14 +515,20 @@ per-cell driver overhead that would otherwise scale linearly with point count.
 \section{Interactive Out-of-Core Selection}
 \label{sec:tools}
 
-Two selection tools allow the analyst to query \emph{all} points satisfying a
+Three tools allow the analyst to query \emph{all} points satisfying a
 geometric criterion across the entire dataset, not merely the currently rendered
 subset.
-Both tools run on a background thread and return results as a map from node
-index to local point indices, consistent with the out-of-core data model.
-A user may apply successive operations with Shift (union) or Alt/Option
-(set-difference) modifiers, combining or subtracting surface patches at the
-per-node index level without reloading data.
+The lasso and connected-surface tools (Sections~\ref{sec:lasso}
+and~\ref{sec:plane}) run on a background thread and return results as a map
+from node index to local point indices, consistent with the out-of-core data
+model.  A user may apply successive operations with Shift (union) or
+Alt/Option (set-difference) modifiers, combining or subtracting surface
+patches at the per-node index level without reloading data.
+The neighbour query tool (Section~\ref{sec:neighbors}) instead answers a
+single-shot KNN or radius question and reports resolved point coordinates and
+distances directly, rather than a combinable per-node mask; it is described
+separately because its traversal and termination criteria differ from the
+mask-producing tools above.
 
 \subsection{Out-of-Core Lasso Selection}
 \label{sec:lasso}
@@ -840,6 +850,88 @@ A non-zero $\delta$ bridges scan voids caused by occlusion; it should be set
 to the typical void size (10--50~cm for mobile LiDAR) to avoid bridging
 topologically separate structures that merely happen to fail the inlier test.
 
+\subsection{Out-of-Core K-Nearest-Neighbour and Radius Queries}
+\label{sec:neighbors}
+
+Where the lasso and plane tools answer \emph{area}-level questions, a third
+tool answers \emph{point}-level ones: given a clicked location, find its
+$K$ nearest neighbours or every point within a given radius, searched against
+the entire octree rather than the subset LodManager currently has resident.
+Such queries support local diagnostics---point spacing, scan density, gap
+detection---that do not require the connectivity or plane-fitting machinery
+of Section~\ref{sec:plane}.  A \texttt{vtkPointPicker} resolves the click to a
+world-space query point $\mathbf{q}$ on the main thread; the traversal itself
+runs on a background thread via \texttt{QtConcurrent}, and results are
+returned as resolved coordinates and distances, sorted by ascending distance,
+through a Qt signal.  Because a KNN/radius answer is a flat point list
+consumed once rather than a mask meant for Boolean combination, it is drawn
+directly by a dedicated highlight actor and is not stored in the per-node
+index map used by the lasso and plane tools.
+
+\subsubsection{Shared pruning primitive.}
+Both queries reuse the same bound on how close any point inside a node's box
+can be to $\mathbf{q}$.  For AABB $[\mathbf{b}_{\min},\mathbf{b}_{\max}]$,
+\begin{equation}
+  \rho^2(n,\mathbf{q}) = \sum_{k=1}^{3}
+    \bigl(\max(0,\, b_{\min,k}-q_k,\, q_k-b_{\max,k})\bigr)^2 ,
+  \label{eq:nndist}
+\end{equation}
+which is zero exactly when $\mathbf{q}$ lies inside the box.  As with
+$d_{\min}$ in Eq.~\eqref{eq:dmin}, $\rho^2$ is monotonically non-decreasing
+along any root-to-leaf path because a child's AABB is contained in its
+parent's, so it is a valid lower bound on the distance from $\mathbf{q}$ to
+\emph{any} point in the subtree rooted at $n$: a subtree can be discarded
+without loading its data whenever $\rho^2(n,\mathbf{q})$ exceeds the current
+acceptance threshold.  The test uses only \texttt{aabb\_min}/\texttt{aabb\_max}
+from the in-memory \texttt{NodeDesc} array (Table~\ref{tab:nodedesc}), so
+pruning decisions again cost $O(1)$ with no I/O.
+
+\subsubsection{Radius query.}
+A plain depth-first traversal starting at the root discards a subtree
+outright when $\rho^2(n,\mathbf{q}) > r^2$; otherwise the node's own point
+block is loaded, every point within $r$ is kept, and the traversal recurses
+into all children (each child re-applies the same test on entry).  Because
+$\rho^2$ only grows while descending, this is a sound and complete
+enumeration of every point in the ball of radius $r$ around $\mathbf{q}$,
+touching disk only for nodes that intersect the ball.
+
+\subsubsection{K-nearest-neighbour query.}
+Radius queries require the caller to already know a useful $r$; KNN instead
+returns a fixed count regardless of local density, at the cost of a
+best-first branch-and-bound traversal in the style of
+Roussopoulos et al.~\cite{roussopoulos1995}, here adapted from their
+R-tree formulation to OocViewer's flat, in-memory \texttt{NodeDesc} array.
+The search maintains two heaps: a min-priority queue $\mathcal{Q}$ of
+$(\rho^2(n,\mathbf{q}), n)$ pairs, seeded with the root, which always expands
+the closest-possible unvisited node next; and a bounded max-heap
+$\mathcal{B}$ of at most $K$ accepted points, whose top is the current
+$K$-th-best (worst accepted) distance.  At each step the node
+$v = \arg\min \mathcal{Q}$ is popped; if $|\mathcal{B}| = K$ and
+$\rho^2(v,\mathbf{q})$ already exceeds $\mathcal{B}$'s top, the search stops
+immediately, because $\mathcal{Q}$ pops in non-decreasing bound order, so
+every node still queued is at least as far and none can improve the current
+$K$ best.  Otherwise $v$'s own points are tested against $\mathcal{B}$ using
+the standard bounded top-$K$ update, and each child is pushed
+onto $\mathcal{Q}$---but only if $\mathcal{B}$ is not yet full or the child's
+own bound does not already exceed $\mathcal{B}$'s top, avoiding heap
+operations for children that would be discarded on their own turn anyway.
+This mirrors the same early-termination argument used for the greedy SSE
+heap in Section~\ref{sec:lod}: a monotone bound plus pop order sufficient to
+guarantee no missed candidate.
+
+\subsubsection{Coverage and cost.}
+Both traversals inherit the one-point-per-node invariant of \textsc{ooc1}
+(Section~\ref{sec:format}): every point in the file is visited at most once,
+so results are exact over the full dataset independent of camera position or
+what LodManager currently has cached---the same property that lets the lasso
+and plane tools ignore the render state.  Query cost is governed by the
+number of nodes whose bound survives pruning, which for radius queries scales
+with the volume of the ball $r$ intersects and for KNN scales with the local
+point density around $\mathbf{q}$; neither depends on total cloud size $N$
+except through the depth of the octree ($O(\log N)$ root-to-leaf steps), so
+both queries remain interactive at the 500\,M-point scale used elsewhere in
+this paper.
+
 % ─────────────────────────────────────────────────────────────────────────────
 \section{Comparative Analysis}
 \label{sec:comparison}
@@ -913,8 +1005,8 @@ of total cloud size, enabling preprocessing on machines with limited memory.
 
 \paragraph{Out-of-core interactive selection.}
 No surveyed rendering system provides selection tools that query the full
-dataset out-of-core.  The lasso and plane tools described in
-Section~\ref{sec:tools} operate on data proportional to the geometric
+dataset out-of-core.  The lasso, plane, and KNN/radius tools described in
+Section~\ref{sec:tools} all operate on data proportional to the geometric
 query, not the total cloud size.
 
 \paragraph{Plane fitting: combining robustness, connectivity, and OOC access.}
@@ -980,8 +1072,10 @@ We have presented OocViewer, a native C++ out-of-core point cloud renderer
 that makes four targeted contributions: a non-duplicating binary octree format
 with mmap-based zero-copy access, a greedy budget-aware SSE traversal with a
 provable spatial coverage invariant, a single-pass streaming builder with
-bounded peak RAM, and two interactive out-of-core selection tools whose query
-cost scales with the geometric result rather than with total cloud size.
+bounded peak RAM, and three interactive out-of-core query tools---polygon
+lasso, connected planar surface extraction, and KNN/radius neighbour
+search---whose cost scales with the geometric result rather than with total
+cloud size.
 Of these, the connected planar surface extractor is, to our knowledge, the
 first method to combine connectivity enforcement, out-of-core data access,
 and sub-second interactive latency at 500\,M-point scale.
@@ -1084,6 +1178,11 @@ R.~Raguram, O.~Chum, M.~Pollefeys, J.~Matas, and J.-M. Frahm.
 \newblock {USAC}: A universal framework for random sample consensus.
 \newblock \emph{IEEE Trans. Pattern Anal. Mach. Intell.}, 35(8):2022--2038,
   2013.
+
+\bibitem{roussopoulos1995}
+N.~Roussopoulos, S.~Kelley, and F.~Vincent.
+\newblock Nearest neighbor queries.
+\newblock In \emph{Proc. ACM SIGMOD}, pages 71--79, 1995.
 
 \bibitem{rusu2011}
 R.~B. Rusu and S.~Cousins.

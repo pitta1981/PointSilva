@@ -21,7 +21,7 @@ struct OrtState;  // pimpl — ORT types only in .cpp
 //
 //   Fixed ONNX shapes that must be respected:
 //     N1=128, N2=32, N3=8   (hierarchical levels after voxel downsampling)
-//     K=16                   (max neighbours per query in radius search)
+//     K=25                   (max neighbours per query in radius search)
 //     N0 is dynamic (batch + N0 axes are declared dynamic in the graph).
 //
 //   Inference strategy — tiled spheres:

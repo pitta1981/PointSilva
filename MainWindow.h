@@ -2,6 +2,7 @@
 #include "OocCloud.h"
 #include "LassoSelector.h"
 #include "PlaneSelector.h"
+#include "NeighborSearch.h"
 #include "DensityMap.h"
 #include "PointMask.h"
 #include "NoiseFilter.h"
@@ -22,6 +23,7 @@ class QLabel;
 class QSlider;
 class QPushButton;
 class QDoubleSpinBox;
+class QSpinBox;
 class QTimer;
 
 class LodManager;
@@ -66,6 +68,10 @@ private slots:
     // ── Noise filter ──────────────────────────────────────────────────────────
     void onNoiseClicked();
     void onNoiseDetectionComplete(SelectionResult result);
+    // ── Neighbor search (K-nearest / radius, full out-of-core cloud) ───────────
+    void onKnnToggled(bool on);
+    void onRadiusToggled(bool on);
+    void onNeighborQueryComplete(NeighborResult result);
 #ifdef HAVE_ONNXRUNTIME
     // ── KPConv AI classifier ──────────────────────────────────────────────────
     void onKPConvToggled(bool on);
@@ -82,6 +88,11 @@ private:
                             uint8_t hr = 255, uint8_t hg = 220, uint8_t hb = 0);
     // mods: Qt::ShiftModifier → add to selection, Qt::ControlModifier → subtract.
     void onPlanePick(QPointF pos, Qt::KeyboardModifiers mods);
+    // isKnn: true → findKNearest with knnKSpin_ value, false → findInRadius with radiusSpin_ value.
+    void onNeighborPick(QPointF pos, bool isKnn);
+    // Draws result.points directly (already resolved by the query itself, so
+    // this does NOT depend on which nodes LodManager currently has cached).
+    void highlightNeighbors(const NeighborResult& result);
     static void mergeSelection(SelectionResult& base, const SelectionResult& add);
     static void subtractSelection(SelectionResult& base, const SelectionResult& sub);
     void saveMask();   // write sidecar and force LodManager rebuild
@@ -98,6 +109,7 @@ private:
     vtkSmartPointer<vtkRenderer>                  renderer_;
     vtkSmartPointer<PointCloudInteractorStyle>    style_;
     vtkSmartPointer<vtkActor>                     selActor_;   // yellow highlight
+    vtkSmartPointer<vtkActor>                     neighborActor_;   // K-NN/radius result highlight
 
     // ── Logic ────────────────────────────────────────────────────────────────
     std::unique_ptr<OocCloud>       cloud_;
@@ -107,6 +119,7 @@ private:
     std::unique_ptr<DensityMap>     densityMap_;
     std::unique_ptr<PointMask>      pointMask_;
     std::unique_ptr<NoiseFilter>    noiseFilter_;
+    std::unique_ptr<NeighborSearch> neighborSearch_;
 #ifdef HAVE_ONNXRUNTIME
     std::unique_ptr<KPConvClassifier> kpconvClassifier_;
     std::vector<SelectionResult>      kpconvPerClass_;   // last classification result
@@ -133,6 +146,13 @@ private:
     QPushButton*     labelBtn_        = nullptr;   // label lastSelection_
     QPushButton*     unhideAllBtn_    = nullptr;   // clear entire mask
     QPushButton*     noiseBtn_        = nullptr;   // launch NoiseFilter
+    // ── Neighbor search (K-nearest / radius) ────────────────────────────────────
+    QPushButton*     knnBtn_          = nullptr;
+    QSpinBox*        knnKSpin_        = nullptr;   // K value
+    QPushButton*     radiusBtn_       = nullptr;
+    QDoubleSpinBox*  radiusSpin_      = nullptr;   // search radius
+    bool             knnPicking_      = false;
+    bool             radiusPicking_   = false;
 #ifdef HAVE_ONNXRUNTIME
     QPushButton*     kpconvBtn_       = nullptr;   // AI classify (KPConv)
     bool             kpconvPicking_   = false;     // waiting for a pick click
