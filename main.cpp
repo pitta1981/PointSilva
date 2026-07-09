@@ -79,16 +79,13 @@ QString importWithProgress(const QString& srcPath, QWidget* parent)
     // su file multi-GB. Serve a decidere la strategia di lettura sotto.
     BboxInfo bbox = CloudReader::peekBbox(srcPath);
 
-    // Se la stima di RAM necessaria per tenere tutti i punti in memoria
-    // (nPunti * sizeof(Point3f), 16 byte a punto) supera ~1.5 GB, si passa
-    // alla modalità "streaming": i punti vengono via via smistati in settori
-    // su file temporanei invece che accumulati tutti in un vettore.
-    // Esempio: un LAS da 1.28 miliardi di punti pesa ~20.5 GB in RAM se
-    // caricato interamente -> streaming obbligatorio.
-    constexpr int64_t STREAM_THRESHOLD_BYTES = 1'500'000'000LL;
-    bool useStreaming = bbox.valid
-        && bbox.estimatedPoints * static_cast<int64_t>(sizeof(Point3f))
-           > STREAM_THRESHOLD_BYTES;
+    // Confronta la RAM necessaria per tenere tutti i punti in memoria
+    // (nPunti * sizeof(Point3f), 16 byte a punto) con la memoria disponibile
+    // sul sistema in questo momento (non il totale installato): se non basta
+    // (con un margine di sicurezza), si passa alla modalità "streaming", che
+    // smista i punti in settori su file temporanei invece di accumularli
+    // tutti in un vettore.
+    bool useStreaming = CloudReader::shouldUseStreaming(bbox);
 
     // Dialog di progresso modale (blocca l'interazione col resto della UI
     // finché l'import non finisce o l'utente preme Cancel).

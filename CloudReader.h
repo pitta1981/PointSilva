@@ -42,6 +42,18 @@ public:
     // file header does not carry reliable bbox data.
     static BboxInfo peekBbox(const QString& path);
 
+    // Decide whether an import of this size should stream (bounded peak RAM,
+    // one read pass + per-sector rebuild) or accumulate all points in memory
+    // (simpler, faster, but needs estimatedPoints * 16 bytes of RAM at once).
+    // Compares the in-memory footprint against currently available system
+    // memory (with a safety margin for OS/other apps and build overhead);
+    // falls back to a fixed conservative threshold if that query fails.
+    static bool shouldUseStreaming(const BboxInfo& bbox);
+
+    // Currently available (not just total) physical memory, in bytes.
+    // Returns -1 if the platform query fails.
+    static int64_t availableSystemMemoryBytes();
+
     // Stream all points from a raw file through the callback.
     // error: if non-null, receives a human-readable error string on failure.
     static bool read(const QString& path, BatchCb cb, QString* error = nullptr);

@@ -6,6 +6,20 @@
 #include <cmath>
 #include <algorithm>
 
+// ── Platform memory query (used by shouldUseStreaming/availableSystemMemoryBytes) ──
+#if defined(_WIN32)
+#  define WIN32_LEAN_AND_MEAN
+#  define NOMINMAX
+#  include <windows.h>
+#elif defined(__APPLE__)
+#  include <mach/mach.h>
+#  include <mach/mach_host.h>
+#  include <sys/sysctl.h>
+#elif defined(__linux__)
+#  include <fstream>
+#  include <string>
+#endif
+
 // ── Optional E57 support ─────────────────────────────────────────────────────
 #ifdef HAVE_E57
 #  include <E57SimpleReader.h>
@@ -244,6 +258,74 @@ BboxInfo CloudReader::peekBbox(const QString& path)
 #endif
 
     return info;
+}
+
+// ── availableSystemMemoryBytes ───────────────────────────────────────────────
+//   "Available" (not total) physical memory: what could realistically be
+//   handed to a large allocation right now without swapping.
+
+int64_t CloudReader::availableSystemMemoryBytes()
+{
+#if defined(_WIN32)
+    MEMORYSTATUSEX st{};
+    st.dwLength = sizeof(st);
+    if (!GlobalMemoryStatusEx(&st)) return -1;
+    return static_cast<int64_t>(st.ullAvailPhys);
+#elif defined(__APPLE__)
+    // free + inactive + speculative pages ≈ memory reclaimable/usable right now
+    // (macOS keeps "free" itself deliberately low due to aggressive caching).
+    mach_port_t host = mach_host_self();
+    vm_size_t pageSize = 0;
+    if (host_page_size(host, &pageSize) != KERN_SUCCESS) return -1;
+
+    vm_statistics64_data_t vmStat{};
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    if (host_statistics64(host, HOST_VM_INFO64,
+                           reinterpret_cast<host_info64_t>(&vmStat), &count) != KERN_SUCCESS)
+        return -1;
+
+    uint64_t availPages = static_cast<uint64_t>(vmStat.free_count)
+                        + static_cast<uint64_t>(vmStat.inactive_count)
+                        + static_cast<uint64_t>(vmStat.speculative_count);
+    return static_cast<int64_t>(availPages * pageSize);
+#elif defined(__linux__)
+    // /proc/meminfo's MemAvailable already accounts for reclaimable caches
+    // (kernel ≥ 3.14); prefer it over MemFree.
+    std::ifstream f("/proc/meminfo");
+    if (!f) return -1;
+    std::string key;
+    int64_t valueKb = 0;
+    std::string unit;
+    while (f >> key >> valueKb >> unit) {
+        if (key == "MemAvailable:")
+            return valueKb * 1024;
+    }
+    return -1;
+#else
+    return -1;
+#endif
+}
+
+// ── shouldUseStreaming ───────────────────────────────────────────────────────
+//   Peak RAM for the in-memory path is roughly estimatedPoints * sizeof(Point3f)
+//   (the accumulated vector), plus some overhead while OocCloud::build() sorts
+//   and samples it. Comparing against a fraction of *available* (not total)
+//   memory keeps a margin for the OS, other apps, and that build overhead.
+
+bool CloudReader::shouldUseStreaming(const BboxInfo& bbox)
+{
+    if (!bbox.valid) return false;
+
+    constexpr int64_t FALLBACK_THRESHOLD_BYTES = 1'500'000'000LL; // used only if the OS query fails
+    constexpr double   MEMORY_SAFETY_FACTOR    = 0.5;             // leave headroom for OS + build overhead
+
+    const int64_t neededBytes = bbox.estimatedPoints * static_cast<int64_t>(sizeof(Point3f));
+    const int64_t availMem    = availableSystemMemoryBytes();
+    const int64_t budgetBytes = (availMem > 0)
+        ? static_cast<int64_t>(availMem * MEMORY_SAFETY_FACTOR)
+        : FALLBACK_THRESHOLD_BYTES;
+
+    return neededBytes > budgetBytes;
 }
 
 // RGB offsets within the point record for each format:

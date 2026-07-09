@@ -1477,14 +1477,11 @@ void MainWindow::onOpenFile()
 
             // Streaming threshold: use sector-based build when estimated RAM
             // usage of a full in-memory load would exceed ~1.5 GB.
-            constexpr int64_t STREAM_THRESHOLD_BYTES = 1'500'000'000LL;
-            bool useStreaming = bbox.valid
-                && bbox.estimatedPoints * static_cast<int64_t>(sizeof(Point3f))
-                   > STREAM_THRESHOLD_BYTES;
-
-            // Heuristic decision:
-            // - in-memory path is simpler/faster for moderate datasets,
-            // - streaming path caps peak RAM for very large datasets.
+            // Compares required RAM (estimatedPoints * sizeof(Point3f)) against
+            // currently available system memory (with a safety margin) to
+            // decide: in-memory is simpler/faster for datasets that fit,
+            // streaming caps peak RAM for datasets that don't.
+            bool useStreaming = CloudReader::shouldUseStreaming(bbox);
 
             QProgressDialog dlg(
                 "Reading " + QFileInfo(chosen).fileName() + "…",
