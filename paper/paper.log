@@ -1,4 +1,4 @@
-This is pdfTeX, Version 3.141592653-2.6-1.40.27 (TeX Live 2025/Homebrew) (preloaded format=pdflatex 2025.11.7)  9 JUL 2026 10:39
+This is pdfTeX, Version 3.141592653-2.6-1.40.27 (TeX Live 2025/Homebrew) (preloaded format=pdflatex 2025.11.7)  28 JUL 2026 15:46
 entering extended mode
  restricted \write18 enabled.
  %&-line parsing enabled.
@@ -729,7 +729,7 @@ Package microtype Info: Character `029' is missing
 (microtype)             in font `T1/lmr/m/sc/9'.
 (microtype)             Ignoring protrusion settings for this character.
 LaTeX Font Info:    Trying to load font information for T1+lmtt on input line 1
-08.
+16.
 
 (/opt/homebrew/Cellar/texlive/20250308_2/share/texmf-dist/tex/latex/lm/t1lmtt.f
 d
@@ -740,40 +740,40 @@ Package microtype Info: Loading generic protrusion settings for font family
 (microtype)             For optimal results, create family-specific settings.
 (microtype)             See the microtype manual for details.
 LaTeX Font Info:    Trying to load font information for OT1+lmr on input line 1
-08.
+16.
 
 (/opt/homebrew/Cellar/texlive/20250308_2/share/texmf-dist/tex/latex/lm/ot1lmr.f
 d
 File: ot1lmr.fd 2015/05/01 v1.6.1 Font defs for Latin Modern
 )
 LaTeX Font Info:    Trying to load font information for OML+lmm on input line 1
-08.
+16.
 
 (/opt/homebrew/Cellar/texlive/20250308_2/share/texmf-dist/tex/latex/lm/omllmm.f
 d
 File: omllmm.fd 2015/05/01 v1.6.1 Font defs for Latin Modern
 )
 LaTeX Font Info:    Trying to load font information for OMS+lmsy on input line 
-108.
+116.
 
 (/opt/homebrew/Cellar/texlive/20250308_2/share/texmf-dist/tex/latex/lm/omslmsy.
 fd
 File: omslmsy.fd 2015/05/01 v1.6.1 Font defs for Latin Modern
 )
 LaTeX Font Info:    Trying to load font information for OMX+lmex on input line 
-108.
+116.
 
 (/opt/homebrew/Cellar/texlive/20250308_2/share/texmf-dist/tex/latex/lm/omxlmex.
 fd
 File: omxlmex.fd 2015/05/01 v1.6.1 Font defs for Latin Modern
 )
 LaTeX Font Info:    External font `lmex10' loaded for size
-(Font)              <9> on input line 108.
+(Font)              <9> on input line 116.
 LaTeX Font Info:    External font `lmex10' loaded for size
-(Font)              <6> on input line 108.
+(Font)              <6> on input line 116.
 LaTeX Font Info:    External font `lmex10' loaded for size
-(Font)              <5> on input line 108.
-LaTeX Font Info:    Trying to load font information for U+msa on input line 108
+(Font)              <5> on input line 116.
+LaTeX Font Info:    Trying to load font information for U+msa on input line 116
 .
 
 (/opt/homebrew/Cellar/texlive/20250308_2/share/texmf-dist/tex/latex/amsfonts/um
@@ -784,7 +784,7 @@ File: umsa.fd 2013/01/14 v3.01 AMS symbols A
 t-msa.cfg
 File: mt-msa.cfg 2006/02/04 v1.1 microtype config. file: AMS symbols (a) (RS)
 )
-LaTeX Font Info:    Trying to load font information for U+msb on input line 108
+LaTeX Font Info:    Trying to load font information for U+msb on input line 116
 .
 
 (/opt/homebrew/Cellar/texlive/20250308_2/share/texmf-dist/tex/latex/amsfonts/um
@@ -800,7 +800,7 @@ Package microtype Info: Character `029' is missing
 (microtype)             in font `T1/lmr/m/sc/10'.
 (microtype)             Ignoring protrusion settings for this character.
 
-Underfull \vbox (badness 1331) has occurred while \output is active []
+Underfull \vbox (badness 10000) has occurred while \output is active []
 
 
 
@@ -814,9 +814,9 @@ texmf-dist/fonts/enc/dvips/lm/lm-mathsy.enc}{/opt/homebrew/Cellar/texlive/20250
 
 ]
 LaTeX Font Info:    External font `lmex10' loaded for size
-(Font)              <10> on input line 194.
+(Font)              <10> on input line 214.
 LaTeX Font Info:    External font `lmex10' loaded for size
-(Font)              <7> on input line 194.
+(Font)              <7> on input line 214.
 
 Underfull \vbox (badness 10000) has occurred while \output is active []
 
@@ -828,77 +828,66 @@ Underfull \vbox (badness 10000) has occurred while \output is active []
 
 
 [2]
+Underfull \vbox (badness 10000) has occurred while \output is active []
+
+
+
+
+Overfull \hbox (143.4171pt too wide) in paragraph at lines 369--386
+ [][] 
+ []
+
+
+Underfull \vbox (badness 4454) has occurred while \output is active []
+
+
+
+[3]
+
 
 LaTeX Font Warning: Font shape `T1/lmr/bx/sc' undefined
-(Font)              using `T1/lmr/bx/n' instead on input line 300.
+(Font)              using `T1/lmr/bx/n' instead on input line 510.
 
 
 
-
-
-[3{/opt/homebrew/Cellar/texlive/20250308_2/share/texmf-dist/fonts/enc/dvips/lm/
+[4{/opt/homebrew/Cellar/texlive/20250308_2/share/texmf-dist/fonts/enc/dvips/lm/
 lm-mathex.enc}]
 
-LaTeX Font Info:    Trying to load font information for TS1+lmr on input line 4
-87.
+LaTeX Font Info:    Trying to load font information for TS1+lmr on input line 6
+46.
 
 (/opt/homebrew/Cellar/texlive/20250308_2/share/texmf-dist/tex/latex/lm/ts1lmr.f
 d
 File: ts1lmr.fd 2015/05/01 v1.6.1 Font defs for Latin Modern
 )
-Underfull \vbox (badness 1769) has occurred while \output is active []
+
+[5]
+Underfull \vbox (badness 1082) has occurred while \output is active []
 
 
 
-[4{/opt/homebrew/Cellar/texlive/20250308_2/share/texmf-dist/fonts/enc/dvips/lm/
-lm-ts1.enc}]
+
 Underfull \vbox (badness 10000) has occurred while \output is active []
 
 
 
+[6{/opt/homebrew/Cellar/texlive/20250308_2/share/texmf-dist/fonts/enc/dvips/lm/
+lm-ts1.enc}]
 
 
-[5]
-Underfull \hbox (badness 1990) in paragraph at lines 712--721
+Underfull \hbox (badness 1990) in paragraph at lines 878--887
 \T1/lmr/m/n/10 (+20) The 5% thresh-old pre-vents spu-ri-ous con-nec-tions
  []
 
 Package hyperref Info: bookmark level for unknown algorithm defaults to 0 on in
-put line 724.
-
-
-
-
-[6]
-Underfull \vbox (badness 2351) has occurred while \output is active []
-
-
-
-
-Underfull \vbox (badness 10000) has occurred while \output is active []
-
+put line 890.
 
 
 [7]
-Underfull \hbox (badness 10000) in alignment at lines 971--971
-[][][][][][] 
- []
-
-
-
-
-Underfull \hbox (badness 1033) in paragraph at lines 1042--1047
-\T1/lmr/m/n/10 (+20) are se-lected by uni-form stride in in-ser-tion or-der.
- []
 
 
 
 [8]
-Underfull \hbox (badness 7081) in paragraph at lines 1083--1091
-[]\T1/lmr/m/n/10 (+20) OocViewer is well-suited for lo-cal work-sta-tion
- []
-
-
 Underfull \vbox (badness 10000) has occurred while \output is active []
 
 
@@ -906,10 +895,124 @@ Underfull \vbox (badness 10000) has occurred while \output is active []
 
 
 [9]
+Underfull \hbox (badness 1400) in paragraph at lines 1205--1223
+[] []\T1/lmr/bx/n/10 (+20) Com-par-i-son.[] \T1/lmr/m/n/10 (+20) PCL's Sta-tis-
+ti-cal Out-lier Re-moval
+ []
 
 
 
-[10] (./paper.aux)
+
+
+[10]
+
+Package hyperref Warning: Difference (2) between bookmark levels is greater 
+(hyperref)                than one, level fixed on input line 1307.
+
+
+
+
+Underfull \vbox (badness 5374) has occurred while \output is active []
+
+
+
+[11]
+Underfull \hbox (badness 10000) in alignment at lines 1504--1504
+[][][][][][] 
+ []
+
+
+Underfull \vbox (badness 10000) has occurred while \output is active []
+
+
+
+
+
+[12]
+
+
+Underfull \hbox (badness 1033) in paragraph at lines 1612--1617
+\T1/lmr/m/n/10 (+20) are se-lected by uni-form stride in in-ser-tion or-der.
+ []
+
+
+Underfull \hbox (badness 1946) in paragraph at lines 1644--1648
+[] []\T1/lmr/bx/n/10 (+20) Fixed seg-men-ta-tion tax-on-omy and tile fu-
+ []
+
+
+
+[13]
+Underfull \vbox (badness 10000) has occurred while \output is active []
+
+
+
+
+Underfull \hbox (badness 7081) in paragraph at lines 1673--1681
+[]\T1/lmr/m/n/10 (+20) OocViewer is well-suited for lo-cal work-sta-tion
+ []
+
+
+
+[14]
+Underfull \hbox (badness 7151) in paragraph at lines 1723--1726
+[]\T1/lmr/m/n/10 (+20) Leica Geosys-tems (Hexagon).  Le-ica Cy-
+ []
+
+
+Underfull \hbox (badness 3460) in paragraph at lines 1723--1726
+\T1/lmr/m/n/10 (+20) clone 3DR: point cloud and reality-capture
+ []
+
+
+Underfull \hbox (badness 10000) in paragraph at lines 1723--1726
+\T1/lmr/m/n/10 (+20) soft-ware.  [][]$\T1/lmtt/m/n/10 https : / / leica-[]geosy
+stems . com /
+ []
+
+
+Underfull \hbox (badness 10000) in paragraph at lines 1723--1726
+\T1/lmtt/m/n/10 en-[]us / products / laser-[]scanners / software /
+ []
+
+
+Underfull \hbox (badness 2237) in paragraph at lines 1744--1747
+\T1/lmr/m/n/10 (+20) point cloud reg-is-tra-tion and pro-cess-ing soft-
+ []
+
+
+Underfull \hbox (badness 5260) in paragraph at lines 1744--1747
+\T1/lmr/m/n/10 (+20) ware.  [][]$\T1/lmtt/m/n/10 https : / / www . faro . com /
+ en / Products /
+ []
+
+
+
+
+Underfull \hbox (badness 10000) in paragraph at lines 1810--1813
+[]\T1/lmr/m/n/10 (+20) Trimble Inc.  Trim-ble Re-al-Works: 3D
+ []
+
+
+Underfull \hbox (badness 7944) in paragraph at lines 1810--1813
+\T1/lmr/m/n/10 (+20) point cloud pro-cess-ing soft-ware.  [][]$\T1/lmtt/m/n/10 
+https :
+ []
+
+
+Underfull \hbox (badness 10000) in paragraph at lines 1810--1813
+\T1/lmtt/m/n/10 / / geospatial . trimble . com / en / products /
+ []
+
+
+
+[15]
+
+
+
+[16
+
+] (./paper.aux)
  ***********
 LaTeX2e <2024-11-01> patch level 2
 L3 programming layer <2025-01-18>
@@ -919,16 +1022,16 @@ L3 programming layer <2025-01-18>
 LaTeX Font Warning: Some font shapes were not available, defaults substituted.
 
 Package rerunfilecheck Info: File `paper.out' has not changed.
-(rerunfilecheck)             Checksum: 1E953AD2DBB233F472E61A71AEB5C440;8617.
+(rerunfilecheck)             Checksum: 221EF776577C76A79BF23637F2B1F970;11750.
  ) 
 Here is how much of TeX's memory you used:
- 16982 strings out of 473190
- 274702 string characters out of 5704335
- 732072 words of memory out of 5000000
- 39544 multiletter control sequences out of 15000+600000
- 674618 words of font info for 251 fonts, out of 8000000 for 9000
+ 17113 strings out of 473190
+ 276492 string characters out of 5704335
+ 737253 words of memory out of 5000000
+ 39595 multiletter control sequences out of 15000+600000
+ 697729 words of font info for 273 fonts, out of 8000000 for 9000
  1141 hyphenation exceptions out of 8191
- 75i,15n,79p,1194b,576s stack positions out of 10000i,1000n,20000p,200000b,200000s
+ 75i,15n,79p,1194b,643s stack positions out of 10000i,1000n,20000p,200000b,200000s
 </opt/homebrew/Cellar/texlive/20250308_2/share/texmf-dist/fonts/type1/public/
 lm/lmbx10.pfb></opt/homebrew/Cellar/texlive/20250308_2/share/texmf-dist/fonts/t
 ype1/public/lm/lmbx12.pfb></opt/homebrew/Cellar/texlive/20250308_2/share/texmf-
@@ -959,10 +1062,10 @@ lmsy7.pfb></opt/homebrew/Cellar/texlive/20250308_2/share/texmf-dist/fonts/type1
 fonts/type1/public/lm/lmtt10.pfb></opt/homebrew/Cellar/texlive/20250308_2/share
 /texmf-dist/fonts/type1/public/lm/lmtt9.pfb></opt/homebrew/Cellar/texlive/20250
 308_2/share/texmf-dist/fonts/type1/public/amsfonts/symbols/msam10.pfb>
-Output written on paper.pdf (10 pages, 546157 bytes).
+Output written on paper.pdf (16 pages, 605549 bytes).
 PDF statistics:
- 586 PDF objects out of 1000 (max. 8388607)
- 510 compressed objects within 6 object streams
- 114 named destinations out of 1000 (max. 500000)
- 64913 words of extra memory for PDF output out of 74296 (max. 10000000)
+ 809 PDF objects out of 1000 (max. 8388607)
+ 723 compressed objects within 8 object streams
+ 157 named destinations out of 1000 (max. 500000)
+ 75281 words of extra memory for PDF output out of 89155 (max. 10000000)
 

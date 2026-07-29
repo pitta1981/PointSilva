@@ -1,7 +1,6 @@
 #include "KPConvClassifier.h"
 #include <onnxruntime_cxx_api.h>
-#include <QtConcurrent/QtConcurrent>
-#include <QFuture>
+#include <QThreadPool>
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -428,7 +427,7 @@ void KPConvClassifier::startClassification(float cx, float cy, float cz,
 
     running_ = true;
 
-    QtConcurrent::run([this, cx, cy, cz, radius] {
+    QThreadPool::globalInstance()->start([this, cx, cy, cz, radius] {
 
         // 1. Pre-filter candidate nodes (AABB vs extended sphere)
         const float searchR  = radius + R_TILE;

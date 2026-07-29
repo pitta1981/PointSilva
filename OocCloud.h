@@ -5,7 +5,7 @@
 #include <cstdint>
 #include <cstddef>
 #include <fstream>
-#include <mutex>
+#include <atomic>
 
 // ── Point layout: 16 bytes (3×float + 3×uint8 + 1 pad) ─────────────────────
 struct Point3f {
@@ -96,8 +96,9 @@ public:
     uint64_t     totalPoints() const { return hdr_.totalPoints; }
 
 private:
-    // Recursive builder: writes node data to outFile_ immediately, frees RAM.
-    // Returns false on I/O error.
+    // Recursive builder: writes node data to the output file immediately, frees
+    // RAM. Safe to call concurrently on disjoint subtrees. Returns false on
+    // I/O error.
     bool buildNode(std::vector<Point3f>& pts,
                    const float bmin[3], const float bmax[3],
                    int level, int selfIdx);
@@ -106,11 +107,32 @@ private:
     OocHeader              hdr_{};
     std::vector<NodeDesc>  nodes_;
 
-    // State valid only during build(); reset to nullptr afterward.
-    std::ofstream* outFile_         = nullptr;
-    uint64_t       buildWriteOffset_ = 0;
-    std::mutex     buildNodesMutex_;
-    std::mutex     buildIoMutex_;
+    // ── Build-time output state (valid only during build()/buildStreaming()) ──
+    // The payload is written through a raw positional handle rather than a
+    // std::ofstream: many builder threads emit node payloads at once, and
+    // pwrite / WriteFile-with-offset let each target a disjoint byte range
+    // without sharing a seek cursor. An ofstream would force a mutex held
+    // across the write itself, which serializes the whole build.
+#ifdef _WIN32
+    void* outHandle_ = nullptr;   // HANDLE; nullptr when closed
+#else
+    int   outFd_     = -1;
+#endif
+    bool openOutput(const QString& path, uint64_t reserveBytes, QString* error);
+    void closeOutput();
+    bool writeAt(uint64_t offset, const void* data, size_t bytes) const;
+
+    // Bump allocator for output byte ranges: a thread claims its slice with one
+    // fetch_add, then writes outside any lock.
+    std::atomic<uint64_t> buildWriteOffset_{0};
+
+    // Bump allocator for node indices. nodes_ is pre-sized to the upper bound
+    // before the parallel phase starts, so handing out an index needs no lock
+    // and no reallocation can invalidate a concurrently held reference.
+    // Returns -1 (and latches buildFailed_) if the bound was exceeded.
+    std::atomic<uint32_t> nodeCursor_{0};
+    std::atomic<bool>     buildFailed_{false};
+    int newNode(int level, const float bmin[3], const float bmax[3]);
 
     // Memory-mapped file handle (set by load(), released by destructor/next load).
     void*  mappedFile_ = nullptr;

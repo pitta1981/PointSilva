@@ -34,6 +34,7 @@ set(SOURCES
     NeighborSearch.cpp
     PointMask.cpp
     NoiseFilter.cpp
+    TressDetector.cpp
     MainWindow.cpp
 )
 

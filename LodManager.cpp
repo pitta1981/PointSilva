@@ -1,4 +1,5 @@
 #include "LodManager.h"
+#include "CloudReader.h"
 #include <vtkRenderer.h>
 #include <vtkCamera.h>
 #include <vtkMath.h>
@@ -16,14 +17,51 @@
 #include <QtConcurrent/QtConcurrent>
 #include <QFutureWatcher>
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <numeric>
 #include <queue>
 
 static constexpr float   kInteractSseMul  = 8.0f;
-static constexpr int64_t kInteractBudget  = 500'000;
-static constexpr int64_t kStillBudget     = 5'000'000;  // 5 M pts max for still view
 static constexpr int     kMaxConcurrent   = 16;         // max parallel async loads
+
+// ── Still-mode point budget: sizing ─────────────────────────────────────────
+//   Bounds for both the user-configurable value and the RAM-derived default.
+static constexpr int64_t kMinStillBudget      = 2'000'000;
+static constexpr int64_t kMaxStillBudget      = 100'000'000;
+static constexpr int64_t kFallbackStillBudget = 5'000'000;  // used if the OS memory query fails
+// Fraction of *available* (not total) RAM devoted to the rendered point
+// budget. Left generous headroom for the OS, other apps, the GPU driver's
+// own copy of the buffers, and the fact that LodManager's node cache_ keeps
+// growing as the user pans around (it isn't bounded by this budget).
+static constexpr double  kStillBudgetMemFraction   = 0.15;
+// Rough worst-case bytes per rendered point: 3 floats (coords) + 3 uchar
+// (colour) + 1 vtkIdType (cell connectivity) ≈ 23 B, plus the raw Point3f
+// copy LodManager keeps in cache_ (16 B) and some slack for STL/VTK overhead.
+static constexpr int64_t kBytesPerRenderedPoint    = 48;
+
+int64_t LodManager::suggestStillBudget()
+{
+    const int64_t availMem = CloudReader::availableSystemMemoryBytes();
+    if (availMem <= 0) return kFallbackStillBudget;
+
+    const int64_t fromRam = static_cast<int64_t>(
+        (static_cast<double>(availMem) * kStillBudgetMemFraction) / kBytesPerRenderedPoint);
+    return std::clamp(fromRam, kMinStillBudget, kMaxStillBudget);
+}
+
+int64_t LodManager::interactBudgetFor(int64_t stillBudget)
+{
+    // Kept a fixed fraction of the still budget, but capped low so dragging
+    // stays smooth even on a machine whose still budget is raised very high.
+    return std::clamp<int64_t>(stillBudget / 10, 300'000, 1'000'000);
+}
+
+void LodManager::setStillBudget(int64_t pts)
+{
+    stillBudget_    = std::clamp(pts, kMinStillBudget, kMaxStillBudget);
+    interactBudget_ = interactBudgetFor(stillBudget_);
+}
 
 // ── Construction / destruction ───────────────────────────────────────────────
 
@@ -70,6 +108,7 @@ LodManager::LodManager(OocCloud* cloud, vtkRenderer* renderer, QObject* parent)
 LodManager::~LodManager()
 {
     if (actorInScene_) renderer_->RemoveActor(actor_);
+    if (boxesInScene_) renderer_->RemoveActor(boxActor_);
 }
 
 // ── Per-frame scene update ───────────────────────────────────────────────────
@@ -128,9 +167,10 @@ void LodManager::updateScene()
     // Durante il drag si moltiplica per kInteractSseMul (8x): soglia più
     // permissiva → meno nodi raffinati → meno punti → più fluido.
     // budget: tetto massimo di punti totali da disegnare in questo frame.
-    // Durante il drag è molto più basso (500k vs 5M): idem, per restare fluidi.
+    // Durante il drag è molto più basso (interactBudget_ vs stillBudget_):
+    // idem, per restare fluidi. Entrambi configurabili (vedi setStillBudget).
     float   effSse  = baseSse_ * (interacting_ ? kInteractSseMul : 1.0f);
-    int64_t budget  = interacting_ ? kInteractBudget : kStillBudget;
+    int64_t budget  = interacting_ ? interactBudget_ : stillBudget_;
 
     // ── 1. Greedy SSE selection → wanted node list (full coverage ≤ budget) ──
     // Qui si decide, in astratto (senza guardare cosa è già in RAM), QUALI
@@ -201,6 +241,7 @@ void LodManager::updateScene()
         }
         visibleCount_  = 0;
         visiblePoints_ = 0;
+        clearBoxes();
         return;
     }
 
@@ -218,6 +259,11 @@ void LodManager::updateScene()
     visiblePoints_ = 0;
     for (int idx : renderable)
         visiblePoints_ += static_cast<int>(cloud_->node(idx).pointCount);
+
+    // Overlay diagnostico della struttura dell'octree: si ricostruisce solo
+    // qui, cioè solo quando l'insieme dei nodi disegnati è cambiato, così
+    // durante un drag che non cambia la selezione non costa nulla.
+    if (showBoxes_) rebuildBoxes(renderable, frustumPlanes);
 }
 
 // ── Greedy screen-space-error node selection ─────────────────────────────────
@@ -558,6 +604,283 @@ void LodManager::rebuildCloud(const std::vector<int>& nodes)
     // costruttore): al prossimo Render() la GPU disegnerà questa nuova
     // geometria al posto della precedente.
     mapper_->SetInputData(poly);
+}
+
+// ═════════════════════════════════════════════════════════════════════════════
+// Octree bounding-box overlay (diagnostica della struttura di partizionamento)
+// ═════════════════════════════════════════════════════════════════════════════
+//
+//   Disegna il wireframe delle AABB dei nodi dell'octree che coprono la vista
+//   corrente. Il colore di ogni scatola dice quanto dei punti DISPONIBILI in
+//   quella porzione di spazio si sta effettivamente vedendo:
+//
+//       rapporto = punti disegnati dentro il nodo / punti totali del sottoalbero
+//
+//   rosso (0 %) → arancione → giallo → verde (100 %, dettaglio pieno).
+//
+//   L'insieme delle scatole è: i nodi del "taglio" LOD corrente (quelli che
+//   LodManager sta davvero disegnando) più kBoxLevelsBelowCut livelli sotto di
+//   essi — questi ultimi sono i nodi che esistono su disco ma di cui non si
+//   mostra alcun punto, quindi appaiono rossi: è lì che c'è dettaglio non
+//   caricato. Non si risale invece sopra il taglio, altrimenti poche scatole
+//   enormi (radice compresa) coprirebbero tutte le altre.
+
+static constexpr int kBoxLevelsBelowCut = 1;
+static constexpr int kMaxBoxes          = 50'000;   // tetto di sicurezza
+
+// Rampa rosso → arancione → giallo → verde.
+// Il rapporto viene passato per una radice quadrata prima di indicizzare la
+// rampa: la distribuzione reale è fortemente sbilanciata verso lo zero (un
+// nodo interno tiene INTERNAL_MAX punti su milioni nel suo sottoalbero), e
+// senza questa compressione quasi tutto sarebbe indistinguibilmente rosso.
+void LodManager::ratioColor(float ratio, unsigned char rgb[3])
+{
+    float t = std::sqrt(std::clamp(ratio, 0.0f, 1.0f));
+
+    // Stop della rampa a t = 0, 1/3, 2/3, 1.
+    static const float kStops[4][3] = {
+        { 255.f,  40.f,  40.f },   // rosso   — nulla / quasi nulla visualizzato
+        { 255.f, 150.f,  20.f },   // arancio
+        { 245.f, 235.f,  30.f },   // giallo
+        {  50.f, 210.f,  70.f },   // verde   — dettaglio pieno
+    };
+
+    float  x = t * 3.0f;
+    int    i = std::min(2, static_cast<int>(x));
+    float  f = x - static_cast<float>(i);
+    for (int c = 0; c < 3; ++c)
+        rgb[c] = static_cast<unsigned char>(
+            std::lround(kStops[i][c] + (kStops[i+1][c] - kStops[i][c]) * f));
+}
+
+// Punti totali contenuti nell'intero sottoalbero di ogni nodo (nodo incluso).
+// È il DENOMINATORE del rapporto: "quanti punti esisterebbero qui se si
+// scendesse fino alle foglie". Si calcola una sola volta, ordinando i nodi per
+// livello decrescente e sommando ciascuno nel proprio padre: quando si
+// processa un nodo, tutti i suoi figli (livello maggiore) sono già stati sommati.
+void LodManager::ensureSubtreeTotals()
+{
+    const int n = cloud_->nodeCount();
+    if (static_cast<int>(subtreeTotal_.size()) == n) return;
+
+    subtreeTotal_.resize(n);
+    for (int i = 0; i < n; ++i)
+        subtreeTotal_[i] = static_cast<int64_t>(cloud_->node(i).pointCount);
+
+    std::vector<int> order(n);
+    std::iota(order.begin(), order.end(), 0);
+    std::sort(order.begin(), order.end(), [this](int a, int b) {
+        return cloud_->node(a).level > cloud_->node(b).level;
+    });
+    for (int idx : order) {
+        int p = cloud_->parentOf(idx);
+        if (p >= 0) subtreeTotal_[p] += subtreeTotal_[idx];
+    }
+}
+
+void LodManager::setShowNodeBoxes(bool on)
+{
+    if (showBoxes_ == on) return;
+    showBoxes_ = on;
+    if (!on) { clearBoxes(); return; }
+    // Forza il prossimo updateScene() a rifare il lavoro: l'overlay viene
+    // costruito solo quando l'insieme dei nodi disegnati cambia.
+    lastRendered_.clear();
+}
+
+void LodManager::clearBoxes()
+{
+    if (boxesInScene_) {
+        renderer_->RemoveActor(boxActor_);
+        boxesInScene_ = false;
+    }
+    boxStats_ = BoxStats{};
+}
+
+void LodManager::rebuildBoxes(const std::vector<int>& rendered,
+                              const double frustumPlanes[24])
+{
+    ensureSubtreeTotals();
+    const int n = cloud_->nodeCount();
+
+    // ── 1. Punti realmente a schermo dentro il volume di ogni nodo ────────────
+    // Ogni nodo disegnato contribuisce i propri punti a sé stesso e a TUTTI i
+    // suoi antenati (i punti stanno fisicamente dentro le loro bbox). Ogni
+    // punto appartiene a un solo nodo, quindi non ci sono doppi conteggi.
+    shownScratch_.assign(n, 0);
+    std::unordered_set<int> renderedSet(rendered.begin(), rendered.end());
+    for (int idx : rendered) {
+        const int64_t pc = static_cast<int64_t>(cloud_->node(idx).pointCount);
+        for (int a = idx; a >= 0; a = cloud_->parentOf(a))
+            shownScratch_[a] += pc;
+    }
+
+    // ── 2. Discesa dell'albero per raccogliere le scatole da disegnare ────────
+    // depthBelow: −1 finché si è SOPRA il taglio LOD (nessun antenato
+    // disegnato); 0 sul nodo del taglio; ≥1 nei nodi sotto al taglio, che sono
+    // quelli con rapporto 0 (dettaglio esistente ma non mostrato).
+    struct Item { int idx; int depthBelow; };
+    std::vector<Item> stack;
+    stack.push_back({ 0, -1 });
+
+    std::vector<int> boxes;
+    boxes.reserve(rendered.size() * 4);
+
+    int64_t availTotal = 0;
+    int     minLv = INT_MAX, maxLv = -1;
+    int     emptyBoxes = 0, filledBoxes = 0;
+
+    while (!stack.empty()) {
+        const Item it = stack.back(); stack.pop_back();
+        const NodeDesc& nd = cloud_->node(it.idx);
+
+        // Fuori dall'inquadratura: né la scatola né il suo sottoalbero
+        // interessano (stesso criterio usato dalla selezione LOD).
+        if (!inFrustum(nd.bmin, nd.bmax, frustumPlanes)) continue;
+
+        const bool isCut = (renderedSet.count(it.idx) != 0);
+
+        if (isCut) {
+            minLv = std::min(minLv, nd.level);
+            maxLv = std::max(maxLv, nd.level);
+            // Nodo del taglio SENZA antenati disegnati: la sua area non è
+            // coperta da nessun'altra scatola, quindi il suo sottoalbero conta
+            // una volta sola nel totale dei punti "disponibili" in vista.
+            if (it.depthBelow < 0) availTotal += subtreeTotal_[it.idx];
+        }
+
+        if ((isCut || it.depthBelow >= 1) && static_cast<int>(boxes.size()) < kMaxBoxes) {
+            boxes.push_back(it.idx);
+            if (shownScratch_[it.idx] > 0) ++filledBoxes; else ++emptyBoxes;
+        }
+
+        const int childDepth = isCut ? 1
+                             : (it.depthBelow >= 1 ? it.depthBelow + 1 : -1);
+
+        for (int i = 0; i < 8; ++i) {
+            const int c = nd.childIdx[i];
+            if (c < 0) continue;
+            // Si scende se c'è ancora qualcosa di disegnato più in basso
+            // (shownScratch_ > 0 → il taglio passa di lì) oppure finché non si
+            // superano i livelli di "dettaglio mancante" che si vogliono mostrare.
+            if (shownScratch_[c] > 0 || childDepth < 0 || childDepth <= kBoxLevelsBelowCut)
+                stack.push_back({ c, childDepth });
+        }
+    }
+
+    // ── 3. Statistiche per la status bar ──────────────────────────────────────
+    boxStats_ = BoxStats{};
+    boxStats_.boxes       = static_cast<int>(boxes.size());
+    boxStats_.drawnNodes  = filledBoxes;
+    boxStats_.emptyNodes  = emptyBoxes;
+    boxStats_.shownPoints = shownScratch_.empty() ? 0 : shownScratch_[0];
+    boxStats_.availPoints = availTotal;
+    boxStats_.ratio       = availTotal > 0
+        ? static_cast<float>(static_cast<double>(boxStats_.shownPoints) /
+                             static_cast<double>(availTotal))
+        : 0.0f;
+    boxStats_.minLevel    = (maxLv >= 0) ? minLv : 0;
+    boxStats_.maxLevel    = (maxLv >= 0) ? maxLv : 0;
+
+    if (boxes.empty()) { clearBoxes(); return; }
+
+    // ── 4. Geometria: 8 vertici + 12 spigoli per scatola ──────────────────────
+    const vtkIdType nb = static_cast<vtkIdType>(boxes.size());
+    const vtkIdType nv = nb * 8;
+    const vtkIdType ne = nb * 12;
+
+    auto coordArr = vtkSmartPointer<vtkFloatArray>::New();
+    coordArr->SetNumberOfComponents(3);
+    coordArr->SetNumberOfTuples(nv);
+    float* cp = coordArr->GetPointer(0);
+
+    auto colArr = vtkSmartPointer<vtkUnsignedCharArray>::New();
+    colArr->SetNumberOfComponents(3);
+    colArr->SetName("BoxColors");
+    colArr->SetNumberOfTuples(nv);
+    unsigned char* rp = colArr->GetPointer(0);
+
+    auto conn = vtkSmartPointer<vtkIdTypeArray>::New();
+    conn->SetNumberOfTuples(ne * 2);
+    vtkIdType* cn = conn->GetPointer(0);
+
+    auto offsets = vtkSmartPointer<vtkIdTypeArray>::New();
+    offsets->SetNumberOfTuples(ne + 1);
+    vtkIdType* of = offsets->GetPointer(0);
+    for (vtkIdType e = 0; e <= ne; ++e) of[e] = e * 2;
+
+    // Coppie di vertici che formano i 12 spigoli di un cubo, con la numerazione
+    // dei vertici usata sotto (bit 0 = x, bit 1 = y, bit 2 = z).
+    static const int kEdges[12][2] = {
+        {0,1},{2,3},{4,5},{6,7},   // lungo x
+        {0,2},{1,3},{4,6},{5,7},   // lungo y
+        {0,4},{1,5},{2,6},{3,7},   // lungo z
+    };
+
+    for (vtkIdType b = 0; b < nb; ++b) {
+        const int idx = boxes[b];
+        const NodeDesc& nd = cloud_->node(idx);
+
+        const float ratio = subtreeTotal_[idx] > 0
+            ? static_cast<float>(static_cast<double>(shownScratch_[idx]) /
+                                 static_cast<double>(subtreeTotal_[idx]))
+            : 0.0f;
+        unsigned char col[3];
+        ratioColor(ratio, col);
+
+        // Le bbox di nodi adiacenti condividono le facce: senza un piccolo
+        // rientro gli spigoli coincidenti farebbero z-fighting e la griglia
+        // apparirebbe tratteggiata. L'1 % è relativo alla dimensione del nodo,
+        // quindi funziona a ogni livello dell'octree.
+        float lo[3], hi[3];
+        for (int c = 0; c < 3; ++c) {
+            const float pad = (nd.bmax[c] - nd.bmin[c]) * 0.01f;
+            lo[c] = nd.bmin[c] + pad;
+            hi[c] = nd.bmax[c] - pad;
+        }
+
+        const vtkIdType base = b * 8;
+        for (int v = 0; v < 8; ++v) {
+            *cp++ = (v & 1) ? hi[0] : lo[0];
+            *cp++ = (v & 2) ? hi[1] : lo[1];
+            *cp++ = (v & 4) ? hi[2] : lo[2];
+            *rp++ = col[0]; *rp++ = col[1]; *rp++ = col[2];
+        }
+        for (int e = 0; e < 12; ++e) {
+            *cn++ = base + kEdges[e][0];
+            *cn++ = base + kEdges[e][1];
+        }
+    }
+
+    auto vpts = vtkSmartPointer<vtkPoints>::New();
+    vpts->SetData(coordArr);
+
+    auto lines = vtkSmartPointer<vtkCellArray>::New();
+    lines->SetData(offsets, conn);
+
+    auto poly = vtkSmartPointer<vtkPolyData>::New();
+    poly->SetPoints(vpts);
+    poly->SetLines(lines);
+    poly->GetPointData()->SetScalars(colArr);
+
+    if (!boxMapper_) {
+        boxMapper_ = vtkSmartPointer<vtkPolyDataMapper>::New();
+        boxMapper_->SetScalarVisibility(true);
+        boxMapper_->SetColorModeToDirectScalars();
+
+        boxActor_ = vtkSmartPointer<vtkActor>::New();
+        boxActor_->SetMapper(boxMapper_);
+        boxActor_->GetProperty()->SetRepresentationToWireframe();
+        boxActor_->GetProperty()->SetLineWidth(1.0f);
+        boxActor_->GetProperty()->LightingOff();
+        boxActor_->PickableOff();   // non deve interferire con lasso/picking
+    }
+    boxMapper_->SetInputData(poly);
+
+    if (!boxesInScene_) {
+        renderer_->AddActor(boxActor_);
+        boxesInScene_ = true;
+    }
 }
 
 // ── PointMask support ─────────────────────────────────────────────────────────

@@ -279,6 +279,13 @@ void MainWindow::setupVtk(const QString& oocPath)
     connect(noiseFilter_.get(), &NoiseFilter::detectionComplete,
             this,               &MainWindow::onNoiseDetectionComplete);
 
+    // TressDetector: stesso schema di NoiseFilter, ma cerca specificamente le
+    // "tresse" (gruppi di punti verticali allineati) lasciate da persone o
+    // dall'operatore in movimento durante l'acquisizione mobile.
+    tressDetector_ = std::make_unique<TressDetector>(cloud_.get(), this);
+    connect(tressDetector_.get(), &TressDetector::detectionComplete,
+            this,                 &MainWindow::onTressDetectionComplete);
+
 #ifdef HAVE_ONNXRUNTIME
     // Classificatore AI (KPConv, opzionale, richiede ONNXRuntime a compile
     // time): assegna una classe semantica ai punti in background, tile per
@@ -426,6 +433,28 @@ void MainWindow::setupToolbar()
     connect(sseSlider, &QSlider::valueChanged, this, &MainWindow::onSSEChanged);
     onSSEChanged(sseSlider->value());
 
+    // Max points (still view): how many points LodManager may draw once the
+    // camera has settled. Defaults to a value LodManager derives from
+    // currently available system RAM (see LodManager::suggestStillBudget()),
+    // so a beefier machine gets more detail out of the box instead of the
+    // same fixed cap everywhere.
+    tb->addWidget(new QLabel("  Max pts: "));
+    maxPtsSpin_ = new QSpinBox();
+    maxPtsSpin_->setRange(500, 200000);      // in thousands: 500k .. 200M
+    maxPtsSpin_->setSingleStep(500);
+    maxPtsSpin_->setSuffix(" k pts");
+    maxPtsSpin_->setFixedWidth(110);
+    maxPtsSpin_->setValue(static_cast<int>(lodMgr_->stillBudget() / 1000));
+    maxPtsSpin_->setToolTip(QString(
+        "Maximum points drawn once the camera stops moving (still-view LOD).\n"
+        "Auto-sized at startup from available system RAM (currently ~%1 M pts\n"
+        "suggested for this machine). Raise it for more detail if the machine\n"
+        "keeps up; lower it if panning/zooming feels sluggish.")
+        .arg(LodManager::suggestStillBudget() / 1'000'000.0, 0, 'f', 1));
+    tb->addWidget(maxPtsSpin_);
+    connect(maxPtsSpin_, QOverload<int>::of(&QSpinBox::valueChanged),
+            this, &MainWindow::onMaxPointsChanged);
+
     tb->addSeparator();
 
     // Noise filter
@@ -436,6 +465,38 @@ void MainWindow::setupToolbar()
         "Pass 2: PCA blob classification per leaf node.");
     tb->addWidget(noiseBtn_);
     connect(noiseBtn_, &QPushButton::clicked, this, &MainWindow::onNoiseClicked);
+
+    // Tress (braid) detector — point-and-click, like K-NN and AI classify.
+    tressBtn_ = new QPushButton("🧵 Tresse");
+    tressBtn_->setCheckable(true);
+    tressBtn_->setToolTip(
+        "Click near a suspected \"tress\": a near-vertical streak of stray points\n"
+        "left by a person or the operator moving during a mobile-scanner scan.\n"
+        "Everything within the radius is clustered (full out-of-core octree),\n"
+        "then each cluster is tested in parallel for height, verticality,\n"
+        "linearity and thickness.");
+    tb->addWidget(tressBtn_);
+    connect(tressBtn_, &QPushButton::toggled, this, &MainWindow::onTressToggled);
+
+    tb->addWidget(new QLabel(" r:"));
+    tressRadiusSpin_ = new QDoubleSpinBox();
+    tressRadiusSpin_->setRange(0.5, 50.0);
+    tressRadiusSpin_->setSingleStep(1.0);
+    tressRadiusSpin_->setDecimals(1);
+    tressRadiusSpin_->setValue(10.0);
+    tressRadiusSpin_->setSuffix(" m");
+    tressRadiusSpin_->setFixedWidth(80);
+    tressRadiusSpin_->setToolTip("Radius of the sphere searched around the clicked point.");
+    tb->addWidget(tressRadiusSpin_);
+
+    tressParamsBtn_ = new QPushButton("⚙");
+    tressParamsBtn_->setFixedWidth(32);
+    tressParamsBtn_->setToolTip(
+        "Tress detection thresholds.\n"
+        "After each run the status bar reports how many clusters each criterion\n"
+        "rejected — the biggest count is usually the knob to loosen.");
+    tb->addWidget(tressParamsBtn_);
+    connect(tressParamsBtn_, &QPushButton::clicked, this, &MainWindow::onTressParamsClicked);
 
     tb->addSeparator();
 
@@ -503,6 +564,21 @@ void MainWindow::setupToolbar()
     tb->addWidget(densityBtn_);
     connect(densityBtn_, &QPushButton::toggled, this, &MainWindow::onDensityToggled);
 
+    // Octree structure overlay
+    octreeBoxBtn_ = new QPushButton("▦ Octree");
+    octreeBoxBtn_->setCheckable(true);
+    octreeBoxBtn_->setToolTip(
+        "Draw the AABB of the octree nodes covering the current view.\n\n"
+        "Each box is coloured by the fraction of the points available in that\n"
+        "volume that are actually being displayed:\n"
+        "  red     = nothing of that node is drawn (detail present on disk, not shown)\n"
+        "  orange  → yellow = partial / coarse subsample\n"
+        "  green   = full detail (leaf fully drawn)\n\n"
+        "The status bar shows the same ratio for the whole view.");
+    tb->addWidget(octreeBoxBtn_);
+    connect(octreeBoxBtn_, &QPushButton::toggled,
+            this, &MainWindow::onOctreeBoxesToggled);
+
     // Colour scale bar (hidden until density mode is on)
     auto* scaleWidget = new DensityScaleWidget();
     densityScale_ = scaleWidget;
@@ -553,6 +629,15 @@ void MainWindow::onSSEChanged(int val)
     }
 }
 
+void MainWindow::onMaxPointsChanged(int thousandsOfPoints)
+{
+    if (!lodMgr_) return;
+    lodMgr_->setStillBudget(static_cast<int64_t>(thousandsOfPoints) * 1000);
+    lodMgr_->updateScene();
+    renderWin_->Render();
+    updateStatus();
+}
+
 // ── Lasso interaction ─────────────────────────────────────────────────────────
 
 void MainWindow::onDensityToggled(bool on)
@@ -585,6 +670,20 @@ void MainWindow::onDensityToggled(bool on)
     renderWin_->Render();
 }
 
+// ── Octree structure overlay ─────────────────────────────────────────────────
+// Mostra/nasconde le bounding box dei nodi dell'octree. L'overlay è ricostruito
+// dal LodManager solo quando cambia l'insieme dei nodi disegnati, quindi
+// accenderlo non ha costo per-frame; qui basta forzare un aggiornamento della
+// scena e ridisegnare.
+void MainWindow::onOctreeBoxesToggled(bool on)
+{
+    if (!lodMgr_) return;
+    lodMgr_->setShowNodeBoxes(on);
+    lodMgr_->updateScene();
+    renderWin_->Render();
+    updateStatus();
+}
+
 void MainWindow::onLassoToggled(bool on)
 {
     lassoOverlay_->setActive(on);
@@ -606,6 +705,17 @@ bool MainWindow::eventFilter(QObject* obj, QEvent* ev)
             planePicking_ = false;
             if (planeBtn_) planeBtn_->setChecked(false);
             onPlanePick(me->position(), me->modifiers());
+            return true;   // consume: prevents VTK camera drag
+        }
+    }
+
+    if (obj == vtkWidget_ && tressPicking_
+        && ev->type() == QEvent::MouseButtonPress) {
+        auto* me = static_cast<QMouseEvent*>(ev);
+        if (me->button() == Qt::LeftButton) {
+            tressPicking_ = false;
+            if (tressBtn_) tressBtn_->setChecked(false);
+            onTressPick(me->position());
             return true;   // consume: prevents VTK camera drag
         }
     }
@@ -1109,20 +1219,74 @@ void MainWindow::clearHighlight()
 
 // ── Status bar ────────────────────────────────────────────────────────────────
 
+// Formatta un conteggio di punti in forma compatta (1.2M / 340k / 512).
+static QString fmtPoints(int64_t n)
+{
+    if (n >= 1'000'000) return QString::number(n / 1.0e6, 'f', 1) + "M";
+    if (n >= 1'000)     return QString::number(n / 1000)          + "k";
+    return QString::number(n);
+}
+
+// Colore HTML preso dalla STESSA rampa usata per le bounding box, così il
+// riassunto testuale e le scatole in vista parlano la stessa lingua.
+static QString ratioHtmlColor(float ratio)
+{
+    unsigned char c[3];
+    LodManager::ratioColor(ratio, c);
+    return QString("#%1%2%3")
+        .arg(c[0], 2, 16, QLatin1Char('0'))
+        .arg(c[1], 2, 16, QLatin1Char('0'))
+        .arg(c[2], 2, 16, QLatin1Char('0'));
+}
+
 void MainWindow::updateStatus(const QString& extra)
 {
     if (!statusLabel_) return;
-    if (!extra.isEmpty()) { statusLabel_->setText(extra); return; }
+    if (!extra.isEmpty()) {
+        statusLabel_->setTextFormat(Qt::PlainText);
+        statusLabel_->setText(extra);
+        return;
+    }
 
     if (lodMgr_) {
         int nodes = lodMgr_->visibleNodes();
         int pts   = lodMgr_->visiblePoints();
         float sse = curSSE_;
-        statusLabel_->setText(
-            QString("  Nodes visible: %1 | Points: %2k | SSE: %3 px")
-                .arg(nodes)
-                .arg(pts / 1000)
-                .arg(static_cast<double>(sse), 0, 'f', 1));
+        QString base = QString("  Nodes visible: %1 | Points: %2k | SSE: %3 px")
+                           .arg(nodes)
+                           .arg(pts / 1000)
+                           .arg(static_cast<double>(sse), 0, 'f', 1);
+
+        if (!lodMgr_->showNodeBoxes()) {
+            statusLabel_->setTextFormat(Qt::PlainText);
+            statusLabel_->setText(base);
+            return;
+        }
+
+        // ── Riassunto dell'overlay octree, colorato con la rampa del rapporto ──
+        // Il colore della percentuale è lo stesso che avrebbe una bounding box
+        // con quel rapporto: verde = si sta vedendo (quasi) tutto il dettaglio
+        // disponibile in vista, rosso = se ne sta vedendo una frazione minima.
+        const auto& bs = lodMgr_->boxStats();
+        const QString col = ratioHtmlColor(bs.ratio);
+
+        QString html = "&nbsp;&nbsp;" + base.trimmed().toHtmlEscaped();
+        html += QString(
+                    " | <b>Octree:</b> %1 box (lvl %2–%3) | "
+                    "<span style='color:%4;'><b>%5 / %6 pts = %7%</b></span>"
+                    " | <span style='color:#ff2828;'>%8 empty</span>")
+                    .arg(bs.boxes)
+                    .arg(bs.minLevel)
+                    .arg(bs.maxLevel)
+                    .arg(col)
+                    .arg(fmtPoints(bs.shownPoints))
+                    .arg(fmtPoints(bs.availPoints))
+                    .arg(static_cast<double>(bs.ratio) * 100.0, 0, 'f',
+                         bs.ratio < 0.01f ? 2 : 1)
+                    .arg(bs.emptyNodes);
+
+        statusLabel_->setTextFormat(Qt::RichText);
+        statusLabel_->setText(html);
     }
 }
 
@@ -1241,6 +1405,195 @@ void MainWindow::onNoiseDetectionComplete(SelectionResult result)
         QString("  ⚡ %1 pts flagged in %2 nodes — click Hide or Label")
             .arg(result.totalSelected)
             .arg(result.byNode.size()));
+}
+
+// ── Tress (braid) detector ─────────────────────────────────────────────────────
+
+void MainWindow::onTressToggled(bool on)
+{
+    tressPicking_ = on;
+    if (on) {
+        knnPicking_ = radiusPicking_ = planePicking_ = false;
+        if (knnBtn_)    knnBtn_->setChecked(false);
+        if (radiusBtn_) radiusBtn_->setChecked(false);
+        if (planeBtn_)  planeBtn_->setChecked(false);
+        if (lassoOverlay_) lassoOverlay_->setActive(false);
+        if (lassoBtn_)     lassoBtn_->setChecked(false);
+        updateStatus("  🧵 Click near a suspected tress to search around it...");
+    } else {
+        updateStatus();
+    }
+}
+
+// Threshold dialog. Every Params field is exposed: braid geometry varies a lot
+// between instruments and scenes, so the stock values are a starting point, not
+// an answer. Pair this with the rejection tally the status bar prints after
+// each run — it names the criterion that is throwing braids away.
+#include <QDialog>
+#include <QFormLayout>
+#include <QDialogButtonBox>
+
+void MainWindow::onTressParamsClicked()
+{
+    QDialog dlg(this);
+    dlg.setWindowTitle("Tress detector — thresholds");
+
+    auto* form = new QFormLayout(&dlg);
+
+    auto addD = [&](const char* label, float v, double lo, double hi,
+                    double step, int dec, const char* tip) {
+        auto* sp = new QDoubleSpinBox(&dlg);
+        sp->setRange(lo, hi); sp->setSingleStep(step);
+        sp->setDecimals(dec); sp->setValue(v);
+        sp->setToolTip(QString::fromUtf8(tip));
+        form->addRow(QString::fromUtf8(label), sp);
+        return sp;
+    };
+    auto addI = [&](const char* label, int v, int lo, int hi, const char* tip) {
+        auto* sp = new QSpinBox(&dlg);
+        sp->setRange(lo, hi); sp->setValue(v);
+        sp->setToolTip(QString::fromUtf8(tip));
+        form->addRow(QString::fromUtf8(label), sp);
+        return sp;
+    };
+
+    const TressDetector::Params& p = tressParams_;
+
+    auto* radius   = addD("Search radius (m)", p.radius, 0.5, 50.0, 1.0, 1,
+        "Sphere searched around the clicked point.");
+    auto* clear    = addD("Ground clearance (m)", p.groundClearance, 0.0, 2.0, 0.05, 2,
+        "Points this close to the local ground are dropped, so a person's feet\n"
+        "do not weld their braid onto the ground. 0 disables ground removal.");
+    auto* gcell    = addD("Ground cell (m)", p.groundCellSize, 0.1, 5.0, 0.1, 2,
+        "Column size used to estimate the local ground height.\n"
+        "Smaller follows rougher terrain but is fooled by dense clutter.");
+    auto* tol      = addD("Cluster tolerance (m)", p.clusterTol, 0.02, 2.0, 0.05, 2,
+        "Connectivity distance. Lower it to pull braids apart from each other\n"
+        "or off nearby geometry; raise it to hold a sparse braid together.");
+    auto* minH     = addD("Min height (m)", p.minHeight, 0.05, 5.0, 0.05, 2,
+        "Shorter clusters are ignored. Lower it to catch braid fragments.");
+    auto* maxH     = addD("Max height (m)", p.maxHeight, 0.5, 20.0, 0.5, 2,
+        "Taller clusters are ignored — this is what keeps poles and\n"
+        "lamp posts out. Raise it only if braids are being cut off.");
+    auto* aspect   = addD("Min vertical aspect", p.minVerticalAspect, 0.5, 20.0, 0.1, 2,
+        "height / max(width, depth). Lower it for stubbier braids.");
+    auto* lin      = addD("Min linearity", p.linearityMin, 0.0, 1.0, 0.05, 2,
+        "(λ2−λ1)/λ2 — 1 is a perfect filament, 0 a blob or a flat sheet.\n"
+        "Lower it for braids captured as wide blades.");
+    auto* vert     = addD("Min verticality", p.verticalityMin, 0.0, 1.0, 0.05, 2,
+        "|principal axis · Z| — 1 is exactly upright, 0.70 ≈ within 45°.\n"
+        "Lower it for leaning braids.");
+    auto* tube     = addD("Max thickness (m)", p.maxTubeRadius, 0.02, 3.0, 0.05, 2,
+        "RMS distance from the fitted line. Raise it for fatter braids.");
+    auto* minPts   = addI("Min points", p.minClusterPts, 4, 100000,
+        "Clusters with fewer points are ignored (PCA needs at least 4).");
+    auto* maxPts   = addI("Max points", p.maxClusterPts, 100, 5000000,
+        "Clusters with more points are treated as real geometry.\n"
+        "Raise it if people scanned close-up are being rejected as 'too big'.");
+    auto* rDepth   = addI("Refine levels", p.refineDepth, 0, 4,
+        "Re-cluster rejected clusters at a finer tolerance this many times,\n"
+        "to split braids fused with a neighbour. 0 disables refinement.");
+    auto* rFactor  = addD("Refine factor", p.refineFactor, 0.1, 0.9, 0.05, 2,
+        "Tolerance shrink per refinement level.");
+    auto* rMaxPts  = addI("Refine max points", p.refineMaxPts, 100, 5000000,
+        "Never refine a cluster bigger than this (keeps façades from\n"
+        "being re-clustered over and over).");
+
+    auto* box = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel
+                                     | QDialogButtonBox::RestoreDefaults, &dlg);
+    form->addRow(box);
+    connect(box, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+    connect(box, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+    connect(box->button(QDialogButtonBox::RestoreDefaults), &QPushButton::clicked,
+            [&]() {
+                const TressDetector::Params d;
+                radius->setValue(d.radius);       clear->setValue(d.groundClearance);
+                gcell->setValue(d.groundCellSize); tol->setValue(d.clusterTol);
+                minH->setValue(d.minHeight);      maxH->setValue(d.maxHeight);
+                aspect->setValue(d.minVerticalAspect);
+                lin->setValue(d.linearityMin);    vert->setValue(d.verticalityMin);
+                tube->setValue(d.maxTubeRadius);  minPts->setValue(d.minClusterPts);
+                maxPts->setValue(d.maxClusterPts); rDepth->setValue(d.refineDepth);
+                rFactor->setValue(d.refineFactor); rMaxPts->setValue(d.refineMaxPts);
+            });
+
+    if (dlg.exec() != QDialog::Accepted) return;
+
+    tressParams_.radius            = static_cast<float>(radius->value());
+    tressParams_.groundClearance   = static_cast<float>(clear->value());
+    tressParams_.groundCellSize    = static_cast<float>(gcell->value());
+    tressParams_.clusterTol        = static_cast<float>(tol->value());
+    tressParams_.minHeight         = static_cast<float>(minH->value());
+    tressParams_.maxHeight         = static_cast<float>(maxH->value());
+    tressParams_.minVerticalAspect = static_cast<float>(aspect->value());
+    tressParams_.linearityMin      = static_cast<float>(lin->value());
+    tressParams_.verticalityMin    = static_cast<float>(vert->value());
+    tressParams_.maxTubeRadius     = static_cast<float>(tube->value());
+    tressParams_.minClusterPts     = minPts->value();
+    tressParams_.maxClusterPts     = maxPts->value();
+    tressParams_.refineDepth       = rDepth->value();
+    tressParams_.refineFactor      = static_cast<float>(rFactor->value());
+    tressParams_.refineMaxPts      = rMaxPts->value();
+
+    // The toolbar spin box is the same setting — keep the two in step.
+    if (tressRadiusSpin_) tressRadiusSpin_->setValue(tressParams_.radius);
+}
+
+void MainWindow::onTressPick(QPointF pos)
+{
+    if (!tressDetector_ || tressDetector_->isRunning()) {
+        updateStatus("  ⚠ Tress detection already running, please wait…");
+        return;
+    }
+
+    const double dpr = vtkWidget_->devicePixelRatioF();
+    int* sz = renderWin_->GetSize();
+    int vtkX = static_cast<int>(std::lround(pos.x() * dpr));
+    int vtkY = sz[1] - static_cast<int>(std::lround(pos.y() * dpr));
+
+    vtkNew<vtkPointPicker> picker;
+    picker->SetTolerance(0.005);
+    if (!picker->Pick(vtkX, vtkY, 0, renderer_)) {
+        updateStatus("  ⚠ No point picked — click closer to a visible point.");
+        return;
+    }
+
+    double* wp = picker->GetPickPosition();
+
+    // The click only resolves a screen position to a 3-D point (it must land
+    // near currently-rendered geometry); the search that follows still walks
+    // the FULL out-of-core octree, so braids in unloaded nodes are found too.
+    tressParams_.radius = static_cast<float>(tressRadiusSpin_->value());
+
+    tressBtn_->setEnabled(false);
+    updateStatus(QString("  ⏳ Searching tresse within %1 m…").arg(tressParams_.radius));
+    tressDetector_->startDetection(static_cast<float>(wp[0]),
+                                   static_cast<float>(wp[1]),
+                                   static_cast<float>(wp[2]), tressParams_);
+}
+
+void MainWindow::onTressDetectionComplete(SelectionResult result, TressStats stats)
+{
+    tressBtn_->setEnabled(true);
+    lastTressStats_ = stats;
+
+    // Always show the tally: on a miss it says which threshold to loosen, and
+    // on a hit it says how much was thrown away to get there.
+    if (result.byNode.empty()) {
+        updateStatus(QString("  ✔ No tresse here — %1  (⚙ to adjust)")
+                         .arg(stats.summary()));
+        return;
+    }
+    lastSelection_ = result;
+    if (hideBtn_)  hideBtn_->setEnabled(true);
+    if (labelBtn_) labelBtn_->setEnabled(true);
+    // Magenta highlight to distinguish from lasso/plane (yellow) and noise (orange)
+    highlightSelection(result, 230, 0, 230);
+    updateStatus(
+        QString("  🧵 %1 pts in %2 nodes — %3 — click Hide or Label")
+            .arg(result.totalSelected)
+            .arg(result.byNode.size())
+            .arg(stats.summary()));
 }
 
 // ── KPConv AI classifier ──────────────────────────────────────────────────────
@@ -1603,13 +1956,16 @@ void MainWindow::openCloud(const QString& oocPath)
     planeSel_.reset();
     neighborSearch_.reset();
     noiseFilter_.reset();
+    tressDetector_.reset();
     pointMask_.reset();
     planePicking_ = false;
     if (planeBtn_) planeBtn_->setChecked(false);
     knnPicking_ = false;
     radiusPicking_ = false;
+    tressPicking_ = false;
     if (knnBtn_)    knnBtn_->setChecked(false);
     if (radiusBtn_) radiusBtn_->setChecked(false);
+    if (tressBtn_)  { tressBtn_->setChecked(false); tressBtn_->setEnabled(true); }
 #ifdef HAVE_ONNXRUNTIME
     kpconvClassifier_.reset();
     kpconvPerClass_.clear();
@@ -1637,6 +1993,9 @@ void MainWindow::openCloud(const QString& oocPath)
 
     // Recreate all subsystems for the new cloud
     lodMgr_   = std::make_unique<LodManager>(cloud_.get(), renderer_, this);
+    // Il LodManager è nuovo: gli si ripropaga lo stato del toggle dell'overlay.
+    if (octreeBoxBtn_ && octreeBoxBtn_->isChecked())
+        lodMgr_->setShowNodeBoxes(true);
     lassoSel_ = std::make_unique<LassoSelector>(cloud_.get(), this);
     planeSel_ = std::make_unique<PlaneSelector>(cloud_.get(), this);
     neighborSearch_ = std::make_unique<NeighborSearch>(cloud_.get(), this);
@@ -1659,6 +2018,12 @@ void MainWindow::openCloud(const QString& oocPath)
     connect(noiseFilter_.get(), &NoiseFilter::detectionComplete,
             this,               &MainWindow::onNoiseDetectionComplete);
     if (noiseBtn_) noiseBtn_->setEnabled(true);
+
+    // ── TressDetector ────────────────────────────────────────────────────────
+    tressDetector_ = std::make_unique<TressDetector>(cloud_.get(), this);
+    connect(tressDetector_.get(), &TressDetector::detectionComplete,
+            this,                 &MainWindow::onTressDetectionComplete);
+    if (tressBtn_) tressBtn_->setEnabled(true);
 
 #ifdef HAVE_ONNXRUNTIME
     // ── KPConv classifier ───────────────────────────────────────────────────

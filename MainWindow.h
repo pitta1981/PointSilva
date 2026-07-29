@@ -6,6 +6,7 @@
 #include "DensityMap.h"
 #include "PointMask.h"
 #include "NoiseFilter.h"
+#include "TressDetector.h"
 #ifdef HAVE_ONNXRUNTIME
 #include "KPConvClassifier.h"
 #endif
@@ -53,6 +54,7 @@ private slots:
     void onCameraInteracting();
     void onCameraStill();
     void onSSEChanged(int sliderVal);
+    void onMaxPointsChanged(int thousandsOfPoints);
     void onLassoToggled(bool on);
     void onLassoDrawn(const std::vector<QPoint>& qtPts, Qt::KeyboardModifiers mods);
     void onSelectionComplete(SelectionResult result);
@@ -61,6 +63,7 @@ private slots:
     void clearHighlight();
     void onOpenFile();
     void onDensityToggled(bool on);
+    void onOctreeBoxesToggled(bool on);   // octree AABB overlay
     // ── Mask actions ──────────────────────────────────────────────────────────
     void onHideSelection();      // hide lastSelection_ points
     void onLabelSelection();     // assign a name+colour label to lastSelection_
@@ -68,6 +71,10 @@ private slots:
     // ── Noise filter ──────────────────────────────────────────────────────────
     void onNoiseClicked();
     void onNoiseDetectionComplete(SelectionResult result);
+    // ── Tress (braid) detector ─────────────────────────────────────────────────
+    void onTressToggled(bool on);
+    void onTressParamsClicked();   // open the threshold dialog
+    void onTressDetectionComplete(SelectionResult result, TressStats stats);
     // ── Neighbor search (K-nearest / radius, full out-of-core cloud) ───────────
     void onKnnToggled(bool on);
     void onRadiusToggled(bool on);
@@ -88,6 +95,8 @@ private:
                             uint8_t hr = 255, uint8_t hg = 220, uint8_t hb = 0);
     // mods: Qt::ShiftModifier → add to selection, Qt::ControlModifier → subtract.
     void onPlanePick(QPointF pos, Qt::KeyboardModifiers mods);
+    // Resolves the click to a 3-D point, then hunts for braids around it.
+    void onTressPick(QPointF pos);
     // isKnn: true → findKNearest with knnKSpin_ value, false → findInRadius with radiusSpin_ value.
     void onNeighborPick(QPointF pos, bool isKnn);
     // Draws result.points directly (already resolved by the query itself, so
@@ -119,6 +128,7 @@ private:
     std::unique_ptr<DensityMap>     densityMap_;
     std::unique_ptr<PointMask>      pointMask_;
     std::unique_ptr<NoiseFilter>    noiseFilter_;
+    std::unique_ptr<TressDetector>  tressDetector_;
     std::unique_ptr<NeighborSearch> neighborSearch_;
 #ifdef HAVE_ONNXRUNTIME
     std::unique_ptr<KPConvClassifier> kpconvClassifier_;
@@ -141,11 +151,20 @@ private:
     bool             planePicking_    = false;
     QPushButton*     densityBtn_      = nullptr;
     QWidget*         densityScale_    = nullptr;
+    QPushButton*     octreeBoxBtn_    = nullptr;   // octree AABB overlay toggle
     // ── Mask action buttons ───────────────────────────────────────────────────
     QPushButton*     hideBtn_         = nullptr;   // hide lastSelection_
     QPushButton*     labelBtn_        = nullptr;   // label lastSelection_
     QPushButton*     unhideAllBtn_    = nullptr;   // clear entire mask
     QPushButton*     noiseBtn_        = nullptr;   // launch NoiseFilter
+    QPushButton*     tressBtn_        = nullptr;   // launch TressDetector (pick mode)
+    QDoubleSpinBox*  tressRadiusSpin_ = nullptr;   // query sphere around the click
+    QPushButton*     tressParamsBtn_  = nullptr;   // open the threshold dialog
+    bool             tressPicking_    = false;
+    // Thresholds survive across picks so tuning is iterative: run, read the
+    // rejection tally in the status bar, adjust, run again.
+    TressDetector::Params tressParams_;
+    TressStats            lastTressStats_;
     // ── Neighbor search (K-nearest / radius) ────────────────────────────────────
     QPushButton*     knnBtn_          = nullptr;
     QSpinBox*        knnKSpin_        = nullptr;   // K value
@@ -162,6 +181,7 @@ private:
     QPushButton*     modeSubBtn_      = nullptr;   // persistent Subtract mode
     QTimer*  stillTimer_  = nullptr;
     float    curSSE_      = 2.0f;
+    QSpinBox* maxPtsSpin_ = nullptr;   // still-view point budget, in thousands of points
 
     // Returns the effective selection mode: Shift/Alt override the persistent button state.
     SelectionMode currentMode(Qt::KeyboardModifiers mods) const;

@@ -1,10 +1,12 @@
 #include "OocCloud.h"
+#include "CloudReader.h"      // availableSystemMemoryBytes() — sizes the pass-2 waves
 #include <QDebug>
 #include <QTemporaryDir>
 #include <QFileInfo>
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -23,6 +25,40 @@
 #if defined(_OPENMP)
 #include <omp.h>
 #endif
+#if defined(__APPLE__)
+#include <sys/sysctl.h>
+#include <cstdlib>
+#endif
+
+// ── builderThreadCount ───────────────────────────────────────────────────────
+//   Numero di thread da usare per la build.
+//
+//   Su Apple Silicon omp_get_max_threads() riporta P-core + E-core, ma questo
+//   lavoro è limitato dalla banda di memoria, non dall'aritmetica: gli E-core
+//   aggiungono poca portata e ogni barriera OpenMP finisce per aspettarli. Il
+//   tempo misurato è sistematicamente peggiore col conteggio pieno che con i
+//   soli core performance (M1, 40 M punti, build in memoria: 1.09 s con 8
+//   thread contro 0.86 s con 4). Si preferiscono quindi i P-core — a meno che
+//   l'utente non abbia fissato OMP_NUM_THREADS, che resta sempre l'ultima
+//   parola.
+static int builderThreadCount()
+{
+#if defined(_OPENMP)
+    const int ompMax = std::max(1, omp_get_max_threads());
+#if defined(__APPLE__)
+    if (std::getenv("OMP_NUM_THREADS") == nullptr) {
+        int    pcores = 0;
+        size_t sz     = sizeof(pcores);
+        if (sysctlbyname("hw.perflevel0.logicalcpu", &pcores, &sz, nullptr, 0) == 0
+            && pcores > 0)
+            return std::min(ompMax, pcores);
+    }
+#endif
+    return ompMax;
+#else
+    return 1;
+#endif
+}
 
 // ── Destructor ───────────────────────────────────────────────────────────────
 
@@ -146,21 +182,119 @@ static uint64_t treeNodeBound(int64_t nPts, int startLevel)
     return std::min(geo, cons);
 }
 
-static int allocNode(std::vector<NodeDesc>& nodes) {
-    // nodes is the in-memory, index-addressable node table that mirrors what
-    // will be serialized on disk. Indices are stable handles used throughout
-    // recursion and in parent/child references.
-    //
-    // NodeDesc is plain-old-data: child pointers, bbox, level, offset, count.
-    // Initializing every field explicitly here avoids undefined links in case
-    // a node is created and populated in multiple subsequent steps.
-    int idx = static_cast<int>(nodes.size());
-    NodeDesc nd{};
-    nd.selfIdx = idx;
+// ── Build-time output helpers ────────────────────────────────────────────────
+//
+// openOutput pre-sizes the file to reserveBytes (header + node table + padding)
+// in one call. The previous code wrote that region as an explicit loop of zeroed
+// NodeDescs — for a billion-point cloud that is over a million 80-byte writes
+// before the build even starts. ftruncate/SetEndOfFile produces the same zeroed
+// bytes instantly.
+
+bool OocCloud::openOutput(const QString& path, uint64_t reserveBytes, QString* error)
+{
+#ifdef _WIN32
+    std::wstring wpath = path.toStdWString();
+    HANDLE h = CreateFileW(wpath.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+                            CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        if (error) *error = "Cannot create: " + path;
+        return false;
+    }
+    LARGE_INTEGER li; li.QuadPart = static_cast<LONGLONG>(reserveBytes);
+    if (!SetFilePointerEx(h, li, nullptr, FILE_BEGIN) || !SetEndOfFile(h)) {
+        CloseHandle(h);
+        if (error) *error = "Cannot pre-size: " + path;
+        return false;
+    }
+    outHandle_ = h;
+#else
+    int fd = ::open(path.toStdString().c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) {
+        if (error) *error = "Cannot create: " + path;
+        return false;
+    }
+    if (::ftruncate(fd, static_cast<off_t>(reserveBytes)) != 0) {
+        ::close(fd);
+        if (error) *error = "Cannot pre-size: " + path;
+        return false;
+    }
+    outFd_ = fd;
+#endif
+    buildWriteOffset_.store(reserveBytes, std::memory_order_relaxed);
+    return true;
+}
+
+void OocCloud::closeOutput()
+{
+#ifdef _WIN32
+    if (outHandle_) { CloseHandle(static_cast<HANDLE>(outHandle_)); outHandle_ = nullptr; }
+#else
+    if (outFd_ >= 0) { ::close(outFd_); outFd_ = -1; }
+#endif
+}
+
+// Positional write: no shared seek cursor, so concurrent callers targeting
+// disjoint ranges need no synchronisation at all. Loops because both pwrite and
+// WriteFile are allowed to transfer fewer bytes than requested.
+bool OocCloud::writeAt(uint64_t offset, const void* data, size_t bytes) const
+{
+    if (bytes == 0) return true;
+    const char* p = static_cast<const char*>(data);
+#ifdef _WIN32
+    while (bytes > 0) {
+        OVERLAPPED ov{};
+        ov.Offset     = static_cast<DWORD>(offset & 0xFFFFFFFFull);
+        ov.OffsetHigh = static_cast<DWORD>(offset >> 32);
+        const DWORD chunk = static_cast<DWORD>(std::min<size_t>(bytes, 1u << 30));
+        DWORD written = 0;
+        if (!WriteFile(static_cast<HANDLE>(outHandle_), p, chunk, &written, &ov) || written == 0)
+            return false;
+        p      += written;
+        offset += written;
+        bytes  -= written;
+    }
+#else
+    while (bytes > 0) {
+        const ssize_t n = ::pwrite(outFd_, p, bytes, static_cast<off_t>(offset));
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return false;
+        }
+        if (n == 0) return false;
+        p      += n;
+        offset += static_cast<uint64_t>(n);
+        bytes  -= static_cast<size_t>(n);
+    }
+#endif
+    return true;
+}
+
+// ── newNode ──────────────────────────────────────────────────────────────────
+//   nodes_ is the in-memory, index-addressable node table mirroring what gets
+//   serialized on disk; indices are stable handles used throughout recursion and
+//   in parent/child references.
+//
+//   nodes_ is pre-sized (not merely reserved) to a distribution-independent
+//   upper bound before any thread starts, so claiming a slot is a single atomic
+//   increment — no mutex, and no push_back that could reallocate under a thread
+//   holding a NodeDesc reference. Overrunning the bound cannot corrupt memory:
+//   it latches buildFailed_ and returns -1, which callers propagate as an error.
+int OocCloud::newNode(int level, const float bmin[3], const float bmax[3])
+{
+    const uint32_t idx = nodeCursor_.fetch_add(1, std::memory_order_relaxed);
+    if (idx >= nodes_.size()) {
+        buildFailed_.store(true, std::memory_order_relaxed);
+        return -1;
+    }
+    NodeDesc& nd = nodes_[idx];
+    nd = NodeDesc{};
+    nd.selfIdx   = static_cast<int32_t>(idx);
+    nd.level     = level;
     nd.childMask = 0;
     std::fill(std::begin(nd.childIdx), std::end(nd.childIdx), -1);
-    nodes.push_back(nd);
-    return idx;
+    std::memcpy(nd.bmin, bmin, 12);
+    std::memcpy(nd.bmax, bmax, 12);
+    return static_cast<int>(idx);
 }
 
 // ── OocCloud::buildNode ──────────────────────────────────────────────────────
@@ -211,30 +345,28 @@ bool OocCloud::buildNode(std::vector<Point3f>& pts,
 
     auto writePoints = [&](std::vector<Point3f>& data) -> bool {
         // writePoints is the key RAM-saving primitive:
-        // 1) reserve a contiguous byte range in the output stream,
+        // 1) reserve a contiguous byte range in the output file,
         // 2) write raw Point3f bytes once,
         // 3) store offset/count in NodeDesc,
         // 4) free the vector payload promptly.
         //
-        // The mutex is required because sibling subtrees may call buildNode in
-        // parallel (OpenMP), but they all share one output stream and one write
-        // cursor (buildWriteOffset_).
+        // Sibling subtrees run buildNode concurrently and share one output file,
+        // but only the *range reservation* is contended: one fetch_add hands this
+        // node a private slice, and the write itself then happens outside any
+        // lock via pwrite. Holding a mutex across the write (as an ofstream would
+        // require) would serialize every builder thread on disk I/O.
         // In pratica: questa lambda è l'UNICO punto in cui i punti di un nodo
         // toccano il file .ooc. Viene chiamata sia per le foglie (con tutti i
         // punti) sia per i nodi interni (con solo il sottocampione), quindi
         // il formato su disco non distingue i due casi: dataOffset/pointCount
         // bastano per rileggerli allo stesso modo in loadNodeData().
-        const auto bytes = static_cast<std::streamsize>(data.size() * sizeof(Point3f));
-        {
-            std::lock_guard<std::mutex> ioLock(buildIoMutex_);
-            nodes_[selfIdx].dataOffset  = buildWriteOffset_;
-            nodes_[selfIdx].pointCount  = static_cast<uint32_t>(data.size());
-            outFile_->write(reinterpret_cast<const char*>(data.data()), bytes);
-            if (!outFile_->good()) return false;
-            buildWriteOffset_ += static_cast<uint64_t>(bytes);
-        }
+        const uint64_t bytes = static_cast<uint64_t>(data.size()) * sizeof(Point3f);
+        const uint64_t off   = buildWriteOffset_.fetch_add(bytes, std::memory_order_relaxed);
+        nodes_[selfIdx].dataOffset = off;
+        nodes_[selfIdx].pointCount = static_cast<uint32_t>(data.size());
+        const bool ok = writeAt(off, data.data(), static_cast<size_t>(bytes));
         data.clear();   // libera subito la RAM del payload appena scritto su disco
-        return true;
+        return ok;
     };
 
     if (isLeaf) {
@@ -265,12 +397,21 @@ bool OocCloud::buildNode(std::vector<Point3f>& pts,
     // (writePos <= i sempre, quindi non si sovrascrive mai un punto non ancora
     // letto). Point3f è POD (trivially copyable): l'assegnazione basta, niente
     // move espliciti. Alla fine pts contiene i soli sopravvissuti in [0,writePos).
-    int64_t writePos = 0;
+    // nextSample avanza a passi di stride invece di ricalcolare "i % stride" a
+    // ogni punto: la divisione intera è l'operazione più cara di questo ciclo,
+    // che gira una volta per OGNI punto della nuvola a OGNI livello dell'albero.
+    // Quando myPts è pieno nextSample smette di avanzare, quindi nessun i
+    // successivo lo eguaglia più e tutti i punti restanti finiscono fra i
+    // sopravvissuti — stesso comportamento della condizione originale.
+    int64_t writePos   = 0;
+    int64_t nextSample = 0;
     for (int64_t i = 0; i < count; ++i) {
-        if (i % stride == 0 && static_cast<int>(myPts.size()) < INTERNAL_MAX)
+        if (i == nextSample && static_cast<int>(myPts.size()) < INTERNAL_MAX) {
             myPts.push_back(pts[static_cast<size_t>(i)]);
-        else
+            nextSample += stride;
+        } else {
             pts[static_cast<size_t>(writePos++)] = pts[static_cast<size_t>(i)];
+        }
     }
     pts.resize(static_cast<size_t>(writePos));
     // pts è ora il nostro unico buffer di lavoro con i punti da ripartire.
@@ -447,10 +588,10 @@ bool OocCloud::buildNode(std::vector<Point3f>& pts,
         // che, anche se la ricorsione qui sotto girasse in parallelo su più
         // thread, il nodo padre "selfIdx" abbia già la sua tabella dei figli
         // completa e coerente prima ancora che i figli vengano popolati.
-        {
-            std::lock_guard<std::mutex> nodesLock(buildNodesMutex_);
-            child.idx = allocNode(nodes_);
-        }
+        // L'allocazione è un solo fetch_add su nodeCursor_: nessun lock, perché
+        // nodes_ è già dimensionato al limite superiore e non può riallocare.
+        child.idx = newNode(level + 1, child.bmin.data(), child.bmax.data());
+        if (child.idx < 0) return false;   // superato il bound sui nodi
         nodes_[selfIdx].childIdx[i] = child.idx;
         nodes_[selfIdx].childMask  |= static_cast<uint8_t>(1 << i);
 
@@ -465,32 +606,65 @@ bool OocCloud::buildNode(std::vector<Point3f>& pts,
     { std::vector<Point3f> dead; dead.swap(sorted); }
 
 #if defined(_OPENMP)
-    // Si parallelizza SOLO al primo livello di split (level==0) e solo se
-    // non si è già dentro una regione parallela (buildStreaming può già aver
-    // lanciato più settori in parallelo, vedi altrove): evita di annidare
-    // thread dentro thread, che peggiorerebbe le prestazioni.
-    const bool runParallelChildren = (level == 0 && children.size() > 1 && !omp_in_parallel());
-    if (runParallelChildren) {
-    // Coarse parallelism at the first split level gives enough work per
-    // task to amortize scheduling/locking overhead.
+    // Ogni figlio è un sotto-albero completamente autonomo (punti propri, bbox
+    // propria, nodi propri): l'unico stato condiviso sono i due bump-allocator
+    // atomici (nodeCursor_, buildWriteOffset_). Si può quindi emetterlo come
+    // task OpenMP a QUALSIASI livello, non solo alla radice.
+    //
+    // La versione precedente parallelizzava solo con level==0, cioè un unico
+    // livello da al massimo 8 rami molto sbilanciati fra loro — e nel percorso
+    // streaming quella condizione non era mai vera, perché buildNode vi entra
+    // già a SPLIT_DEPTH: di fatto l'intera ricorsione girava su un thread solo.
+    // Con i task il work-stealing di OpenMP bilancia da sé rami di dimensioni
+    // molto diverse, che è esattamente il caso di una nuvola reale.
+    if (children.size() > 1) {
         std::atomic<bool> ok{true};
-#pragma omp parallel for schedule(dynamic)
-        for (int c = 0; c < static_cast<int>(children.size()); ++c) {
-            if (!ok.load(std::memory_order_relaxed)) continue;
-            auto& child = children[static_cast<size_t>(c)];
-            // Ogni thread ricorre indipendentemente su UN figlio: da qui in
-            // poi ogni sotto-albero è autonomo (propri punti, propria bbox),
-            // quindi non serve altra sincronizzazione oltre ai mutex già
-            // presenti in writePoints()/allocNode().
-            if (!buildNode(child.pts, child.bmin.data(), child.bmax.data(), level + 1, child.idx))
-                ok.store(false, std::memory_order_relaxed);
+        const int childLevel = level + 1;
+
+        auto spawnChildren = [&] {
+            for (auto& childRef : children) {
+                ChildWork* cw = &childRef;
+                // Sotto LEAF_MAX il figlio sarà una foglia: scrive i suoi punti
+                // e basta, lavoro troppo breve perché valga il costo di
+                // schedulare un task. Si ricorre inline.
+                if (cw->pts.size() <= static_cast<size_t>(LEAF_MAX)) {
+                    if (!buildNode(cw->pts, cw->bmin.data(), cw->bmax.data(), childLevel, cw->idx))
+                        ok.store(false, std::memory_order_relaxed);
+                    continue;
+                }
+#pragma omp task firstprivate(cw, childLevel) shared(ok)
+                {
+                    // "children" resta vivo fino al taskwait sotto, quindi il
+                    // puntatore cw è valido per tutta la durata del task.
+                    if (!ok.load(std::memory_order_relaxed)
+                        || !buildNode(cw->pts, cw->bmin.data(), cw->bmax.data(),
+                                      childLevel, cw->idx))
+                        ok.store(false, std::memory_order_relaxed);
+                }
+            }
+#pragma omp taskwait
+        };
+
+        if (omp_in_parallel()) {
+            // Un team esiste già (altro sotto-albero, o il ciclo sui settori di
+            // buildStreaming): ci si limita a generare task al suo interno.
+            spawnChildren();
+        } else {
+            // Radice della build: il team va creato qui e non attorno alla
+            // chiamata radice, così il counting sort qui sopra — il più grosso
+            // dell'intero albero — resta data-parallelo su tutti i core.
+#pragma omp parallel num_threads(builderThreadCount())
+            {
+#pragma omp single
+                spawnChildren();
+            }
         }
         return ok.load(std::memory_order_relaxed);
     }
 #endif
 
-    // Caso sequenziale (o livelli più profondi): ricorsione DFS classica,
-    // un figlio alla volta, stesso identico corpo della funzione.
+    // Caso sequenziale (figlio unico, o build senza OpenMP): ricorsione DFS
+    // classica, un figlio alla volta, stesso identico corpo della funzione.
     for (auto& child : children)
         if (!buildNode(child.pts, child.bmin.data(), child.bmax.data(), level + 1, child.idx))
             return false;
@@ -601,53 +775,54 @@ bool OocCloud::build(const QString& outPath, std::vector<Point3f> pts)
     // 64-byte alignment keeps point payload naturally aligned after the node
     // table and generally improves mmap/cache friendliness.
 
-    std::ofstream f(outPath.toStdString(), std::ios::binary | std::ios::trunc);
-    if (!f) { qWarning() << "Cannot write" << outPath; return false; }
-
-    // Write zeroed placeholder header + node block
-    {
-        OocHeader zeroHdr{};
-        f.write(reinterpret_cast<const char*>(&zeroHdr), sizeof(zeroHdr));
-        NodeDesc zeroNode{};
-        for (uint64_t i = 0; i < maxNodes; ++i)
-            f.write(reinterpret_cast<const char*>(&zeroNode), sizeof(zeroNode));
-        // Alignment padding
-        uint64_t pos = sizeof(OocHeader) + maxNodes * sizeof(NodeDesc);
-        while (pos < dataBase) { f.put('\0'); ++pos; }
-    }
-
-    // ── Build octree, writing node data directly to f ────────────────────────
-    nodes_.clear();
-    nodes_.reserve(static_cast<size_t>(maxNodes));
-    outFile_          = &f;
-    buildWriteOffset_ = dataBase;
-
-    allocNode(nodes_);
-    // Root call owns the full point set and recursively emits the complete
-    // octree payload to disk.
-    bool ok = buildNode(pts, bmin, bmax, 0, 0);
-
-    outFile_          = nullptr;
-
-    if (!ok) { qWarning() << "buildNode failed (I/O error?)"; return false; }
-
-    const uint64_t realNodeCount = nodes_.size();
-    if (realNodeCount > maxNodes) {
-        qWarning() << "Node count exceeded estimate:" << realNodeCount << ">" << maxNodes;
+    // Pre-sizing the file to dataBase reserves the header + node table region as
+    // zeroed bytes in one syscall, and also sets buildWriteOffset_ to dataBase so
+    // the payload starts right after it.
+    QString openErr;
+    if (!openOutput(outPath, dataBase, &openErr)) {
+        qWarning() << openErr;
         return false;
     }
 
+    // ── Build octree, writing node data directly to the output file ──────────
+    // nodes_ is *sized* (not merely reserved) to the upper bound: builder threads
+    // claim slots with an atomic increment, so no push_back can reallocate the
+    // table while another thread holds a reference into it.
+    nodes_.assign(static_cast<size_t>(maxNodes), NodeDesc{});
+    nodeCursor_.store(0, std::memory_order_relaxed);
+    buildFailed_.store(false, std::memory_order_relaxed);
+
+    const int rootIdx = newNode(0, bmin, bmax);
+    // Root call owns the full point set and recursively emits the complete
+    // octree payload to disk.
+    bool ok = (rootIdx == 0) && buildNode(pts, bmin, bmax, 0, rootIdx);
+
+    if (buildFailed_.load(std::memory_order_relaxed)) {
+        qWarning() << "Node count exceeded estimate:" << nodeCursor_.load() << ">" << maxNodes;
+        closeOutput();
+        return false;
+    }
+    if (!ok) {
+        qWarning() << "buildNode failed (I/O error?)";
+        closeOutput();
+        return false;
+    }
+
+    // Trim the table down to what was actually used before serializing it.
+    const uint64_t realNodeCount = nodeCursor_.load(std::memory_order_relaxed);
+    nodes_.resize(static_cast<size_t>(realNodeCount));
+
     qInfo() << "  Nodes:" << realNodeCount
-            << "  Written:" << buildWriteOffset_ / (1024*1024) << "MB";
+            << "  Written:" << buildWriteOffset_.load() / (1024*1024) << "MB";
 
-    // ── Seek back and write real header + node array ─────────────────────────
+    // ── Write real header + node array over the reserved region ──────────────
     hdr_.nodeCount = static_cast<uint32_t>(realNodeCount);
-    f.seekp(0);
-    f.write(reinterpret_cast<const char*>(&hdr_), sizeof(hdr_));
-    for (const auto& nd : nodes_)
-        f.write(reinterpret_cast<const char*>(&nd), sizeof(nd));
+    const bool metaOk =
+        writeAt(0, &hdr_, sizeof(hdr_)) &&
+        writeAt(sizeof(hdr_), nodes_.data(), nodes_.size() * sizeof(NodeDesc));
+    closeOutput();
 
-    if (!f.good()) { qWarning() << "Write error finalising" << outPath; return false; }
+    if (!metaOk) { qWarning() << "Write error finalising" << outPath; return false; }
 
     path_ = outPath;
     return true;
@@ -924,164 +1099,264 @@ bool OocCloud::buildStreaming(const QString& outPath,
     uint64_t dataBase = sizeof(OocHeader) + maxNodes * sizeof(NodeDesc);
     dataBase = (dataBase + 63) & ~uint64_t{63};
 
-    std::ofstream outF(outPath.toStdString(), std::ios::binary | std::ios::trunc);
-    if (!outF) {
-        if (error) *error = "Cannot create: " + outPath;
+    // Pre-sizing to dataBase reserves the header + node table as zeroed bytes in
+    // one syscall and sets buildWriteOffset_ to dataBase.
+    if (!openOutput(outPath, dataBase, error))
         return false;
-    }
-    {
-        OocHeader zh{}; outF.write(reinterpret_cast<const char*>(&zh), sizeof(zh));
-        NodeDesc  zn{};
-        for (uint64_t i = 0; i < maxNodes; ++i)
-            outF.write(reinterpret_cast<const char*>(&zn), sizeof(zn));
-        uint64_t pos = sizeof(OocHeader) + maxNodes * sizeof(NodeDesc);
-        while (pos < dataBase) { outF.put('\0'); ++pos; }
-    }
 
-    nodes_.clear();
-    nodes_.reserve(static_cast<size_t>(maxNodes));
-    outFile_          = &outF;
-    buildWriteOffset_ = dataBase;
+    // nodes_ is *sized* to the upper bound, not merely reserved: sector threads
+    // claim slots with an atomic increment on nodeCursor_, so no push_back can
+    // reallocate the table underneath a thread holding a NodeDesc reference.
+    nodes_.assign(static_cast<size_t>(maxNodes), NodeDesc{});
+    nodeCursor_.store(0, std::memory_order_relaxed);
+    buildFailed_.store(false, std::memory_order_relaxed);
 
     // ── Allocate root (level 0) and 8 level-1 intermediate nodes ─────────────
-    // All octree indices are stable because nodes_ is pre-reserved to maxNodes
-    // (no reallocation can occur, so index-based access is safe throughout).
     // Root e nodi di livello 1 sono lo "scheletro" fisso dell'octree finale:
     // corrispondono esattamente alla stessa griglia oct0/oct1 usata per
     // smistare i punti nel pass 1 (per questo la geometria coincide bit a bit
     // con quella calcolata sopra per il binning).
-    int rootIdx = allocNode(nodes_);
-    std::memcpy(nodes_[rootIdx].bmin, bmin, 12);
-    std::memcpy(nodes_[rootIdx].bmax, bmax, 12);
-    nodes_[rootIdx].level = 0;
+    const int rootIdx = newNode(0, bmin, bmax);
 
-    int oct0NodeIdx[8];
+    // Bbox di ogni ottante di livello 0 e di ognuno dei 64 settori: precalcolate
+    // qui una volta sola perché il ciclo parallelo qui sotto visita i settori in
+    // ordine di dimensione, non in ordine oct0/oct1, e non può quindi ricavarle
+    // per annidamento come faceva la versione sequenziale.
+    float oct0Bmin[8][3], oct0Bmax[8][3];
+    float sectBmin[SECT_COUNT][3], sectBmax[SECT_COUNT][3];
+    int   oct0NodeIdx[8];
     for (int oct0 = 0; oct0 < 8; ++oct0) {
-        float b1min[3], b1max[3];
+        float* b1min = oct0Bmin[oct0];
+        float* b1max = oct0Bmax[oct0];
         b1min[0]=(oct0&1)?cx0:bmin[0]; b1max[0]=(oct0&1)?bmax[0]:cx0;
         b1min[1]=(oct0&2)?cy0:bmin[1]; b1max[1]=(oct0&2)?bmax[1]:cy0;
         b1min[2]=(oct0&4)?cz0:bmin[2]; b1max[2]=(oct0&4)?bmax[2]:cz0;
-        oct0NodeIdx[oct0] = allocNode(nodes_);
-        std::memcpy(nodes_[oct0NodeIdx[oct0]].bmin, b1min, 12);
-        std::memcpy(nodes_[oct0NodeIdx[oct0]].bmax, b1max, 12);
-        nodes_[oct0NodeIdx[oct0]].level = 1;
+        oct0NodeIdx[oct0] = newNode(1, b1min, b1max);
+
+        for (int oct1 = 0; oct1 < 8; ++oct1) {
+            const int s = oct0 * 8 + oct1;
+            sectBmin[s][0]=(oct1&1)?cx1[oct0]:b1min[0]; sectBmax[s][0]=(oct1&1)?b1max[0]:cx1[oct0];
+            sectBmin[s][1]=(oct1&2)?cy1[oct0]:b1min[1]; sectBmax[s][1]=(oct1&2)?b1max[1]:cy1[oct0];
+            sectBmin[s][2]=(oct1&4)?cz1[oct0]:b1min[2]; sectBmax[s][2]=(oct1&4)?b1max[2]:cz1[oct0];
+        }
+    }
+    if (buildFailed_.load(std::memory_order_relaxed)) {
+        closeOutput();
+        if (error) *error = "Node budget exhausted allocating the skeleton";
+        return false;
     }
 
-    // ── Pass 2: build each sector's subtree, assemble the 2-level skeleton ───
+    // ── Pass 2: build the 64 sector subtrees, in parallel ────────────────────
+    //
+    // Ogni settore è un sotto-octree del tutto indipendente: i suoi punti (un
+    // file temporaneo), la sua bbox, i suoi nodi. L'unico stato condiviso sono i
+    // due bump-allocator atomici (nodeCursor_, buildWriteOffset_), quindi i
+    // settori possono essere costruiti simultaneamente. Prima venivano fatti uno
+    // alla volta, ed era il collo di bottiglia principale dell'intera build.
+    //
+    // Il limite NON è il numero di core ma la RAM: un settore in costruzione
+    // occupa circa 2× i byte dei suoi punti (copia di lavoro più buffer di
+    // scatter del counting sort — vedi il blocco di commento sopra buildNode).
+    // I settori vengono perciò ammessi a ondate, il cui picco combinato resta
+    // dentro una frazione della memoria che il sistema dichiara libera ORA.
+
+    constexpr double  MEMORY_SAFETY_FACTOR   = 0.5;             // stessa quota di CloudReader::shouldUseStreaming
+    constexpr int64_t FALLBACK_BUDGET_BYTES  = 1'000'000'000LL; // usato solo se la query al SO fallisce
+    constexpr int64_t PEAK_BYTES_PER_POINT   = 2 * static_cast<int64_t>(sizeof(Point3f));
+
+    const int64_t availMem  = CloudReader::availableSystemMemoryBytes();
+    const int64_t memBudget = (availMem > 0)
+        ? static_cast<int64_t>(static_cast<double>(availMem) * MEMORY_SAFETY_FACTOR)
+        : FALLBACK_BUDGET_BYTES;
+
+    const int maxThreads = builderThreadCount();
+
+    // Settori non vuoti, dal più grande al più piccolo: avviare per primi i
+    // pezzi lunghi accorcia la coda finale in cui pochi thread lavorano ancora.
+    std::vector<int> order;
+    order.reserve(SECT_COUNT);
+    for (int s = 0; s < SECT_COUNT; ++s)
+        if (sectCounts[s] > 0) order.push_back(s);
+    std::sort(order.begin(), order.end(),
+              [&](int a, int b) { return sectCounts[a] > sectCounts[b]; });
+
+    // Packing goloso in ondate: si aggiunge un settore a quella corrente finché
+    // ci sta nel budget e non si superano i thread disponibili. Un settore che
+    // da solo sfora il budget forma un'ondata singola — va costruito comunque,
+    // esattamente come faceva la versione sequenziale.
+    std::vector<std::vector<int>> waves;
+    {
+        std::vector<int> cur;
+        int64_t curBytes = 0;
+        for (int s : order) {
+            const int64_t need = sectCounts[s] * PEAK_BYTES_PER_POINT;
+            if (!cur.empty()
+                && (curBytes + need > memBudget || static_cast<int>(cur.size()) >= maxThreads)) {
+                waves.push_back(std::move(cur));
+                cur.clear();
+                curBytes = 0;
+            }
+            cur.push_back(s);
+            curBytes += need;
+        }
+        if (!cur.empty()) waves.push_back(std::move(cur));
+    }
+
+    qInfo() << "buildStreaming pass 2:" << order.size() << "sectors in"
+            << waves.size() << "wave(s), budget" << memBudget / (1024*1024)
+            << "MB," << maxThreads << "threads";
+
+    // Campione per settore (≤ INTERNAL_MAX punti, ≤ 8 MB in tutto): serve ai
+    // nodi intermedi, assemblati in seriale più sotto. Raccoglierlo qui evita
+    // di dover rileggere i file di settore una seconda volta.
+    std::vector<std::vector<Point3f>> sectSamples(SECT_COUNT);
+    std::vector<int>  sectNodeIdx(SECT_COUNT, -1);
+    std::atomic<bool> ok{true};
+
+    auto buildSector = [&](int sect) {
+        if (!ok.load(std::memory_order_relaxed)) return;
+
+        // Load sector file into RAM (peak ≈ sector_size × 2 in buildNode).
+        // Essendo uno dei 64 pezzi in cui è stato diviso il file di partenza,
+        // pesa una frazione (tipicamente 1/64) della nuvola intera.
+        std::vector<Point3f> sectPts;
+        {
+            std::ifstream sf(
+                (tmpDir.path() + QString("/%1.bin").arg(sect)).toStdString(),
+                std::ios::binary);
+            if (!sf) return;
+            sf.seekg(0, std::ios::end);
+            const auto fileBytes = static_cast<size_t>(sf.tellg());
+            if (fileBytes == 0) return;   // settore senza punti (zona vuota della nuvola)
+            sf.seekg(0);
+            sectPts.resize(fileBytes / sizeof(Point3f));
+            sf.read(reinterpret_cast<char*>(sectPts.data()),
+                    static_cast<std::streamsize>(fileBytes));
+        }
+        if (sectPts.empty()) return;
+
+        qInfo() << "  sector" << sect << ":" << sectPts.size() << "pts";
+
+        // Campione del settore, a passo fisso: economico (una sola scansione,
+        // nessun sort) e con copertura ragionevolmente uniforme. Va preso ORA,
+        // perché buildNode qui sotto consuma sectPts.
+        {
+            auto& smp = sectSamples[static_cast<size_t>(sect)];
+            const int64_t n      = static_cast<int64_t>(sectPts.size());
+            const int64_t stride = std::max<int64_t>(1, n / INTERNAL_MAX);
+            smp.reserve(std::min<size_t>(INTERNAL_MAX, sectPts.size()));
+            for (int64_t i = 0; i < n && static_cast<int>(smp.size()) < INTERNAL_MAX; i += stride)
+                smp.push_back(sectPts[static_cast<size_t>(i)]);
+        }
+
+        // Il settore diventa un vero sotto-octree: si alloca il suo nodo radice
+        // e si richiama la STESSA buildNode() ricorsiva del caso non-streaming.
+        // Da qui in poi il settore è trattato come una nuvola indipendente, con
+        // la sua bbox e i suoi punti, senza sapere nulla degli altri 63.
+        const int idx = newNode(SPLIT_DEPTH, sectBmin[sect], sectBmax[sect]);
+        if (idx < 0) { ok.store(false, std::memory_order_relaxed); return; }
+        sectNodeIdx[static_cast<size_t>(sect)] = idx;
+
+        // NB: l'aggancio al nodo padre è deliberatamente rimandato alla fase
+        // seriale — childMask è un uint8_t condiviso fra gli 8 settori dello
+        // stesso ottante, e un |= concorrente sarebbe una corsa.
+        if (!buildNode(sectPts, sectBmin[sect], sectBmax[sect], SPLIT_DEPTH, idx))
+            ok.store(false, std::memory_order_relaxed);
+    };
+
+    for (const auto& wave : waves) {
+        const int waveSize = static_cast<int>(wave.size());
+#if defined(_OPENMP)
+#pragma omp parallel num_threads(maxThreads)
+        {
+            // I thread che esauriscono presto il proprio settore restano alla
+            // barriera implicita di "omp for", dove OpenMP permette loro di
+            // eseguire i task generati dalla ricorsione degli altri settori:
+            // lo sbilancio fra settori grandi e piccoli si riassorbe da solo.
+#pragma omp for schedule(dynamic, 1)
+            for (int k = 0; k < waveSize; ++k)
+                buildSector(wave[static_cast<size_t>(k)]);
+        }
+#else
+        for (int k = 0; k < waveSize; ++k)
+            buildSector(wave[static_cast<size_t>(k)]);
+#endif
+        if (!ok.load(std::memory_order_relaxed)) break;
+    }
+
+    if (buildFailed_.load(std::memory_order_relaxed)) {
+        closeOutput();
+        if (error) *error = "Node count exceeded estimate during streaming build";
+        return false;
+    }
+    if (!ok.load(std::memory_order_relaxed)) {
+        closeOutput();
+        if (error) *error = "buildNode failed for one or more sectors";
+        return false;
+    }
+
+    // ── Assemble the 2-level skeleton (serial: ≤ 64 × INTERNAL_MAX points) ───
     // rootSample raccoglie un sottocampione di punti (max INTERNAL_MAX) da
     // mostrare quando la camera vede l'intera nuvola da lontano: senza questo
     // il nodo radice sarebbe vuoto finché non si scende fin dentro un settore.
     std::vector<Point3f> rootSample;
     rootSample.reserve(INTERNAL_MAX);
 
-    // Ciclo esterno sugli 8 ottanti di livello 0...
     for (int oct0 = 0; oct0 < 8; ++oct0) {
-        float b1min[3], b1max[3];
-        b1min[0]=(oct0&1)?cx0:bmin[0]; b1max[0]=(oct0&1)?bmax[0]:cx0;
-        b1min[1]=(oct0&2)?cy0:bmin[1]; b1max[1]=(oct0&2)?bmax[1]:cy0;
-        b1min[2]=(oct0&4)?cz0:bmin[2]; b1max[2]=(oct0&4)?bmax[2]:cz0;
+        const int parent = oct0NodeIdx[oct0];
 
-        // ...campione per il nodo intermedio di livello 1 di QUESTO ottante:
-        // stessa idea di rootSample ma un passo più in basso nell'albero.
-        std::vector<Point3f> oct0Sample;
-        oct0Sample.reserve(INTERNAL_MAX);
-
-        // ...e ciclo interno sugli 8 sotto-ottanti: insieme, oct0*8+oct1
-        // ripercorre esattamente gli stessi 64 "sect" usati nel pass 1, quindi
-        // ad ogni iterazione corrisponde ESATTAMENTE UN file temporaneo.
+        int live = 0;
         for (int oct1 = 0; oct1 < 8; ++oct1) {
             const int sect = oct0 * 8 + oct1;
+            if (sectNodeIdx[static_cast<size_t>(sect)] < 0) continue;
+            nodes_[parent].childIdx[oct1] = sectNodeIdx[static_cast<size_t>(sect)];
+            nodes_[parent].childMask |= static_cast<uint8_t>(1 << oct1);
+            if (!sectSamples[static_cast<size_t>(sect)].empty()) ++live;
+        }
+        if (nodes_[parent].childMask == 0) continue;   // empty octant
 
-            float b2min[3], b2max[3];
-            b2min[0]=(oct1&1)?cx1[oct0]:b1min[0]; b2max[0]=(oct1&1)?b1max[0]:cx1[oct0];
-            b2min[1]=(oct1&2)?cy1[oct0]:b1min[1]; b2max[1]=(oct1&2)?b1max[1]:cy1[oct0];
-            b2min[2]=(oct1&4)?cz1[oct0]:b1min[2]; b2max[2]=(oct1&4)?b1max[2]:cz1[oct0];
-
-            // Load sector file into RAM (peak ≈ sector_size × 2 in buildNode)
-            // Qui, e SOLO qui, un settore viene caricato interamente in RAM:
-            // essendo uno dei 64 pezzi in cui è stato diviso il file di
-            // partenza, pesa una frazione (tipicamente 1/64) della nuvola
-            // intera. Finito questo blocco {..}, sectPts esce di scope più
-            // sotto e la RAM del settore precedente è già stata liberata
-            // prima di caricare il prossimo.
-            std::vector<Point3f> sectPts;
-            {
-                std::ifstream sf(
-                    (tmpDir.path() + QString("/%1.bin").arg(sect)).toStdString(),
-                    std::ios::binary);
-                if (!sf) continue;
-                sf.seekg(0, std::ios::end);
-                const auto fileBytes = static_cast<size_t>(sf.tellg());
-                if (fileBytes == 0) continue;   // settore senza punti (zona vuota della nuvola)
-                sf.seekg(0);
-                sectPts.resize(fileBytes / sizeof(Point3f));
-                sf.read(reinterpret_cast<char*>(sectPts.data()),
-                        static_cast<std::streamsize>(fileBytes));
-            }
-            if (sectPts.empty()) continue;
-
-            qInfo() << "  sector" << sect << ":" << sectPts.size() << "pts";
-
-            // Collect proportional subsample for the oct0 intermediate node
-            {
-                // Keep an oct0-level representative set bounded by INTERNAL_MAX.
-                // Si prende un punto ogni "stride" (campionamento a passo
-                // fisso, non casuale) finché il campione dell'ottante non
-                // raggiunge INTERNAL_MAX punti: è economico (una sola
-                // scansione, nessun sort) e dà una copertura ragionevolmente
-                // uniforme del settore.
-                int64_t stride = std::max<int64_t>(1,
-                    static_cast<int64_t>(sectPts.size()) * 8 / INTERNAL_MAX);
-                for (int64_t i = 0; i < static_cast<int64_t>(sectPts.size())
-                                && static_cast<int>(oct0Sample.size()) < INTERNAL_MAX;
-                     i += stride)
-                    oct0Sample.push_back(sectPts[static_cast<size_t>(i)]);
-            }
-
-            // Build sector subtree starting at depth SPLIT_DEPTH
-            // Qui il settore diventa un vero sotto-octree: si alloca un nodo
-            // (sectNodeIdx), lo si aggancia come figlio del nodo di livello 1
-            // (oct0NodeIdx[oct0]) all'indice oct1, e si richiama la STESSA
-            // buildNode() ricorsiva usata per il caso "piccolo" non-streaming
-            // — da questo punto in poi il settore viene trattato come una
-            // nuvola indipendente, con la sua bbox b2min/b2max e i suoi punti
-            // sectPts, senza sapere nulla degli altri 63 settori.
-            int sectNodeIdx = allocNode(nodes_);
-            nodes_[oct0NodeIdx[oct0]].childIdx[oct1] = sectNodeIdx;
-            nodes_[oct0NodeIdx[oct0]].childMask |= static_cast<uint8_t>(1 << oct1);
-
-            if (!buildNode(sectPts, b2min, b2max, SPLIT_DEPTH, sectNodeIdx)) {
-                outFile_ = nullptr;
-                if (error) *error = QString("buildNode failed for sector %1").arg(sect);
-                return false;
-            }
-            // sectPts is now empty (capacity freed inside buildNode); its stack
-            // frame is also destroyed here at the end of the oct1 loop body.
+        // Campione del nodo di livello 1: una quota per ciascun settore popolato
+        // dell'ottante. Prendere una quota per settore, invece di riempire in
+        // ordine fino a INTERNAL_MAX come faceva la versione precedente, evita
+        // che i primi settori esauriscano il budget lasciando gli ultimi del
+        // tutto assenti dal LOD di questo livello.
+        std::vector<Point3f> oct0Sample;
+        oct0Sample.reserve(INTERNAL_MAX);
+        const int quota = INTERNAL_MAX / std::max(1, live);
+        for (int oct1 = 0; oct1 < 8; ++oct1) {
+            const auto& smp = sectSamples[static_cast<size_t>(oct0 * 8 + oct1)];
+            if (smp.empty()) continue;
+            const int64_t take = std::min<int64_t>(quota, static_cast<int64_t>(smp.size()));
+            if (take <= 0) continue;
+            const int64_t stride = std::max<int64_t>(1, static_cast<int64_t>(smp.size()) / take);
+            for (int64_t i = 0; i < static_cast<int64_t>(smp.size())
+                             && static_cast<int>(oct0Sample.size()) < INTERNAL_MAX;
+                 i += stride)
+                oct0Sample.push_back(smp[static_cast<size_t>(i)]);
         }
 
-        if (nodes_[oct0NodeIdx[oct0]].childMask == 0) continue; // empty octant
-
-        // Write oct0 intermediate node sample
-        // Finiti tutti gli 8 sotto-ottanti di questo oct0: si scrive su disco
-        // il campione oct0Sample raccolto sopra, come payload del nodo di
-        // livello 1 (i nodi intermedi, a differenza delle foglie, contengono
-        // solo un sottocampione rappresentativo, non tutti i punti).
-        nodes_[oct0NodeIdx[oct0]].pointCount = static_cast<uint32_t>(oct0Sample.size());
-        nodes_[oct0NodeIdx[oct0]].dataOffset = buildWriteOffset_;
-        if (!oct0Sample.empty()) {
-            outF.write(reinterpret_cast<const char*>(oct0Sample.data()),
-                       static_cast<std::streamsize>(oct0Sample.size() * sizeof(Point3f)));
-            buildWriteOffset_ += static_cast<uint64_t>(oct0Sample.size() * sizeof(Point3f));
+        // Write oct0 intermediate node sample: i nodi intermedi, a differenza
+        // delle foglie, contengono solo un sottocampione rappresentativo.
+        {
+            const uint64_t bytes = static_cast<uint64_t>(oct0Sample.size()) * sizeof(Point3f);
+            const uint64_t off   = buildWriteOffset_.fetch_add(bytes, std::memory_order_relaxed);
+            nodes_[parent].pointCount = static_cast<uint32_t>(oct0Sample.size());
+            nodes_[parent].dataOffset = off;
+            if (!writeAt(off, oct0Sample.data(), static_cast<size_t>(bytes))) {
+                closeOutput();
+                if (error) *error = "I/O error writing octant sample";
+                return false;
+            }
         }
 
         // Register oct0 node as child of root
-        nodes_[rootIdx].childIdx[oct0] = oct0NodeIdx[oct0];
+        nodes_[rootIdx].childIdx[oct0] = parent;
         nodes_[rootIdx].childMask     |= static_cast<uint8_t>(1 << oct0);
 
         // Collect subsample from oct0 for root node
         // Stesso campionamento a passo fisso di sopra, ma un livello più su:
-        // dal campione dell'ottante (oct0Sample) si estrae un sotto-campione
-        // ancora più piccolo da proporre alla radice.
+        // dal campione dell'ottante si estrae un sotto-campione ancora più
+        // piccolo da proporre alla radice.
         {
             int stride = std::max(1, static_cast<int>(oct0Sample.size()) * 8 / INTERNAL_MAX);
             for (int i = 0; i < static_cast<int>(oct0Sample.size())
@@ -1096,39 +1371,44 @@ bool OocCloud::buildStreaming(const QString& outPath,
     // ottante per ottante nel ciclo sopra. Con questo il file .ooc contiene
     // ora TUTTI i punti (nei nodi foglia, scritti da buildNode) più i
     // campioni via via più grossolani nei nodi intermedi e nella radice.
-    nodes_[rootIdx].pointCount = static_cast<uint32_t>(rootSample.size());
-    nodes_[rootIdx].dataOffset = buildWriteOffset_;
-    outF.write(reinterpret_cast<const char*>(rootSample.data()),
-               static_cast<std::streamsize>(rootSample.size() * sizeof(Point3f)));
-    buildWriteOffset_ += static_cast<uint64_t>(rootSample.size() * sizeof(Point3f));
-    outFile_ = nullptr;
-
-    // ── Finalise: seek back and write real header + node array ───────────────
-    // All'inizio della funzione era stato scritto un header/blocco-nodi
-    // "placeholder" (tutto a zero) solo per riservare lo spazio su disco
-    // (dataBase). Ora che l'albero è completo si torna all'inizio del file
-    // (seekp(0)) e si sovrascrive con l'header vero e l'array reale dei nodi
-    // — i dati dei punti, già scritti via via da buildNode/oct0Sample/
-    // rootSample, restano dove sono: solo l'indice cambia.
-    hdr_.nodeCount = static_cast<uint32_t>(nodes_.size());
-    if (nodes_.size() > maxNodes) {
-        if (error) *error = "Node count exceeded estimate during streaming build";
-        return false;
+    {
+        const uint64_t bytes = static_cast<uint64_t>(rootSample.size()) * sizeof(Point3f);
+        const uint64_t off   = buildWriteOffset_.fetch_add(bytes, std::memory_order_relaxed);
+        nodes_[rootIdx].pointCount = static_cast<uint32_t>(rootSample.size());
+        nodes_[rootIdx].dataOffset = off;
+        if (!writeAt(off, rootSample.data(), static_cast<size_t>(bytes))) {
+            closeOutput();
+            if (error) *error = "I/O error writing root sample";
+            return false;
+        }
     }
 
-    outF.seekp(0);
-    outF.write(reinterpret_cast<const char*>(&hdr_), sizeof(hdr_));
-    for (const auto& nd : nodes_)
-        outF.write(reinterpret_cast<const char*>(&nd), sizeof(nd));
+    // ── Finalise: write the real header + node array over the reserved region ─
+    // All'inizio della funzione il blocco header+nodi era stato riservato come
+    // byte azzerati (dataBase). Ora che l'albero è completo lo si sovrascrive
+    // con l'header vero e l'array reale dei nodi — i dati dei punti, già
+    // scritti via via da buildNode/oct0Sample/rootSample, restano dove sono:
+    // solo l'indice cambia.
+    // nodes_ era dimensionato al limite superiore: lo si taglia a quanti nodi
+    // sono stati davvero usati prima di serializzarlo.
+    const uint64_t realNodeCount = nodeCursor_.load(std::memory_order_relaxed);
+    nodes_.resize(static_cast<size_t>(realNodeCount));
+    hdr_.nodeCount = static_cast<uint32_t>(realNodeCount);
 
-    if (!outF.good()) {
+    const bool metaOk =
+        writeAt(0, &hdr_, sizeof(hdr_)) &&
+        writeAt(sizeof(hdr_), nodes_.data(), nodes_.size() * sizeof(NodeDesc));
+    const uint64_t written = buildWriteOffset_.load(std::memory_order_relaxed);
+    closeOutput();
+
+    if (!metaOk) {
         if (error) *error = "I/O error finalising " + outPath;
         return false;
     }
 
     path_ = outPath;
     qInfo() << "buildStreaming done: nodes=" << nodes_.size()
-            << "written=" << buildWriteOffset_ / (1024*1024) << "MB";
+            << "written=" << written / (1024*1024) << "MB";
     return true;
 }
 

@@ -95,11 +95,19 @@ connectivity and loads data proportional to selected surface area, a combination
 not found in any surveyed system; the neighbour query reuses the same AABB
 branch-and-bound pruning to answer KNN and radius searches against the entire
 octree, not merely the currently rendered subset.
+A further attribute layer---two-level density estimation, hierarchical
+statistical/PCA noise detection, and a sparse persistent point-labeling
+store---reports on and annotates the entire dataset without requiring full
+in-RAM residency, and a tiled out-of-core inference pipeline queries a
+pretrained KPConv semantic-segmentation model on CPU against a region of
+arbitrary size with bounded per-tile memory.
 Comparative analysis against Potree~1.x, Potree~2.0/EPT, OGC~3D~Tiles, and the
-GPU-compute approach of Sch\"utz et al.~\cite{schutz2020billion} shows that OocViewer uniquely combines
-spatial coverage guarantees, sub-millisecond node loading via OS page-cache, and
-interactive dual-mode LOD switching on commodity hardware without requiring a
-server or a compute-capable GPU.
+structure-free progressive GPU renderer of Sch\"utz et al.~\cite{schutz2020billion}
+shows that OocViewer uniquely combines spatial coverage guarantees,
+sub-millisecond node loading via OS page-cache, and interactive dual-mode LOD
+switching on commodity hardware without requiring a server, while retaining a
+persistent, query-able spatial index that the structure-free approach
+discards.
 \end{abstract}
 \vspace{10pt}
 \hrule
@@ -113,21 +121,28 @@ server or a compute-capable GPU.
 
 Terrestrial and airborne LiDAR surveys, photogrammetric reconstructions of
 large sites, and structured-light scans of industrial facilities routinely
-produce point clouds containing hundreds of millions to several billion points.
-A single 30~GB survey exceeds GPU memory by one to two orders of magnitude;
-even in RAM, transmitting every point to the rasteriser at 60~Hz is
-computationally infeasible.  Two orthogonal strategies have emerged: hierarchical
-\emph{spatial data structures} that organise points for selective loading, and
-\emph{level-of-detail (LOD) algorithms} that determine which subset to render at
-each viewpoint.
+produce point clouds whose scale outpaces both available GPU memory and the
+point throughput a real-time rasteriser can sustain, regardless of the
+specific acquisition technology or target application.  Transmitting every
+point to the display at interactive frame rates is computationally
+infeasible even when the full dataset fits in system RAM.  Two orthogonal
+strategies have emerged: hierarchical \emph{spatial data structures} that
+organise points for selective loading, and \emph{level-of-detail (LOD)
+algorithms} that determine which subset to render at each viewpoint.
 
 Web-based systems (Potree~\cite{schutz2016potree}, 3D~Tiles~\cite{3dtiles2019},
 EPT~\cite{ept2019}) make cloud delivery a first-class concern, streaming tiles
-over HTTP and rendering in WebGL.  Desktop tools (LiDAR360, FARO~SCENE,
-CloudCompare) use proprietary or library-based spatial indexes without publishing
-their LOD traversal algorithms.  GPU-compute approaches~\cite{schutz2020billion}
-bypass preprocessing entirely but require modern shader hardware and are sensitive
-to driver quality.
+over HTTP and rendering in WebGL.  Non-web desktop tools split into two
+camps (Section~\ref{sec:sota-desktop}): open-source viewers such as
+CloudCompare~\cite{cloudcompare} and displaz~\cite{displaz} publish their
+code but are architecturally bounded by available RAM, while proprietary
+survey suites (LiDAR360~\cite{lidar360}, FARO~SCENE~\cite{faroscene}, Leica
+Cyclone~3DR~\cite{cyclone3dr}, Trimble~RealWorks~\cite{realworks}) advertise
+support for very large scans without publishing the underlying spatial index
+or LOD traversal algorithm.  Structure-free approaches~\cite{schutz2020billion}
+bypass preprocessing entirely by streaming points into a shuffled GPU buffer and
+revealing detail progressively, but keep no persistent, query-able spatial index
+and must reconverge after every camera cut.
 
 OocViewer targets a distinct operating point: a \emph{local NVMe-backed}
 workstation where network latency is absent, data ownership is total, and
@@ -140,13 +155,18 @@ cloud into RAM.
 The system is implemented in C++17 with Qt~6 and VTK~9.
 
 The remainder of this paper is structured as follows.
-Section~\ref{sec:sota} surveys the state of the art.
-Section~\ref{sec:format} describes the \textsc{ooc1} file format.
+Section~\ref{sec:sota} surveys the state of the art, including non-web
+desktop systems (Section~\ref{sec:sota-desktop}).
 Section~\ref{sec:build} details the build pipeline.
+Section~\ref{sec:format} describes the resulting \textsc{ooc1} file format.
 Section~\ref{sec:lod} presents the LOD selection and rendering algorithm.
 Section~\ref{sec:tools} describes the interactive out-of-core selection and
 query tools, with emphasis on the connected planar surface extractor and the
 KNN/radius neighbour query engine.
+Section~\ref{sec:attributes} presents the density estimation, noise/blob
+detection, and persistent point-labeling tools.
+Section~\ref{sec:kpconv} describes out-of-core semantic segmentation via
+tiled deep-learning inference.
 Section~\ref{sec:comparison} provides a comparative analysis.
 Section~\ref{sec:conclusion} concludes.
 
@@ -208,8 +228,10 @@ Potree~\cite{schutz2016potree} is the most widely cited open-source browser-base
 renderer.  Version~1.x uses a hierarchical octree where each internal node
 contains a random subsample of its subtree's points.  A JavaScript priority queue
 traverses nodes by SSE and streams the most needed ones over HTTP.
-Potree~2.0~\cite{schutz2020billion} moved LOD computation to GPU compute shaders,
-enabling up to one billion points without offline preprocessing.
+Potree~2.x adopts the EPT/COPC format (below) for a
+much faster converter and serverless streaming, but retains the same
+CPU/JavaScript SSE-and-budget octree traversal as~1.x; it neither eliminates
+offline preprocessing nor moves LOD computation to the GPU.
 
 \subsubsection{Entwine Point Tiles and COPC}
 EPT~\cite{ept2019} is an open format based on a nested octree where points are
@@ -239,11 +261,129 @@ only when the sphere's projected size exceeds a pixel threshold.  The key
 contribution was an extremely compact on-disk representation (4~bytes per node).
 Its traversal logic is the conceptual ancestor of modern SSE-based LOD.
 
-\subsubsection{GPU-compute LOD}
-Sch\"utz et al.~\cite{schutz2020billion} shifted LOD computation entirely to
-GPU compute shaders, binning points into a flat grid at runtime and determining
-visibility per-frame without preprocessing.  This approach requires a modern
-GPU with compute capability and is sensitive to driver quality.
+\subsubsection{Structure-free progressive rendering}
+Sch\"utz et al.~\cite{schutz2020billion} eliminate the acceleration structure
+itself: raw, unstructured points are streamed directly into a shuffled GPU
+vertex buffer during loading, so that any prefix of the buffer is already an
+unbiased random subsample of the whole cloud.  Rendering progressively more of
+the buffer each frame, combined with temporal reprojection of previously drawn
+points and hole-filling with additional random points, converges to full
+density within a handful of frames---entirely without a precomputed LOD
+hierarchy or an offline build step.  The trade-off is that no persistent,
+query-able spatial index exists: every camera cut discards the accumulated
+reprojection buffer and must reconverge from a sparse frame, and there is no
+structure against which the selection queries of Section~\ref{sec:tools}
+could be evaluated.
+
+\subsection{Non-Web (Desktop) Systems}
+\label{sec:sota-desktop}
+
+OocViewer's own operating point---a local, NVMe-backed desktop process with
+no server---is shared by a second family of systems entirely separate from
+the browser-based ones above.  These split into two camps with almost
+opposite trade-offs: open-source tools that publish their code but are
+architecturally bounded by RAM, and proprietary survey/engineering suites
+that claim to handle arbitrarily large scans but disclose neither their data
+structure nor their LOD strategy.
+
+\subsubsection{CloudCompare}
+CloudCompare~\cite{cloudcompare} is the most widely used open-source desktop
+point cloud tool and, unlike the proprietary suites below, its data
+structures are fully documented: an in-memory octree keyed by a Morton
+code, with a fixed maximum depth (10 levels on a 32-bit build, 21 on 64-bit)
+and roughly 8--12~bytes of per-point overhead, plus custom 64\,KB-chunked
+containers to avoid single-array size limits.  This octree accelerates nearest-
+neighbour and normal-estimation queries---the same class of operation
+OocViewer's \texttt{NodeDesc} array serves---but it indexes a cloud that must
+already be fully resident in RAM.  The project documents a practical ceiling
+around 10--20~million points for its default octree depth, and a one-off
+record of 1.1~billion points achieved with substantial memory and depth
+tuning rather than as a general operating point.  CloudCompare is therefore
+the clearest counter-example to the common assumption that ``open source''
+implies ``out-of-core'': its algorithms are public, but its architecture is
+not designed to visualise a cloud larger than available RAM, which is
+precisely OocViewer's starting constraint.
+
+\subsubsection{displaz}
+displaz~\cite{displaz} is a small, open-source, ``hackable'' LAS/LAZ viewer
+built around a live-editable OpenGL shader rather than a hierarchical index.
+Its own documentation states it can open point clouds \emph{up to the size
+of main memory}, after which performance degrades as points can no longer
+be drawn in a single frame; there is no LOD structure, subsampling, or
+budget mechanism at all.  It represents the opposite end of the open-source
+spectrum from CloudCompare: minimal, fully transparent, but with no
+out-of-core mechanism whatsoever.
+
+\subsubsection{Proprietary registration and processing suites}
+FARO~SCENE~\cite{faroscene}, Leica~Cyclone~3DR~\cite{cyclone3dr}, and
+Trimble~RealWorks~\cite{realworks} are the dominant commercial desktop
+applications for terrestrial/mobile LiDAR registration, cleanup, and
+deliverable generation, and each advertises the ability to work with very
+large scan collections (Cyclone~3DR's ``JetStream'' technology is marketed
+specifically as streaming large datasets without loading them entirely into
+local memory, and RealWorks is marketed as handling billion-point projects).
+None of the three vendors publishes the underlying spatial data structure,
+LOD traversal algorithm, or any coverage/budget guarantee analogous to
+Section~\ref{sec:lod}'s invariants; the claims are functional
+(``handles large projects smoothly'') rather than architectural, and cannot
+be independently verified or compared against Table~\ref{tab:comparison}
+on the same technical terms as Potree, 3D~Tiles, or OocViewer.  This is the
+same opacity the Introduction already notes for LiDAR360.
+
+\subsubsection{Distributed/cluster processing platforms}
+LiDAR360~\cite{lidar360} occupies a different point in the design space
+again: it targets terabyte-scale airborne/mobile LiDAR post-processing via
+a distributed-computing back end that splits work across a local or cloud
+cluster, i.e.\ it substitutes horizontal scaling across machines for the
+single-workstation out-of-core techniques this paper focuses on.  Its
+over 700 bundled tools and AI-assisted classification place it closer to a
+batch processing platform than an interactive single-user viewer, and---like
+the registration suites above---its internal algorithms are not published.
+
+\subsubsection{Synthesis}
+Table~\ref{tab:desktop} places these five systems alongside OocViewer on the
+axes that matter for this paper: whether the source (and hence the
+algorithm) is public, whether the design is genuinely out-of-core (bounded
+working memory independent of dataset size) as opposed to merely
+RAM-efficient or cluster-distributed, and whether any formal guarantee is
+published for LOD coverage or budget behaviour.  No surveyed desktop system
+combines all three; OocViewer is open in its algorithmic description (this
+paper and its \textsc{ooc1}/\texttt{NodeDesc} layout), genuinely
+single-workstation out-of-core via \texttt{mmap}, and accompanied by the
+coverage/budget proof of Section~\ref{sec:lod}.
+
+\begin{table}[t]
+\centering
+\caption{Non-web desktop systems compared on three properties.
+  \emph{Published algorithm}: data structure and traversal logic are
+  publicly documented, not just marketing claims.
+  \emph{Genuinely OOC}: peak working memory is independent of total dataset
+  size on a single workstation (as opposed to RAM-resident or
+  cluster-distributed).
+  \emph{Coverage/budget proof}: a stated, checkable guarantee analogous to
+  Section~\ref{sec:lod}'s invariants.}
+\label{tab:desktop}
+\renewcommand{\arraystretch}{1.2}
+\setlength{\tabcolsep}{4pt}
+\small
+\begin{tabular}{lccc}
+\toprule
+\textbf{System}
+  & \textbf{Published algo.}
+  & \textbf{Genuinely OOC}
+  & \textbf{Coverage/budget proof} \\
+\midrule
+CloudCompare~\cite{cloudcompare}        & $\checkmark$ & $\times$     & $\times$ \\
+displaz~\cite{displaz}                  & $\checkmark$ & $\times$     & $\times$ \\
+FARO SCENE~\cite{faroscene}             & $\times$     & $\sim$       & $\times$ \\
+Leica Cyclone 3DR~\cite{cyclone3dr}     & $\times$     & $\sim$       & $\times$ \\
+Trimble RealWorks~\cite{realworks}      & $\times$     & $\sim$       & $\times$ \\
+LiDAR360~\cite{lidar360}                & $\times$     & Cluster      & $\times$ \\
+\midrule
+\textbf{Ours}                           & $\checkmark$ & $\checkmark$ & $\checkmark$ \\
+\bottomrule
+\end{tabular}
+\end{table}
 
 \subsection{Plane and Surface Extraction}
 \label{sec:sota-plane}
@@ -297,10 +437,82 @@ constraint.  They are complementary to, rather than competitive with,
 interactive seed-based selection.
 
 % ─────────────────────────────────────────────────────────────────────────────
+\section{Build Pipeline}
+\label{sec:build}
+
+We present the build pipeline before the static file layout it produces
+(Section~\ref{sec:format}) because the format's defining invariants---one
+point per node, fixed-size descriptors, depth-first data placement---are
+direct consequences of how the builder partitions and writes data.  Reading
+the process first makes those design choices legible as engineering
+decisions rather than arbitrary byte-layout facts.
+
+\subsection{In-Memory Build}
+
+For datasets that fit in RAM (up to $\approx\!100\,\mathrm{M}$~points), the
+builder performs a recursive DFS partitioning.  At each node:
+
+\begin{enumerate}[leftmargin=*,label=\arabic*.]
+  \item A uniform stride subsample of up to $I_{\max}$ points is extracted and
+        written immediately to disk; the corresponding point records are removed
+        from the working vector.
+  \item The remaining points are partitioned by octant using \emph{counting
+        sort}: one pass to tally octant membership, a prefix-sum to compute
+        offsets, and a second pass to scatter into a sorted array.  This runs
+        in $O(N)$ time with a single auxiliary allocation.
+  \item The procedure recurses into each non-empty octant.
+\end{enumerate}
+
+Writing each node's data immediately and freeing the working vector bounds
+peak RAM to $\approx\!1\times$ the input array size, avoiding the $2\times$
+overhead of a post-order write.
+
+\subsection{Streaming Build}
+
+For datasets too large for RAM, the streaming builder performs a single
+sequential read of the source file and bins points into $8^d$ temporary
+sector files arranged in a $d$-level octant split of the global AABB, with
+$d=2$ (64 sectors) as the current build-time default.  Peak working memory
+per sector is $\approx\!2\times(\text{dataset}/8^d)$; for a 30~GB cloud at
+$d=2$ this is approximately 1~GB, well within a typical workstation budget.
+$d$ trades sector count against per-sector RAM (each additional level
+divides expected per-sector data, and hence peak RAM, by roughly~8) and was
+fixed empirically at~2 rather than derived from a specific target machine's
+available memory.
+
+The algorithm proceeds as follows:
+
+\begin{enumerate}[leftmargin=*,label=\arabic*.]
+  \item \textbf{Pass~1.} Stream all points; for each point, compute its
+        level-0 octant~$o_0$ and level-1 sub-octant~$o_1$, and append it to
+        the corresponding sector buffer.  Flush each buffer to its sector file
+        when it exceeds a write-buffer threshold.
+  \item \textbf{Pass~2.} For each of the 64~sectors: load from disk into RAM,
+        build the sub-octree via the recursive in-memory builder starting at
+        depth~2, collect a proportional subsample for the level-0 and level-1
+        intermediate nodes.
+  \item \textbf{Finalise.} Write the two-level skeleton nodes (root and 8
+        level-1 intermediates), seek to position~0, overwrite header and node
+        array.
+\end{enumerate}
+
+The per-sector node count bound $B(n, d)$ is computed analytically before
+writing the output file, allowing the placeholder header block to be sized
+exactly:
+\[
+  B(n,\,d) = \sum_{k=d}^{L_{\max}}
+    \min\!\left(8^{k-d},\, \left\lceil \frac{n}{L_{\max}} \right\rceil \right)
+\]
+where $n$ is the sector point count, $d$ is the start depth, and $L_{\max}$
+is the global depth cap.
+
+% ─────────────────────────────────────────────────────────────────────────────
 \section{The \textsc{ooc1} File Format}
 \label{sec:format}
 
-\textsc{ooc1} is a flat binary file with three contiguous regions:
+The in-memory and streaming builders of Section~\ref{sec:build} both produce
+the same on-disk artefact: a single flat binary file, \textsc{ooc1}, organised
+into three contiguous regions:
 
 \begin{enumerate}[leftmargin=*,label=\arabic*.]
   \item \textbf{Header} (48~bytes): magic number \texttt{OOC1}, version, total
@@ -355,10 +567,12 @@ Total                  &                  & 80 \\
 
 \noindent\textbf{No duplication.}  The fundamental invariant of \textsc{ooc1} is
 that every point belongs to exactly one node.  Internal nodes hold a uniform
-stride subsample of up to $I_{\max}=8\,000$ points extracted from the full
-set; the \emph{remaining} points are partitioned among children.  This
-contrasts with Potree~1.x, where a point may appear at multiple LOD levels,
-inflating on-disk storage by a constant factor.
+stride subsample of up to $I_{\max}$ points (8\,000 in the current build, a
+compile-time constant chosen empirically to keep coarse-level draw calls
+small without a formal optimality argument) extracted from the full set; the
+\emph{remaining} points are partitioned among children.  This contrasts with
+Potree~1.x, where a point may appear at multiple LOD levels, inflating
+on-disk storage by a constant factor.
 
 After the build pass the file is finalised by seeking back to position~0 and
 overwriting the placeholder header and node array with real metadata.  This
@@ -374,64 +588,6 @@ cache.  As a consequence, all LOD traversal decisions (SSE computation, budget
 check, child lookup) and all BFS adjacency and AABB--plane tests during surface
 selection (Section~\ref{sec:plane}) are pure in-memory operations; disk access
 occurs only when a node's point data block is actually needed.
-
-% ─────────────────────────────────────────────────────────────────────────────
-\section{Build Pipeline}
-\label{sec:build}
-
-\subsection{In-Memory Build}
-
-For datasets that fit in RAM (up to $\approx\!100\,\mathrm{M}$~points), the
-builder performs a recursive DFS partitioning.  At each node:
-
-\begin{enumerate}[leftmargin=*,label=\arabic*.]
-  \item A uniform stride subsample of up to $I_{\max}$ points is extracted and
-        written immediately to disk; the corresponding point records are removed
-        from the working vector.
-  \item The remaining points are partitioned by octant using \emph{counting
-        sort}: one pass to tally octant membership, a prefix-sum to compute
-        offsets, and a second pass to scatter into a sorted array.  This runs
-        in $O(N)$ time with a single auxiliary allocation.
-  \item The procedure recurses into each non-empty octant.
-\end{enumerate}
-
-Writing each node's data immediately and freeing the working vector bounds
-peak RAM to $\approx\!1\times$ the input array size, avoiding the $2\times$
-overhead of a post-order write.
-
-\subsection{Streaming Build}
-
-For datasets too large for RAM, the streaming builder performs a single
-sequential read of the source file and bins points into 64~temporary sector
-files arranged in a two-level octant split of the global AABB.  Peak working
-memory per sector is $\approx\!2\times(\text{dataset}/64)$; for a 30~GB cloud
-this is approximately 1~GB, well within a typical workstation budget.
-
-The algorithm proceeds as follows:
-
-\begin{enumerate}[leftmargin=*,label=\arabic*.]
-  \item \textbf{Pass~1.} Stream all points; for each point, compute its
-        level-0 octant~$o_0$ and level-1 sub-octant~$o_1$, and append it to
-        the corresponding sector buffer.  Flush each buffer to its sector file
-        when it exceeds a write-buffer threshold.
-  \item \textbf{Pass~2.} For each of the 64~sectors: load from disk into RAM,
-        build the sub-octree via the recursive in-memory builder starting at
-        depth~2, collect a proportional subsample for the level-0 and level-1
-        intermediate nodes.
-  \item \textbf{Finalise.} Write the two-level skeleton nodes (root and 8
-        level-1 intermediates), seek to position~0, overwrite header and node
-        array.
-\end{enumerate}
-
-The per-sector node count bound $B(n, d)$ is computed analytically before
-writing the output file, allowing the placeholder header block to be sized
-exactly:
-\[
-  B(n,\,d) = \sum_{k=d}^{L_{\max}}
-    \min\!\left(8^{k-d},\, \left\lceil \frac{n}{L_{\max}} \right\rceil \right)
-\]
-where $n$ is the sector point count, $d$ is the start depth, and $L_{\max}$
-is the global depth cap.
 
 % ─────────────────────────────────────────────────────────────────────────────
 \section{LOD Selection and Rendering}
@@ -482,17 +638,22 @@ adjacent one that happens to appear earlier in a DFS.
 
 \subsection{Dual-Mode LOD}
 
-OocViewer distinguishes two rendering modes:
+OocViewer distinguishes two rendering modes, each a pair of (SSE threshold,
+point budget) compile-time constants with no claim of joint optimality---they
+were tuned by hand to feel responsive on the development workstation rather
+than derived from a frame-time model:
 
 \begin{itemize}[leftmargin=*]
   \item \textbf{Still}: $\tau_{\mathrm{SSE}} = \tau_0$,
-        $\text{budget} = 5\!\times\!10^6$~points.
-  \item \textbf{Interact}: $\tau_{\mathrm{SSE}} = 8\tau_0$,
-        $\text{budget} = 5\!\times\!10^5$~points.
+        $\text{budget} = B_0$ ($5\!\times\!10^6$~points in the current build).
+  \item \textbf{Interact}: $\tau_{\mathrm{SSE}} = \mu\,\tau_0$,
+        $\text{budget} = B_0/10$ ($5\!\times\!10^5$~points), with $\mu=8$.
 \end{itemize}
 
 The interact mode is activated on mouse-drag start and reverts on release,
-delivering smooth camera control without a complex asynchronous scheduler.
+delivering smooth camera control without a complex asynchronous scheduler;
+$\mu$ and the budget ratio could equally be exposed as user-adjustable
+settings rather than fixed at build time.
 
 \subsection{Progressive Refinement with Ancestor Fallback}
 
@@ -500,9 +661,11 @@ Nodes requested by the selection algorithm but not yet loaded from disk are
 handled by an ancestor fallback mechanism: the system walks up the octree to
 find the finest already-cached ancestor and renders it in place.  This
 guarantees that no region appears empty during progressive loading.  Async
-loads are dispatched to a Qt thread pool (up to 16 concurrent tasks); arriving
-nodes are coalesced by a 16~ms batch timer before triggering a single
-rebuild-and-render pass.
+loads are dispatched to a Qt thread pool, capped at a fixed concurrency limit
+(16 in the current build, chosen to avoid saturating typical NVMe queue
+depths rather than measured per-device); arriving nodes are coalesced by a
+batch timer (16~ms, an empirical trade-off between coalescing latency and
+responsiveness) before triggering a single rebuild-and-render pass.
 
 \subsection{Single-Actor Rendering}
 
@@ -570,8 +733,11 @@ Our three-phase algorithm avoids both problems by exploiting the in-memory
 only \texttt{child\_mask} and \texttt{child\_idx} fields---no point data is
 read.
 \textbf{Phase~2} estimates the plane from the seed node's points alone
-(at most $L = 50\,000$ points, $\approx\!0.8$\,MB), avoiding any global
-access.
+(at most $L$ points, $\approx\!0.8$\,MB at the current build's cap of
+$L=50\,000$), avoiding any global access.  $L$ is simply the octree's
+per-leaf point cap enforced by the builder (Section~\ref{sec:build}), itself
+an empirical default rather than a value derived to optimise RANSAC cost or
+memory footprint specifically for this step.
 \textbf{Phase~3} propagates a BFS on the node graph: adjacency tests use
 \texttt{aabb\_min}/\texttt{aabb\_max} fields; the AABB--plane distance test
 (Eq.~\eqref{eq:dmin}) uses the same fields to reject entire subtrees without
@@ -933,6 +1099,371 @@ both queries remain interactive at the 500\,M-point scale used elsewhere in
 this paper.
 
 % ─────────────────────────────────────────────────────────────────────────────
+\section{Attribute Analysis: Density, Noise, and Persistent Labeling}
+\label{sec:attributes}
+
+Beyond geometric selection, an analyst inspecting a survey needs to judge local
+point density, flag spurious returns, and record the outcome of manual or
+automated review so that it survives across sessions.  OocViewer implements
+three components---a two-level density estimator, a hierarchical noise/blob
+detector, and a persistent point-labeling store---that all reuse the
+zero-I/O metadata pass established in Sections~\ref{sec:format}
+and~\ref{sec:tools}: a coarse answer is available instantly from the
+in-memory \texttt{NodeDesc} array alone, and disk access is deferred to the
+smallest possible subset of nodes.
+
+\subsection{Two-Level Density Estimation}
+\label{sec:density}
+
+A node-level density estimate is available for \emph{every} node, loaded or
+not, because \texttt{point\_count} and the AABB volume are both fields of
+\texttt{NodeDesc} (Table~\ref{tab:nodedesc}):
+\begin{equation}
+  \delta(n) = \frac{n_{\mathrm{pts}}}{
+    (b^x_{\max}-b^x_{\min})(b^y_{\max}-b^y_{\min})(b^z_{\max}-b^z_{\min})}.
+  \label{eq:nodedensity}
+\end{equation}
+Computing $\delta(n)$ for all $N$ nodes costs $O(N)$ and touches no point
+data, so a density-coded overview of the entire cloud---including regions
+never rendered at full resolution---is available in the time it takes to
+walk the descriptor array.  For a rendered leaf, a finer, per-point estimate
+refines this coarse value: the local average point spacing
+$\bar s = \sqrt[3]{V_{\mathrm{leaf}}/n}$ is estimated from the leaf's own
+point count and AABB volume, a voxel hash-grid with cell size
+$R = 2\bar s$ is built over the leaf's points in $O(n)$, and each point's
+density is its neighbour count within radius $R$ divided by the sphere
+volume $\tfrac{4}{3}\pi R^3$.  Because $R$ is re-derived per leaf from the
+local point density rather than fixed, this behaves as a self-scaling,
+adaptive-bandwidth estimator in the spirit of $k$-nearest-neighbour density
+estimation applied to point clouds~\cite{cloudcompare}, while still avoiding
+an explicit per-point neighbour-count search.
+Because \texttt{computeLeafPoints} touches only one leaf's data and holds no
+lock beyond a single hash-map insertion, it can run from any of the
+background loader threads described in Section~\ref{sec:lod} without
+contending with the render loop.  Both estimates share a single log-scale
+five-stop colormap (blue~$\to$~cyan~$\to$~green~$\to$~yellow~$\to$~red) so
+that coarse (unloaded) and fine (loaded) regions of the same view are
+visually consistent.
+
+\paragraph{Comparison.}
+CloudCompare's \emph{Density} tool~\cite{cloudcompare} offers the same choice
+between a precise per-point neighbour count and a faster approximate
+estimate, but both operate on a cloud already fully resident in RAM: the
+tool cannot report a density value for data that has not been loaded.
+OocViewer's node-level pass reports a value for the \emph{entire} dataset
+without loading any of it, and only refines to per-point accuracy for the
+subset the user is actually looking at.  Potree exposes no density
+visualization at all; obtaining one would require an external offline pass
+whose result would then have to be baked into the tileset as a synthetic
+attribute.
+
+\subsection{Hierarchical Noise and Blob Detection}
+\label{sec:noise}
+
+Spurious returns in LiDAR and photogrammetric data typically appear either
+as isolated sparse regions (scan edge noise, moving objects partially
+captured) or as locally isotropic ``blobs'' (vegetation, dust, reflections)
+embedded within an otherwise coherent surface.  \texttt{NoiseFilter}
+addresses both with a two-pass procedure that, like the density estimator
+above, defers all disk access until the cheaper metadata-only test has
+pruned the search.
+
+\textbf{Pass 1 (statistical, zero I/O).}
+Using the same per-leaf density $\delta(n)$ from Eq.~\eqref{eq:nodedensity},
+the mean $\bar\delta$ and standard deviation $\sigma_\delta$ over all leaves
+are computed in a single $O(N)$ pass, and a sparsity threshold is set as
+\begin{equation}
+  \tau_{\mathrm{sparse}} = \bar\delta - k_\sigma\,\sigma_\delta,
+  \label{eq:sorthr}
+\end{equation}
+where $k_\sigma$ (\texttt{densitySigma}) is a user-adjustable sensitivity.
+Any leaf with $\delta(n) < \tau_{\mathrm{sparse}}$ is flagged in full,
+\emph{without ever loading its point data}: the flag applies to the whole
+node because a sparse AABB is itself the noise signal, independent of which
+particular points it contains.
+
+\textbf{Pass 2 (geometric, PCA).}
+Leaves surviving Pass~1 are visited bottom-up; each one's data is loaded and
+its $3\times3$ covariance matrix is diagonalised via the same Jacobi
+iteration used for plane refinement (Section~\ref{sec:plane},
+Eq.~\eqref{eq:cov})~\cite{golub2013}, yielding ascending eigenvalues
+$\lambda_1\!\leq\!\lambda_2\!\leq\!\lambda_3$.  The ratio
+\begin{equation}
+  \rho_{\mathrm{blob}} = \lambda_1 / \lambda_3
+  \label{eq:blob}
+\end{equation}
+is near 0 for a coherent planar or linear structure and approaches~1 for an
+isotropic scatter of points; a node with $\rho_{\mathrm{blob}} \geq
+\tau_{\mathrm{blob}}$ (\texttt{blobRatioMin}) is flagged as a noise blob.
+Nodes below a small point-count threshold (10 in the current build) are
+skipped before Pass~2 runs at all; this is a conservative margin above the
+4~non-degenerate points a $3\times3$ covariance decomposition strictly
+requires, chosen to avoid PCA noise on nearly-empty leaves rather than
+derived from a significance test.
+
+\paragraph{Comparison.}
+PCL's Statistical Outlier Removal (SOR)~\cite{rusu2008} and Radius Outlier
+Removal (ROR) filters are the de facto reference for point-level denoising:
+SOR computes, for \emph{every} point, the mean distance to its $k$ nearest
+neighbours and rejects points whose local mean distance exceeds the global
+mean by more than $\alpha$ standard deviations, which requires a $k$-d tree
+built over the entire resident cloud.  CloudCompare and most offline
+pipelines apply the same per-point neighbour-search principle.
+\texttt{NoiseFilter} never performs a per-point neighbour search: Pass~1
+operates purely on the $O(N)$ in-memory node array and discards whole sparse
+leaves at zero I/O cost, while Pass~2 replaces per-point $k$-NN with a
+single per-node PCA that classifies an entire node's shape from one
+eigendecomposition. The trade-off is granularity---a node that mixes a
+genuine surface with an embedded blob is classified as a single unit---in
+exchange for two filters that together touch disk only for the leaves that
+survive the density prefilter, rather than for every point in the cloud.
+Potree has no interactive noise-detection capability; outlier removal in a
+Potree-based pipeline is delegated to an offline tool (e.g.\ a PDAL filter)
+applied before the octree is even built.
+
+\subsection{Persistent Point Labeling}
+\label{sec:pointmask}
+
+Manual review, and the automated tools of Sections~\ref{sec:tools}
+and~\ref{sec:kpconv}, all need a place to record a decision per point that
+survives beyond a single session.  \texttt{PointMask} stores one byte per
+point, split into a \emph{hidden} bit (excluded from rendering), a
+\emph{has-label} bit, and a 6-bit \emph{label-id} field, giving exactly
+$2^6=64$ selectable named labels per point from a single shared byte layout
+rather than one array per label.  Consistent with the rest of the system,
+storage is allocated only for nodes that actually contain a flagged point:
+\texttt{ensureNode} lazily allocates a per-node byte vector on first write,
+and \texttt{clearFlags} releases it again once every flag in that node
+returns to zero, so memory is proportional to the \emph{labeled} fraction of
+the cloud, not its total size.  Results from the lasso, plane, KNN/radius,
+and KPConv tools---all expressed as the same node-indexed
+\texttt{SelectionResult} map---are applied identically via
+\texttt{applyFlags} (bitwise OR of the hidden/has-label/id bits being set)
+and \texttt{clearFlags} (bitwise AND with their complement), giving the same
+Shift/Alt union and difference semantics described in Section~\ref{sec:tools}
+for a persistent label rather than a transient selection.  Labels are
+serialised to a small sidecar file (magic \texttt{MSK1}) that stores only
+non-empty nodes, entirely decoupled from the \textsc{ooc1} geometry file.
+
+\paragraph{Comparison.}
+CloudCompare records point attributes as dense scalar fields, one array of
+length $N$ per field per cloud, all resident in RAM together with the
+geometry; adding a label to a 500\,M-point cloud allocates 500\,MB per
+scalar field regardless of how many points are actually labeled.  The
+ASPRS LAS/LAZ classification code~\cite{asprslas2019} is the standard
+interchange mechanism for a single semantic label, but it is fixed at file
+level: changing a classification means rewriting the point records.
+\texttt{PointMask} instead stores flags sparsely and independently of the
+base geometry, so relabeling never touches the (large) point-data blocks of
+\textsc{ooc1}, and up to 64 named labels share one byte per point rather
+than one scalar field each.  Potree provides no equivalent: web-based
+viewers typically support only a handful of measurement annotations, not a
+persistent, editable, per-point label store over an out-of-core dataset.
+
+Table~\ref{tab:attrs} summarises the comparison.
+
+\begin{table*}[t]
+\centering
+\caption{Density, noise-detection, and labeling tools compared on four
+  properties.  \emph{Zero-I/O pass}: a coarse answer is available without
+  loading point data.  \emph{Sparse storage}: memory scales with the
+  affected fraction, not the whole cloud.  \emph{Persistent}: survives
+  across sessions independently of the base geometry file.
+  \emph{Out-of-core}: does not require the full cloud resident in RAM.}
+\label{tab:attrs}
+\renewcommand{\arraystretch}{1.2}
+\setlength{\tabcolsep}{5pt}
+\small
+\begin{tabular}{lcccc}
+\toprule
+\textbf{Method}
+  & \textbf{Zero-I/O pass}
+  & \textbf{Sparse storage}
+  & \textbf{Persistent}
+  & \textbf{Out-of-core} \\
+\midrule
+PCL SOR~\cite{rusu2008}            & $\times$ & N/A          & $\times$     & $\times$ \\
+PCL ROR~\cite{rusu2008}            & $\times$ & N/A          & $\times$     & $\times$ \\
+CloudCompare Density~\cite{cloudcompare} & $\times$ & N/A    & $\sim$       & $\times$ \\
+LAS classification~\cite{asprslas2019}   & N/A      & $\times$     & $\checkmark$ & $\checkmark$ \\
+\midrule
+\textbf{Ours} (DensityMap/NoiseFilter/PointMask) & $\checkmark$ & $\checkmark$ & $\checkmark$ & $\checkmark$ \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+% ─────────────────────────────────────────────────────────────────────────────
+\section{Out-of-Core Semantic Segmentation}
+\label{sec:kpconv}
+
+The tools of Sections~\ref{sec:tools} and~\ref{sec:attributes} are purely
+geometric or statistical; \texttt{KPConvClassifier} adds a fourth,
+learning-based query by applying a pretrained KPConv semantic-segmentation
+network~\cite{thomas2019} (KPConv-SegNet, trained on the Paris-Lille-3D/NPM3D
+benchmark, 10 classes) to an arbitrary out-of-core region without loading
+either the full cloud or the full query region into RAM at once, and
+without a training or preprocessing step of our own.
+
+\subsubsection{Candidate prefilter.}
+Given a clicked centre $\mathbf{q}=(c_x,c_y,c_z)$ and a query radius $r$,
+every octree node whose AABB intersects the extended sphere of radius
+$r + R_{\mathrm{tile}}$ is retained as a \emph{candidate}, using the same
+$O(1)$, metadata-only AABB--sphere bound $\rho^2(n,\mathbf{q})$ already
+established for the neighbour queries of Section~\ref{sec:neighbors}
+(Eq.~\eqref{eq:nndist}); $R_{\mathrm{tile}} = 6$\,m matches the receptive
+field the network was trained with.  This candidate set is computed once
+and shared across every tile below, so the $O(N)$ metadata scan is paid a
+single time per query rather than once per tile.
+
+\subsubsection{Tiled inference.}
+KPConv's own evaluation protocol for large scenes already samples the input
+as a set of fixed-radius spheres and merges per-point votes across
+overlapping samples~\cite{thomas2019}; we adopt the same device but apply it
+directly against the out-of-core octree instead of an in-RAM scene.  A
+regular grid of tile centres is placed over the query sphere with spacing
+$s = \mathrm{TILE\_STRIDE} = 4$\,m.  Tile centres form a cubic lattice, so the
+farthest any point can be from its nearest centre is half the lattice's space
+diagonal, $s\sqrt{3}/2$; requiring this to not exceed the tile radius gives
+\begin{equation}
+  s \;\leq\; \frac{2\,R_{\mathrm{tile}}}{\sqrt{3}} \;\approx\; 6.93\,\text{m}
+  \label{eq:tilestride}
+\end{equation}
+as the spacing that guarantees every point in the query sphere lies within
+$R_{\mathrm{tile}}$ of at least one tile centre; the chosen $s=4$\,m satisfies
+this with a comfortable margin.  For each tile:
+\begin{enumerate}[leftmargin=*,label=\arabic*.]
+  \item \textbf{Collect.}  Points within $R_{\mathrm{tile}}$ of the tile
+        centre are gathered from the candidate nodes (loading data only for
+        nodes whose AABB actually intersects the tile sphere), capped at
+        $N_{\max}=500\,000$ raw points to bound peak RAM to one tile
+        regardless of local point density.
+  \item \textbf{Match training density.}  The tile is voxel-downsampled at
+        $0.10$\,m so that the subsequent radius searches see the same
+        spatial spacing the network was trained on, then further
+        hierarchically downsampled at three scales ($0.20$, $0.40$,
+        $0.80$\,m) mirroring KPConv's own encoder subsampling, with
+        matching neighbour-radius searches ($0.5$, $1.0$, $2.0$\,m) and
+        nearest-neighbour upsampling indices for the decoder.
+  \item \textbf{Infer.}  A single ONNX Runtime~\cite{onnxruntime} session
+        call executes the network's fixed-shape encoder--decoder graph on
+        the padded tensors; the arg-max class per point is recorded keyed
+        by (node index, local point index).
+  \item \textbf{Merge.}  Predictions accumulate in a hash map keyed by that
+        same (node, local index) pair; where tiles overlap the later tile
+        wins.
+\end{enumerate}
+Progress and a rolling-average ETA are emitted after every tile so the UI
+can show a progress bar during what is, for a wide query radius, a
+multi-second operation; the whole procedure runs on a background thread,
+keeping the renderer responsive.  Algorithm~\ref{alg:kpconv} summarises the
+outer loop.
+
+\begin{algorithm}[t]
+\small
+\caption{Out-of-core tiled semantic segmentation}
+\label{alg:kpconv}
+\begin{algorithmic}[1]
+\Require $\mathbf{q}$: query centre;\enspace $r$: query radius;\enspace
+         $R_t$: tile radius;\enspace $s$: tile stride ($s\leq 2R_t/\sqrt3$)
+\Ensure $\mathit{pred}[n,i]$: predicted class for point $i$ of node $n$
+\State $\mathcal{C} \leftarrow \{\,n : \rho^2(n,\mathbf{q}) \leq (r+R_t)^2\,\}$
+       \Comment{Eq.~(\ref{eq:nndist}), no I/O}
+\State $\mathcal{T} \leftarrow$ regular grid of centres, spacing $s$,
+       inside the sphere of radius $r$ about $\mathbf{q}$
+\ForAll{$t \in \mathcal{T}$}
+  \State $\mathcal{P}_t \leftarrow$ \textsc{CollectSphere}$(t, R_t,
+         \mathcal{C})$, capped at $N_{\max}$
+  \If{$|\mathcal{P}_t| < 16$} \textbf{continue} \EndIf
+  \Comment{tile too sparse}
+  \State $\mathcal{P}_t \leftarrow$ voxel-downsample$(\mathcal{P}_t)$;
+         build hierarchical tensors
+  \State $\mathit{logits} \leftarrow$ ONNX session run$(\mathcal{P}_t)$
+  \ForAll{$p \in \mathcal{P}_t$}
+    \State $\mathit{pred}[\mathrm{node}(p),\mathrm{idx}(p)]
+           \leftarrow \arg\max_c \mathit{logits}[p,c]$
+  \EndFor
+  \State \textsc{EmitProgress}()
+\EndFor
+\State \Return $\mathit{pred}$
+\end{algorithmic}
+\end{algorithm}
+
+\subsubsection{Cost.}
+Peak RAM is bounded by one tile ($N_{\max}$ raw points before
+downsampling, tens of MB after), independent of both the query radius and
+the total cloud size; total work scales with the number of tiles, which is
+$O((r/s)^3)$ for a query of radius $r$, again independent of total cloud
+size $N$ except through the $O(\log N)$ octree descent used by the
+candidate prefilter.
+
+\subsubsection{Comparison.}
+Table~\ref{tab:seg} summarises five representative segmentation approaches.
+PointNet~\cite{qi2017}, PointNet++~\cite{qi2017b}, and the original KPConv
+evaluation~\cite{thomas2019} achieve high accuracy but assume the target
+scene is already resident in RAM (or read from a flat per-scene file);
+KPConv's own large-scene protocol already tiles the input into spheres and
+merges votes, but that tiling happens over an in-memory scene rather than
+an out-of-core octree.  RandLA-Net~\cite{hu2020randlanet} instead achieves
+large-scene efficiency through random sub-sampling rather than spatial
+tiling, avoiding boundary bookkeeping altogether, but its architecture is
+tied to that sampling strategy and is not a drop-in replacement for an
+existing KPConv checkpoint.  \texttt{KPConvClassifier} does not propose a
+new network: its contribution is extending the sphere-sampling protocol
+KPConv already uses at evaluation time with an out-of-core candidate
+prefilter and a per-tile RAM cap, so that a \emph{pretrained} checkpoint can
+be queried interactively against a cloud far larger than fits in memory,
+using only CPU inference via ONNX Runtime~\cite{onnxruntime}---no GPU is
+required.  Potree and the other surveyed rendering systems provide no
+inference capability whatsoever: any semantic segmentation of a
+Potree-hosted dataset must be computed offline and baked into per-point
+classification codes before the octree is built, after which the viewer
+only displays a static, unchangeable label.  To our knowledge OocViewer is
+the only system among those surveyed that offers point-and-click,
+out-of-core deep-learning inference at view time.
+
+\begin{table*}[t]
+\centering
+\caption{Semantic segmentation approaches compared on four properties.
+  \emph{Preprocessing-free}: usable without an offline pass over the whole
+  dataset.  \emph{Bounded tile RAM}: peak memory is independent of query or
+  scene size.  \emph{Out-of-core}: operates without the full cloud resident
+  in RAM.  \emph{CPU-only}: runs without a compute-capable GPU.}
+\label{tab:seg}
+\renewcommand{\arraystretch}{1.2}
+\setlength{\tabcolsep}{5pt}
+\small
+\begin{tabular}{lcccc}
+\toprule
+\textbf{Method}
+  & \textbf{Preproc.-free}
+  & \textbf{Bounded tile RAM}
+  & \textbf{Out-of-core}
+  & \textbf{CPU-only} \\
+\midrule
+PointNet~\cite{qi2017}              & $\checkmark$ & $\times$     & $\times$ & $\times$ \\
+PointNet++~\cite{qi2017b}           & $\checkmark$ & $\times$     & $\times$ & $\times$ \\
+KPConv (scene-level)~\cite{thomas2019} & $\checkmark$ & $\sim$    & $\times$ & $\times$ \\
+RandLA-Net~\cite{hu2020randlanet}   & $\checkmark$ & $\times$     & $\times$ & $\times$ \\
+Potree-baked classification~\cite{schutz2016potree} & $\times$ & N/A & $\checkmark$ & $\checkmark$ \\
+\midrule
+\textbf{Ours} (tiled KPConv)         & $\checkmark$ & $\checkmark$ & $\checkmark$ & $\checkmark$ \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\subsubsection{Limitations.}
+The classifier is bound to whichever checkpoint is loaded (10 NPM3D classes
+by default); relabeling to a different taxonomy requires a differently
+trained ONNX export, not a configuration change.  Overlapping tiles are
+merged by last-writer-wins rather than averaged softmax voting, so a point
+covered by two tiles takes whichever tile's inference ran last instead of
+the more standard confidence-weighted fusion; this is simpler but can leave
+a visible seam at tile boundaries in adversarial cases.  Tiles are also
+processed sequentially within a single background task rather than across a
+thread pool, leaving the multi-tile parallelism available in principle
+unused.
+
+% ─────────────────────────────────────────────────────────────────────────────
 \section{Comparative Analysis}
 \label{sec:comparison}
 
@@ -964,6 +1495,8 @@ Ancestor fallback       & $\sim$   & $\sim$     & Yes           & N/A           
 Built-in streaming build & $\times$ & $\times$  & $\times$      & $\times$      & \textbf{Yes} \\
 Peak RAM ($M$~pts) & $\sim M$   & Tool-dep.     & Tool-dep.     & GPU VRAM      & $\mathbf{\approx 2M/64}$ \\
 OOC interactive selection & $\times$ & $\times$ & $\times$      & $\times$      & \textbf{Yes} \\
+Density/noise/label tools & $\times$ & $\times$ & $\times$     & $\times$      & \textbf{Yes} \\
+Built-in semantic segmentation & $\times$ & $\times$ & $\times$ & $\times$     & \textbf{Yes} \\
 GPU compute LOD   & $\times$    & $\times$      & $\times$      & \textbf{Yes}  & $\times$     \\
 No preprocessing  & $\times$    & $\times$      & $\times$      & \textbf{Yes}  & $\times$     \\
 Single draw call  & $\times$    & $\sim$        & $\times$      & Yes           & \textbf{Yes} \\
@@ -995,13 +1528,26 @@ is 2--5$\times$ higher than explicit file I/O for sub-megabyte reads.
 
 \paragraph{Dual-mode interactivity.}
 The explicit still/interact LOD switch is absent from all surveyed systems.
-The 8$\times$ SSE multiplier and $10\times$ point-budget reduction during
-drag deliver consistent camera control without asynchronous complexity.
+The current $8\times$ SSE multiplier and $10\times$ point-budget reduction
+during drag---hand-tuned defaults rather than derived optima---already
+deliver consistent camera control without asynchronous complexity, and the
+same mechanism would support per-user retuning if a given GPU/dataset
+combination warranted different ratios.
 
 \paragraph{Bounded-RAM streaming build.}
 The streaming builder is self-contained; no external pipeline tool
 (e.g., PDAL, Entwine) is required.  Peak working RAM is bounded independently
 of total cloud size, enabling preprocessing on machines with limited memory.
+
+\paragraph{Openly specified out-of-core desktop architecture.}
+Table~\ref{tab:desktop} shows that no other non-web system combines a
+published algorithm, genuine single-workstation out-of-core operation, and a
+stated coverage/budget guarantee.  Open-source desktop viewers
+(CloudCompare~\cite{cloudcompare}, displaz~\cite{displaz}) disclose their
+code but remain bounded by RAM; proprietary survey suites
+(Section~\ref{sec:sota-desktop}) claim to scale to large scans but disclose
+neither their data structure nor any traversal guarantee, making their
+claims functional rather than independently verifiable.
 
 \paragraph{Out-of-core interactive selection.}
 No surveyed rendering system provides selection tools that query the full
@@ -1031,12 +1577,36 @@ only for the $S \leq N$ accepted nodes.
 The trade-off is the inability to detect multiple co-planar patches in a
 single pass; each user click seeds an independent, incremental query.
 
+\paragraph{Attribute analysis without full-cloud residency.}
+Table~\ref{tab:attrs} shows that PCL's SOR/ROR filters and CloudCompare's
+density and scalar-field tools all require the complete cloud in RAM before
+they can report anything.  OocViewer's density estimator
+(Section~\ref{sec:density}) reports a value for every node from metadata
+alone, its noise detector (Section~\ref{sec:noise}) discards whole sparse
+leaves before any point data is read, and its point-labeling store
+(Section~\ref{sec:pointmask}) persists results at a cost proportional to the
+labeled fraction rather than the dataset size---none of which is possible
+in a system that mandates full in-RAM residency as a precondition.
+
+\paragraph{Interactive out-of-core semantic segmentation.}
+Table~\ref{tab:seg} shows that every other surveyed segmentation route
+either assumes the target scene is fully resident in RAM (PointNet,
+PointNet++, KPConv's own scene-level evaluation, RandLA-Net) or, in
+Potree's case, requires an offline classification pass baked into the
+tileset before the viewer ever sees the data.  OocViewer's tiled KPConv
+pipeline (Section~\ref{sec:kpconv}) is, to our knowledge, the only
+combination of out-of-core access, bounded per-tile RAM, and CPU-only
+interactive inference among the surveyed systems.
+
 \subsection{Limitations}
 
 \paragraph{CPU-side LOD.}
 The greedy SSE traversal runs on the main thread and becomes a bottleneck for
 trees with $>\!100\,000$ nodes.  Sch\"utz et al.~\cite{schutz2020billion}
-demonstrate GPU compute traversal rates inaccessible to CPU implementations.
+sidestep node traversal altogether by discarding the acceleration structure
+in favour of a flat, shuffled point buffer, at the cost of the persistent,
+query-able octree that OocViewer's selection tools
+(Sections~\ref{sec:tools}--\ref{sec:kpconv}) depend on.
 
 \paragraph{Stride-based subsampling.}
 Internal node samples are selected by uniform stride in insertion order.
@@ -1064,6 +1634,18 @@ curved surfaces may not be fully recovered.
 The rolling-plane extension discussed in Section~\ref{sec:tools} addresses
 this at moderate computational cost.
 
+\paragraph{Node-level attribute granularity.}
+The noise/blob detector of Section~\ref{sec:noise} classifies an entire node
+at once; a node that straddles a genuine surface and an embedded blob is
+labeled as a single unit, unlike per-point statistical filters such as
+PCL's SOR/ROR.
+
+\paragraph{Fixed segmentation taxonomy and tile fusion.}
+\texttt{KPConvClassifier} (Section~\ref{sec:kpconv}) is bound to its loaded
+checkpoint's 10-class NPM3D taxonomy, and merges overlapping tiles by
+last-writer-wins rather than confidence-weighted vote fusion, trading
+seam-free accuracy at tile boundaries for implementation simplicity.
+
 % ─────────────────────────────────────────────────────────────────────────────
 \section{Conclusion}
 \label{sec:conclusion}
@@ -1079,6 +1661,14 @@ cloud size.
 Of these, the connected planar surface extractor is, to our knowledge, the
 first method to combine connectivity enforcement, out-of-core data access,
 and sub-second interactive latency at 500\,M-point scale.
+Two further capabilities extend this out-of-core philosophy from geometry to
+attributes and semantics: a density/noise/labeling toolkit
+(Section~\ref{sec:attributes}) that reports on the entire cloud from
+metadata alone and persists labels at a cost proportional to what is
+labeled, and a tiled out-of-core inference pipeline
+(Section~\ref{sec:kpconv}) that queries a pretrained KPConv model against a
+region of arbitrary size on CPU alone, bounding peak RAM to a single tile
+regardless of query or dataset size.
 
 OocViewer is well-suited for local workstation workflows---survey engineering,
 cultural heritage digitisation, geotechnical inspection---where data ownership,
@@ -1092,6 +1682,11 @@ platforms.
 % ─────────────────────────────────────────────────────────────────────────────
 \bibliographystyle{plain}
 \begin{thebibliography}{99}
+
+\bibitem{asprslas2019}
+American Society for Photogrammetry and Remote Sensing (ASPRS).
+\newblock {LAS} Specification, Version 1.4 -- R15.
+\newblock \emph{ASPRS}, 2019.
 
 \bibitem{axelsson2000ground}
 P.~Axelsson.
@@ -1124,6 +1719,16 @@ P.~Cozzi, S.~Lilley, and G.~Canzler.
 \newblock {3D Tiles}: Streaming massive heterogeneous 3D geospatial datasets.
 \newblock \emph{OGC Community Standard, version 1.0}, 2019.
 
+\bibitem{cyclone3dr}
+Leica Geosystems (Hexagon).
+\newblock {Leica Cyclone 3DR}: point cloud and reality-capture software.
+\newblock \url{https://leica-geosystems.com/en-us/products/laser-scanners/software/leica-cyclone/leica-cyclone-3dr}, 2024.
+
+\bibitem{displaz}
+c42f (GitHub).
+\newblock {displaz}: a hackable lidar viewer.
+\newblock \url{https://github.com/c42f/displaz}, 2015.
+
 \bibitem{eldar1997farthest}
 Y.~Eldar, M.~Lindenbaum, M.~Porat, and Y.~Y. Zeevi.
 \newblock The farthest point strategy for progressive image sampling.
@@ -1135,6 +1740,11 @@ C.~Gadomski et al.
   clouds.
 \newblock \url{https://entwine.io/}, 2019.
 
+\bibitem{faroscene}
+FARO Technologies, Inc.
+\newblock {FARO SCENE}: 3D point cloud registration and processing software.
+\newblock \url{https://www.faro.com/en/Products/Software/SCENE-Software}, 2024.
+
 \bibitem{fischler1981}
 M.~A. Fischler and R.~C. Bolles.
 \newblock Random sample consensus: A paradigm for model fitting with
@@ -1145,6 +1755,17 @@ M.~A. Fischler and R.~C. Bolles.
 G.~H. Golub and C.~F. Van~Loan.
 \newblock \emph{Matrix Computations}, 4th ed.
 \newblock Johns Hopkins University Press, 2013.
+
+\bibitem{hu2020randlanet}
+Q.~Hu, B.~Yang, L.~Xie, S.~Rosa, Y.~Guo, Z.~Wang, N.~Trigoni, and A.~Markham.
+\newblock {RandLA-Net}: Efficient semantic segmentation of large-scale point
+  clouds.
+\newblock In \emph{Proc. CVPR}, 2020.
+
+\bibitem{lidar360}
+GreenValley International.
+\newblock {LiDAR360}: point cloud and imagery post-processing platform.
+\newblock \url{https://www.greenvalleyintl.com/LiDAR360}, 2013.
 
 \bibitem{lebeda2012}
 K.~Lebeda, J.~Matas, and O.~Chum.
@@ -1161,6 +1782,12 @@ C.~R. Qi, H.~Su, K.~Mo, and L.~J. Guibas.
 \newblock {PointNet}: Deep learning on point sets for 3D classification and
   segmentation.
 \newblock In \emph{Proc. CVPR}, 2017.
+
+\bibitem{onnxruntime}
+Microsoft.
+\newblock {ONNX Runtime}: cross-platform, high-performance ML inferencing and
+  training accelerator.
+\newblock \url{https://onnxruntime.ai}, 2018.
 
 \bibitem{papon2013}
 J.~Papon, A.~Abramov, M.~Schoeler, and F.~W\"org\"otter.
@@ -1179,6 +1806,11 @@ R.~Raguram, O.~Chum, M.~Pollefeys, J.~Matas, and J.-M. Frahm.
 \newblock \emph{IEEE Trans. Pattern Anal. Mach. Intell.}, 35(8):2022--2038,
   2013.
 
+\bibitem{realworks}
+Trimble Inc.
+\newblock {Trimble RealWorks}: 3D point cloud processing software.
+\newblock \url{https://geospatial.trimble.com/en/products/software/trimble-realworks}, 2024.
+
 \bibitem{roussopoulos1995}
 N.~Roussopoulos, S.~Kelley, and F.~Vincent.
 \newblock Nearest neighbor queries.
@@ -1188,6 +1820,12 @@ N.~Roussopoulos, S.~Kelley, and F.~Vincent.
 R.~B. Rusu and S.~Cousins.
 \newblock 3D is here: Point Cloud Library ({PCL}).
 \newblock In \emph{Proc. ICRA}, 2011.
+
+\bibitem{rusu2008}
+R.~B. Rusu, Z.~C. Marton, N.~Blodow, M.~Dolha, and M.~Beetz.
+\newblock Towards {3D} point cloud based object maps for household
+  environments.
+\newblock \emph{Robotics and Autonomous Systems}, 56(11):927--941, 2008.
 
 \bibitem{rusinkiewicz2000qsplat}
 S.~Rusinkiewicz and M.~Levoy.
@@ -1205,10 +1843,11 @@ M.~Sch\"utz.
 \newblock Master's thesis, Vienna University of Technology, 2016.
 
 \bibitem{schutz2020billion}
-M.~Sch\"utz, S.~Kerbl, and M.~Wimmer.
-\newblock Rendering large point clouds in the browser without preprocessing.
-\newblock \emph{IEEE Trans. Vis. Comput. Graph.}, 28(9):3177--3194, 2022.
-\newblock (Presented at IEEE VIS 2021.)
+M.~Sch\"utz, G.~Mandlburger, J.~Otepka, and M.~Wimmer.
+\newblock Progressive real-time rendering of one billion points without
+  hierarchical acceleration structures.
+\newblock \emph{Comput. Graph. Forum}, 39(2):51--64, 2020.
+\newblock (Presented at Eurographics 2020.)
 
 \bibitem{shimrat1962}
 M.~Shimrat.

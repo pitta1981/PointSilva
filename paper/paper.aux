@@ -6,33 +6,31 @@
 \citation{schutz2016potree}
 \citation{3dtiles2019}
 \citation{ept2019}
+\citation{cloudcompare}
+\citation{displaz}
+\citation{lidar360}
+\citation{faroscene}
+\citation{cyclone3dr}
+\citation{realworks}
 \citation{schutz2020billion}
 \citation{axelsson2000ground}
-\citation{bentley1975multidimensional}
-\citation{schutz2016potree}
 \@writefile{toc}{\contentsline {section}{\numberline {1}Introduction}{1}{section.1}\protected@file@percent }
 \newlabel{sec:intro}{{1}{1}{Introduction}{section.1}{}}
-\@writefile{toc}{\contentsline {section}{\numberline {2}State of the Art}{1}{section.2}\protected@file@percent }
-\newlabel{sec:sota}{{2}{1}{State of the Art}{section.2}{}}
-\@writefile{toc}{\contentsline {subsection}{\numberline {2.1}Spatial Data Structures}{1}{subsection.2.1}\protected@file@percent }
-\@writefile{toc}{\contentsline {subsubsection}{\numberline {2.1.1}Regular grids and quadtrees}{1}{subsubsection.2.1.1}\protected@file@percent }
-\@writefile{toc}{\contentsline {subsubsection}{\numberline {2.1.2}Kd-trees}{1}{subsubsection.2.1.2}\protected@file@percent }
-\@writefile{toc}{\contentsline {subsubsection}{\numberline {2.1.3}Octrees}{1}{subsubsection.2.1.3}\protected@file@percent }
+\citation{bentley1975multidimensional}
+\citation{schutz2016potree}
 \citation{luebke2003level}
 \citation{schutz2016potree}
-\citation{schutz2020billion}
 \citation{ept2019}
 \citation{3dtiles2019}
 \citation{wimmer2006instant}
 \citation{rusinkiewicz2000qsplat}
 \citation{schutz2020billion}
-\citation{fischler1981}
-\citation{schnabel2007}
-\citation{borrmann2011}
-\citation{besl1988,vo2015}
-\citation{vo2015}
-\citation{rusu2011}
-\citation{papon2013}
+\@writefile{toc}{\contentsline {section}{\numberline {2}State of the Art}{2}{section.2}\protected@file@percent }
+\newlabel{sec:sota}{{2}{2}{State of the Art}{section.2}{}}
+\@writefile{toc}{\contentsline {subsection}{\numberline {2.1}Spatial Data Structures}{2}{subsection.2.1}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsubsection}{\numberline {2.1.1}Regular grids and quadtrees}{2}{subsubsection.2.1.1}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsubsection}{\numberline {2.1.2}Kd-trees}{2}{subsubsection.2.1.2}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsubsection}{\numberline {2.1.3}Octrees}{2}{subsubsection.2.1.3}\protected@file@percent }
 \@writefile{toc}{\contentsline {subsection}{\numberline {2.2}Level-of-Detail Algorithms}{2}{subsection.2.2}\protected@file@percent }
 \@writefile{toc}{\contentsline {subsubsection}{\numberline {2.2.1}Distance-based LOD}{2}{subsubsection.2.2.1}\protected@file@percent }
 \@writefile{toc}{\contentsline {subsubsection}{\numberline {2.2.2}Screen-space error}{2}{subsubsection.2.2.2}\protected@file@percent }
@@ -43,47 +41,69 @@
 \@writefile{toc}{\contentsline {subsubsection}{\numberline {2.3.3}OGC 3D Tiles}{2}{subsubsection.2.3.3}\protected@file@percent }
 \@writefile{toc}{\contentsline {subsubsection}{\numberline {2.3.4}Instant Points}{2}{subsubsection.2.3.4}\protected@file@percent }
 \@writefile{toc}{\contentsline {subsubsection}{\numberline {2.3.5}QSplat}{2}{subsubsection.2.3.5}\protected@file@percent }
-\@writefile{toc}{\contentsline {subsubsection}{\numberline {2.3.6}GPU-compute LOD}{2}{subsubsection.2.3.6}\protected@file@percent }
-\@writefile{toc}{\contentsline {subsection}{\numberline {2.4}Plane and Surface Extraction}{2}{subsection.2.4}\protected@file@percent }
-\newlabel{sec:sota-plane}{{2.4}{2}{Plane and Surface Extraction}{subsection.2.4}{}}
-\@writefile{toc}{\contentsline {subsubsection}{\numberline {2.4.1}Global fitting: RANSAC and the Hough transform}{2}{subsubsection.2.4.1}\protected@file@percent }
-\@writefile{toc}{\contentsline {subsubsection}{\numberline {2.4.2}Region growing}{2}{subsubsection.2.4.2}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsubsection}{\numberline {2.3.6}Structure-free progressive rendering}{2}{subsubsection.2.3.6}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsection}{\numberline {2.4}Non-Web (Desktop) Systems}{2}{subsection.2.4}\protected@file@percent }
+\newlabel{sec:sota-desktop}{{2.4}{2}{Non-Web (Desktop) Systems}{subsection.2.4}{}}
+\citation{cloudcompare}
+\citation{displaz}
+\citation{faroscene}
+\citation{cyclone3dr}
+\citation{realworks}
+\citation{lidar360}
+\citation{cloudcompare}
+\citation{displaz}
+\citation{faroscene}
+\citation{cyclone3dr}
+\citation{realworks}
+\citation{lidar360}
+\citation{fischler1981}
+\citation{schnabel2007}
+\citation{borrmann2011}
+\@writefile{toc}{\contentsline {subsubsection}{\numberline {2.4.1}CloudCompare}{3}{subsubsection.2.4.1}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsubsection}{\numberline {2.4.2}displaz}{3}{subsubsection.2.4.2}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsubsection}{\numberline {2.4.3}Proprietary registration and processing suites}{3}{subsubsection.2.4.3}\protected@file@percent }
+\@writefile{lot}{\contentsline {table}{\numberline {1}{\ignorespaces Non-web desktop systems compared on three properties. \emph  {Published algorithm}: data structure and traversal logic are publicly documented, not just marketing claims. \emph  {Genuinely OOC}: peak working memory is independent of total dataset size on a single workstation (as opposed to RAM-resident or cluster-distributed). \emph  {Coverage/budget proof}: a stated, checkable guarantee analogous to Section~\ref {sec:lod}'s invariants.}}{3}{table.caption.1}\protected@file@percent }
+\providecommand*\caption@xref[2]{\@setref\relax\@undefined{#1}}
+\newlabel{tab:desktop}{{1}{3}{Non-web desktop systems compared on three properties. \emph {Published algorithm}: data structure and traversal logic are publicly documented, not just marketing claims. \emph {Genuinely OOC}: peak working memory is independent of total dataset size on a single workstation (as opposed to RAM-resident or cluster-distributed). \emph {Coverage/budget proof}: a stated, checkable guarantee analogous to Section~\ref {sec:lod}'s invariants}{table.caption.1}{}}
+\@writefile{toc}{\contentsline {subsubsection}{\numberline {2.4.4}Distributed/cluster processing platforms}{3}{subsubsection.2.4.4}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsubsection}{\numberline {2.4.5}Synthesis}{3}{subsubsection.2.4.5}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsection}{\numberline {2.5}Plane and Surface Extraction}{3}{subsection.2.5}\protected@file@percent }
+\newlabel{sec:sota-plane}{{2.5}{3}{Plane and Surface Extraction}{subsection.2.5}{}}
+\@writefile{toc}{\contentsline {subsubsection}{\numberline {2.5.1}Global fitting: RANSAC and the Hough transform}{3}{subsubsection.2.5.1}\protected@file@percent }
+\citation{besl1988,vo2015}
+\citation{vo2015}
+\citation{rusu2011}
+\citation{papon2013}
 \citation{qi2017}
 \citation{thomas2019}
-\@writefile{toc}{\contentsline {subsubsection}{\numberline {2.4.3}Supervoxel over-segmentation}{3}{subsubsection.2.4.3}\protected@file@percent }
-\@writefile{toc}{\contentsline {subsubsection}{\numberline {2.4.4}Learning-based segmentation}{3}{subsubsection.2.4.4}\protected@file@percent }
-\@writefile{toc}{\contentsline {section}{\numberline {3}The \textsc  {ooc1} File Format}{3}{section.3}\protected@file@percent }
-\newlabel{sec:format}{{3}{3}{The \textsc {ooc1} File Format}{section.3}{}}
-\@writefile{lot}{\contentsline {table}{\numberline {1}{\ignorespaces \texttt  {NodeDesc} memory layout (80~bytes per record). All fields needed for LOD traversal and BFS surface selection are in this in-memory array; point data is never loaded for graph-level tests.}}{3}{table.caption.1}\protected@file@percent }
-\providecommand*\caption@xref[2]{\@setref\relax\@undefined{#1}}
-\newlabel{tab:nodedesc}{{1}{3}{\texttt {NodeDesc} memory layout (80~bytes per record). All fields needed for LOD traversal and BFS surface selection are in this in-memory array; point data is never loaded for graph-level tests}{table.caption.1}{}}
-\@writefile{toc}{\contentsline {section}{\numberline {4}Build Pipeline}{3}{section.4}\protected@file@percent }
-\newlabel{sec:build}{{4}{3}{Build Pipeline}{section.4}{}}
-\@writefile{toc}{\contentsline {subsection}{\numberline {4.1}In-Memory Build}{3}{subsection.4.1}\protected@file@percent }
-\@writefile{toc}{\contentsline {subsection}{\numberline {4.2}Streaming Build}{3}{subsection.4.2}\protected@file@percent }
-\@writefile{toc}{\contentsline {section}{\numberline {5}LOD Selection and Rendering}{4}{section.5}\protected@file@percent }
-\newlabel{sec:lod}{{5}{4}{LOD Selection and Rendering}{section.5}{}}
-\@writefile{toc}{\contentsline {subsection}{\numberline {5.1}Screen-Space Error Metric}{4}{subsection.5.1}\protected@file@percent }
-\@writefile{toc}{\contentsline {subsection}{\numberline {5.2}Greedy Max-Heap Selection}{4}{subsection.5.2}\protected@file@percent }
-\@writefile{toc}{\contentsline {subsection}{\numberline {5.3}Dual-Mode LOD}{4}{subsection.5.3}\protected@file@percent }
-\@writefile{toc}{\contentsline {subsection}{\numberline {5.4}Progressive Refinement with Ancestor Fallback}{4}{subsection.5.4}\protected@file@percent }
-\@writefile{toc}{\contentsline {subsection}{\numberline {5.5}Single-Actor Rendering}{4}{subsection.5.5}\protected@file@percent }
-\@writefile{toc}{\contentsline {section}{\numberline {6}Interactive Out-of-Core Selection}{4}{section.6}\protected@file@percent }
-\newlabel{sec:tools}{{6}{4}{Interactive Out-of-Core Selection}{section.6}{}}
+\@writefile{toc}{\contentsline {subsubsection}{\numberline {2.5.2}Region growing}{4}{subsubsection.2.5.2}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsubsection}{\numberline {2.5.3}Supervoxel over-segmentation}{4}{subsubsection.2.5.3}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsubsection}{\numberline {2.5.4}Learning-based segmentation}{4}{subsubsection.2.5.4}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {3}Build Pipeline}{4}{section.3}\protected@file@percent }
+\newlabel{sec:build}{{3}{4}{Build Pipeline}{section.3}{}}
+\@writefile{toc}{\contentsline {subsection}{\numberline {3.1}In-Memory Build}{4}{subsection.3.1}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsection}{\numberline {3.2}Streaming Build}{4}{subsection.3.2}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {4}The \textsc  {ooc1} File Format}{4}{section.4}\protected@file@percent }
+\newlabel{sec:format}{{4}{4}{The \textsc {ooc1} File Format}{section.4}{}}
+\@writefile{lot}{\contentsline {table}{\numberline {2}{\ignorespaces \texttt  {NodeDesc} memory layout (80~bytes per record). All fields needed for LOD traversal and BFS surface selection are in this in-memory array; point data is never loaded for graph-level tests.}}{5}{table.caption.2}\protected@file@percent }
+\newlabel{tab:nodedesc}{{2}{5}{\texttt {NodeDesc} memory layout (80~bytes per record). All fields needed for LOD traversal and BFS surface selection are in this in-memory array; point data is never loaded for graph-level tests}{table.caption.2}{}}
+\@writefile{toc}{\contentsline {section}{\numberline {5}LOD Selection and Rendering}{5}{section.5}\protected@file@percent }
+\newlabel{sec:lod}{{5}{5}{LOD Selection and Rendering}{section.5}{}}
+\@writefile{toc}{\contentsline {subsection}{\numberline {5.1}Screen-Space Error Metric}{5}{subsection.5.1}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsection}{\numberline {5.2}Greedy Max-Heap Selection}{5}{subsection.5.2}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsection}{\numberline {5.3}Dual-Mode LOD}{5}{subsection.5.3}\protected@file@percent }
 \citation{shimrat1962}
+\@writefile{toc}{\contentsline {subsection}{\numberline {5.4}Progressive Refinement with Ancestor Fallback}{6}{subsection.5.4}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsection}{\numberline {5.5}Single-Actor Rendering}{6}{subsection.5.5}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {6}Interactive Out-of-Core Selection}{6}{section.6}\protected@file@percent }
+\newlabel{sec:tools}{{6}{6}{Interactive Out-of-Core Selection}{section.6}{}}
+\@writefile{toc}{\contentsline {subsection}{\numberline {6.1}Out-of-Core Lasso Selection}{6}{subsection.6.1}\protected@file@percent }
+\newlabel{sec:lasso}{{6.1}{6}{Out-of-Core Lasso Selection}{subsection.6.1}{}}
+\@writefile{toc}{\contentsline {subsection}{\numberline {6.2}Connected Planar Surface Selection}{6}{subsection.6.2}\protected@file@percent }
+\newlabel{sec:plane}{{6.2}{6}{Connected Planar Surface Selection}{subsection.6.2}{}}
+\@writefile{toc}{\contentsline {subsubsection}{\numberline {6.2.1}Phase 1: seed node identification.}{6}{subsubsection.6.2.1}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsubsection}{\numberline {6.2.2}Phase 2: robust plane estimation.}{6}{subsubsection.6.2.2}\protected@file@percent }
 \citation{golub2013}
-\@writefile{toc}{\contentsline {subsection}{\numberline {6.1}Out-of-Core Lasso Selection}{5}{subsection.6.1}\protected@file@percent }
-\newlabel{sec:lasso}{{6.1}{5}{Out-of-Core Lasso Selection}{subsection.6.1}{}}
-\@writefile{toc}{\contentsline {subsection}{\numberline {6.2}Connected Planar Surface Selection}{5}{subsection.6.2}\protected@file@percent }
-\newlabel{sec:plane}{{6.2}{5}{Connected Planar Surface Selection}{subsection.6.2}{}}
-\@writefile{toc}{\contentsline {subsubsection}{\numberline {6.2.1}Phase 1: seed node identification.}{5}{subsubsection.6.2.1}\protected@file@percent }
-\@writefile{toc}{\contentsline {subsubsection}{\numberline {6.2.2}Phase 2: robust plane estimation.}{5}{subsubsection.6.2.2}\protected@file@percent }
-\@writefile{toc}{\contentsline {paragraph}{RANSAC.}{5}{subsubsection.6.2.2}\protected@file@percent }
-\newlabel{eq:ransac-k}{{1}{5}{RANSAC}{equation.1}{}}
-\@writefile{toc}{\contentsline {paragraph}{PCA refinement.}{5}{equation.1}\protected@file@percent }
-\newlabel{eq:cov}{{2}{5}{PCA refinement}{equation.2}{}}
-\newlabel{eq:residual}{{3}{5}{PCA refinement}{equation.3}{}}
-\@writefile{toc}{\contentsline {subsubsection}{\numberline {6.2.3}Phase 3: BFS region growing.}{5}{subsubsection.6.2.3}\protected@file@percent }
 \citation{fischler1981}
 \citation{lebeda2012}
 \citation{raguram2013}
@@ -95,6 +115,20 @@
 \citation{qi2017b}
 \citation{thomas2019}
 \citation{cloudcompare}
+\@writefile{toc}{\contentsline {paragraph}{RANSAC.}{7}{subsubsection.6.2.2}\protected@file@percent }
+\newlabel{eq:ransac-k}{{1}{7}{RANSAC}{equation.1}{}}
+\@writefile{toc}{\contentsline {paragraph}{PCA refinement.}{7}{equation.1}\protected@file@percent }
+\newlabel{eq:cov}{{2}{7}{PCA refinement}{equation.2}{}}
+\newlabel{eq:residual}{{3}{7}{PCA refinement}{equation.3}{}}
+\@writefile{toc}{\contentsline {subsubsection}{\numberline {6.2.3}Phase 3: BFS region growing.}{7}{subsubsection.6.2.3}\protected@file@percent }
+\newlabel{eq:gap}{{4}{7}{Phase 3: BFS region growing}{equation.4}{}}
+\@writefile{toc}{\contentsline {paragraph}{AABB--plane fast rejection.}{7}{equation.4}\protected@file@percent }
+\newlabel{eq:dmin}{{5}{7}{AABB--plane fast rejection}{equation.5}{}}
+\@writefile{toc}{\contentsline {paragraph}{Inlier-ratio test.}{7}{equation.5}\protected@file@percent }
+\newlabel{eq:inlier}{{6}{7}{Inlier-ratio test}{equation.6}{}}
+\@writefile{toc}{\contentsline {subsubsection}{\numberline {6.2.4}Complexity.}{7}{subsubsection.6.2.4}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsubsection}{\numberline {6.2.5}Related work.}{7}{subsubsection.6.2.5}\protected@file@percent }
+\newlabel{sec:plane-related}{{6.2.5}{7}{Related work}{subsubsection.6.2.5}{}}
 \citation{fischler1981}
 \citation{borrmann2011}
 \citation{schnabel2007}
@@ -102,82 +136,140 @@
 \citation{papon2013}
 \citation{rusu2011}
 \citation{cloudcompare}
-\newlabel{eq:gap}{{4}{6}{Phase 3: BFS region growing}{equation.4}{}}
-\@writefile{toc}{\contentsline {paragraph}{AABB--plane fast rejection.}{6}{equation.4}\protected@file@percent }
-\newlabel{eq:dmin}{{5}{6}{AABB--plane fast rejection}{equation.5}{}}
-\@writefile{toc}{\contentsline {paragraph}{Inlier-ratio test.}{6}{equation.5}\protected@file@percent }
-\newlabel{eq:inlier}{{6}{6}{Inlier-ratio test}{equation.6}{}}
-\@writefile{toc}{\contentsline {subsubsection}{\numberline {6.2.4}Complexity.}{6}{subsubsection.6.2.4}\protected@file@percent }
-\@writefile{toc}{\contentsline {subsubsection}{\numberline {6.2.5}Related work.}{6}{subsubsection.6.2.5}\protected@file@percent }
-\newlabel{sec:plane-related}{{6.2.5}{6}{Related work}{subsubsection.6.2.5}{}}
-\@writefile{loa}{\contentsline {algorithm}{\numberline {1}{\ignorespaces Connected planar surface selection}}{6}{algorithm.1}\protected@file@percent }
-\newlabel{alg:plane}{{1}{6}{Connected planar surface selection}{algorithm.1}{}}
-\@writefile{toc}{\contentsline {subsubsection}{\numberline {6.2.6}Discussion.}{6}{subsubsection.6.2.6}\protected@file@percent }
-\@writefile{toc}{\contentsline {paragraph}{Plane model vs.\ curved surfaces.}{6}{subsubsection.6.2.6}\protected@file@percent }
-\@writefile{toc}{\contentsline {paragraph}{Connectivity gap $\delta $.}{6}{subsubsection.6.2.6}\protected@file@percent }
 \citation{roussopoulos1995}
-\@writefile{lot}{\contentsline {table}{\numberline {2}{\ignorespaces Plane and surface extraction methods compared on five properties. $\text  {$\mathsurround \z@ \mathchar "458$}$~=~yes, $\times $~=~no, $\sim $~=~partial. \emph  {Connected}: enforces spatial connectivity from a seed. \emph  {Outlier robust}: tolerates non-planar noise without pre-filtering. \emph  {Multi-plane}: detects multiple surfaces in one pass. \emph  {OOC}: operates on out-of-core data without loading the full cloud. \emph  {Interactive}: responds at sub-second latency to a user click.}}{7}{table.caption.2}\protected@file@percent }
-\newlabel{tab:plane}{{2}{7}{Plane and surface extraction methods compared on five properties. $\checkmark $~=~yes, $\times $~=~no, $\sim $~=~partial. \emph {Connected}: enforces spatial connectivity from a seed. \emph {Outlier robust}: tolerates non-planar noise without pre-filtering. \emph {Multi-plane}: detects multiple surfaces in one pass. \emph {OOC}: operates on out-of-core data without loading the full cloud. \emph {Interactive}: responds at sub-second latency to a user click}{table.caption.2}{}}
-\@writefile{toc}{\contentsline {subsection}{\numberline {6.3}Out-of-Core K-Nearest-Neighbour and Radius Queries}{7}{subsection.6.3}\protected@file@percent }
-\newlabel{sec:neighbors}{{6.3}{7}{Out-of-Core K-Nearest-Neighbour and Radius Queries}{subsection.6.3}{}}
-\@writefile{toc}{\contentsline {subsubsection}{\numberline {6.3.1}Shared pruning primitive.}{7}{subsubsection.6.3.1}\protected@file@percent }
-\newlabel{eq:nndist}{{7}{7}{Shared pruning primitive}{equation.7}{}}
-\@writefile{toc}{\contentsline {subsubsection}{\numberline {6.3.2}Radius query.}{7}{subsubsection.6.3.2}\protected@file@percent }
-\@writefile{toc}{\contentsline {subsubsection}{\numberline {6.3.3}K-nearest-neighbour query.}{7}{subsubsection.6.3.3}\protected@file@percent }
-\@writefile{toc}{\contentsline {subsubsection}{\numberline {6.3.4}Coverage and cost.}{7}{subsubsection.6.3.4}\protected@file@percent }
+\@writefile{loa}{\contentsline {algorithm}{\numberline {1}{\ignorespaces Connected planar surface selection}}{8}{algorithm.1}\protected@file@percent }
+\newlabel{alg:plane}{{1}{8}{Connected planar surface selection}{algorithm.1}{}}
+\@writefile{toc}{\contentsline {subsubsection}{\numberline {6.2.6}Discussion.}{8}{subsubsection.6.2.6}\protected@file@percent }
+\@writefile{toc}{\contentsline {paragraph}{Plane model vs.\ curved surfaces.}{8}{subsubsection.6.2.6}\protected@file@percent }
+\@writefile{toc}{\contentsline {paragraph}{Connectivity gap $\delta $.}{8}{subsubsection.6.2.6}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsection}{\numberline {6.3}Out-of-Core K-Nearest-Neighbour and Radius Queries}{8}{subsection.6.3}\protected@file@percent }
+\newlabel{sec:neighbors}{{6.3}{8}{Out-of-Core K-Nearest-Neighbour and Radius Queries}{subsection.6.3}{}}
+\@writefile{toc}{\contentsline {subsubsection}{\numberline {6.3.1}Shared pruning primitive.}{8}{subsubsection.6.3.1}\protected@file@percent }
+\newlabel{eq:nndist}{{7}{8}{Shared pruning primitive}{equation.7}{}}
+\@writefile{toc}{\contentsline {subsubsection}{\numberline {6.3.2}Radius query.}{8}{subsubsection.6.3.2}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsubsection}{\numberline {6.3.3}K-nearest-neighbour query.}{8}{subsubsection.6.3.3}\protected@file@percent }
+\citation{cloudcompare}
+\citation{cloudcompare}
+\@writefile{lot}{\contentsline {table}{\numberline {3}{\ignorespaces Plane and surface extraction methods compared on five properties. $\text  {$\mathsurround \z@ \mathchar "458$}$~=~yes, $\times $~=~no, $\sim $~=~partial. \emph  {Connected}: enforces spatial connectivity from a seed. \emph  {Outlier robust}: tolerates non-planar noise without pre-filtering. \emph  {Multi-plane}: detects multiple surfaces in one pass. \emph  {OOC}: operates on out-of-core data without loading the full cloud. \emph  {Interactive}: responds at sub-second latency to a user click.}}{9}{table.caption.3}\protected@file@percent }
+\newlabel{tab:plane}{{3}{9}{Plane and surface extraction methods compared on five properties. $\checkmark $~=~yes, $\times $~=~no, $\sim $~=~partial. \emph {Connected}: enforces spatial connectivity from a seed. \emph {Outlier robust}: tolerates non-planar noise without pre-filtering. \emph {Multi-plane}: detects multiple surfaces in one pass. \emph {OOC}: operates on out-of-core data without loading the full cloud. \emph {Interactive}: responds at sub-second latency to a user click}{table.caption.3}{}}
+\@writefile{toc}{\contentsline {subsubsection}{\numberline {6.3.4}Coverage and cost.}{9}{subsubsection.6.3.4}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {7}Attribute Analysis: Density, Noise, and Persistent Labeling}{9}{section.7}\protected@file@percent }
+\newlabel{sec:attributes}{{7}{9}{Attribute Analysis: Density, Noise, and Persistent Labeling}{section.7}{}}
+\@writefile{toc}{\contentsline {subsection}{\numberline {7.1}Two-Level Density Estimation}{9}{subsection.7.1}\protected@file@percent }
+\newlabel{sec:density}{{7.1}{9}{Two-Level Density Estimation}{subsection.7.1}{}}
+\newlabel{eq:nodedensity}{{8}{9}{Two-Level Density Estimation}{equation.8}{}}
+\@writefile{toc}{\contentsline {paragraph}{Comparison.}{9}{equation.8}\protected@file@percent }
+\citation{golub2013}
+\citation{rusu2008}
+\citation{asprslas2019}
+\citation{rusu2008}
+\citation{rusu2008}
+\citation{cloudcompare}
+\citation{asprslas2019}
+\citation{thomas2019}
+\@writefile{toc}{\contentsline {subsection}{\numberline {7.2}Hierarchical Noise and Blob Detection}{10}{subsection.7.2}\protected@file@percent }
+\newlabel{sec:noise}{{7.2}{10}{Hierarchical Noise and Blob Detection}{subsection.7.2}{}}
+\newlabel{eq:sorthr}{{9}{10}{Hierarchical Noise and Blob Detection}{equation.9}{}}
+\newlabel{eq:blob}{{10}{10}{Hierarchical Noise and Blob Detection}{equation.10}{}}
+\@writefile{toc}{\contentsline {paragraph}{Comparison.}{10}{equation.10}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsection}{\numberline {7.3}Persistent Point Labeling}{10}{subsection.7.3}\protected@file@percent }
+\newlabel{sec:pointmask}{{7.3}{10}{Persistent Point Labeling}{subsection.7.3}{}}
+\@writefile{toc}{\contentsline {paragraph}{Comparison.}{10}{subsection.7.3}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {8}Out-of-Core Semantic Segmentation}{10}{section.8}\protected@file@percent }
+\newlabel{sec:kpconv}{{8}{10}{Out-of-Core Semantic Segmentation}{section.8}{}}
+\citation{thomas2019}
+\citation{onnxruntime}
+\@writefile{lot}{\contentsline {table}{\numberline {4}{\ignorespaces Density, noise-detection, and labeling tools compared on four properties. \emph  {Zero-I/O pass}: a coarse answer is available without loading point data. \emph  {Sparse storage}: memory scales with the affected fraction, not the whole cloud. \emph  {Persistent}: survives across sessions independently of the base geometry file. \emph  {Out-of-core}: does not require the full cloud resident in RAM.}}{11}{table.caption.4}\protected@file@percent }
+\newlabel{tab:attrs}{{4}{11}{Density, noise-detection, and labeling tools compared on four properties. \emph {Zero-I/O pass}: a coarse answer is available without loading point data. \emph {Sparse storage}: memory scales with the affected fraction, not the whole cloud. \emph {Persistent}: survives across sessions independently of the base geometry file. \emph {Out-of-core}: does not require the full cloud resident in RAM}{table.caption.4}{}}
+\@writefile{toc}{\contentsline {subsubsection}{\numberline {8.0.1}Candidate prefilter.}{11}{subsubsection.8.0.1}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsubsection}{\numberline {8.0.2}Tiled inference.}{11}{subsubsection.8.0.2}\protected@file@percent }
+\newlabel{eq:tilestride}{{11}{11}{Tiled inference}{equation.11}{}}
+\@writefile{loa}{\contentsline {algorithm}{\numberline {2}{\ignorespaces Out-of-core tiled semantic segmentation}}{11}{algorithm.2}\protected@file@percent }
+\newlabel{alg:kpconv}{{2}{11}{Out-of-core tiled semantic segmentation}{algorithm.2}{}}
+\citation{qi2017}
+\citation{qi2017b}
+\citation{thomas2019}
+\citation{hu2020randlanet}
+\citation{onnxruntime}
+\citation{qi2017}
+\citation{qi2017b}
+\citation{thomas2019}
+\citation{hu2020randlanet}
+\citation{schutz2016potree}
+\citation{cloudcompare}
+\citation{displaz}
 \citation{fischler1981}
 \citation{schnabel2007}
 \citation{cloudcompare}
 \citation{besl1988,vo2015,rusu2011}
 \citation{papon2013}
+\@writefile{toc}{\contentsline {subsubsection}{\numberline {8.0.3}Cost.}{12}{subsubsection.8.0.3}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsubsection}{\numberline {8.0.4}Comparison.}{12}{subsubsection.8.0.4}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsubsection}{\numberline {8.0.5}Limitations.}{12}{subsubsection.8.0.5}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {9}Comparative Analysis}{12}{section.9}\protected@file@percent }
+\newlabel{sec:comparison}{{9}{12}{Comparative Analysis}{section.9}{}}
+\@writefile{toc}{\contentsline {subsection}{\numberline {9.1}Where OocViewer Excels}{12}{subsection.9.1}\protected@file@percent }
+\@writefile{toc}{\contentsline {paragraph}{Spatial coverage guarantee.}{12}{subsection.9.1}\protected@file@percent }
+\@writefile{toc}{\contentsline {paragraph}{Budget precision.}{12}{subsection.9.1}\protected@file@percent }
+\@writefile{toc}{\contentsline {paragraph}{mmap I/O with zero syscall overhead.}{12}{subsection.9.1}\protected@file@percent }
+\@writefile{toc}{\contentsline {paragraph}{Dual-mode interactivity.}{12}{subsection.9.1}\protected@file@percent }
+\@writefile{toc}{\contentsline {paragraph}{Bounded-RAM streaming build.}{12}{subsection.9.1}\protected@file@percent }
+\@writefile{toc}{\contentsline {paragraph}{Openly specified out-of-core desktop architecture.}{12}{subsection.9.1}\protected@file@percent }
+\@writefile{toc}{\contentsline {paragraph}{Out-of-core interactive selection.}{12}{subsection.9.1}\protected@file@percent }
+\@writefile{toc}{\contentsline {paragraph}{Plane fitting: combining robustness, connectivity, and OOC access.}{12}{subsection.9.1}\protected@file@percent }
 \citation{schutz2020billion}
 \citation{eldar1997farthest}
-\@writefile{toc}{\contentsline {section}{\numberline {7}Comparative Analysis}{8}{section.7}\protected@file@percent }
-\newlabel{sec:comparison}{{7}{8}{Comparative Analysis}{section.7}{}}
-\@writefile{toc}{\contentsline {subsection}{\numberline {7.1}Where OocViewer Excels}{8}{subsection.7.1}\protected@file@percent }
-\@writefile{toc}{\contentsline {paragraph}{Spatial coverage guarantee.}{8}{subsection.7.1}\protected@file@percent }
-\@writefile{toc}{\contentsline {paragraph}{Budget precision.}{8}{subsection.7.1}\protected@file@percent }
-\@writefile{toc}{\contentsline {paragraph}{mmap I/O with zero syscall overhead.}{8}{subsection.7.1}\protected@file@percent }
-\@writefile{toc}{\contentsline {paragraph}{Dual-mode interactivity.}{8}{subsection.7.1}\protected@file@percent }
-\@writefile{toc}{\contentsline {paragraph}{Bounded-RAM streaming build.}{8}{subsection.7.1}\protected@file@percent }
-\@writefile{toc}{\contentsline {paragraph}{Out-of-core interactive selection.}{8}{subsection.7.1}\protected@file@percent }
-\@writefile{toc}{\contentsline {paragraph}{Plane fitting: combining robustness, connectivity, and OOC access.}{8}{subsection.7.1}\protected@file@percent }
-\@writefile{toc}{\contentsline {subsection}{\numberline {7.2}Limitations}{8}{subsection.7.2}\protected@file@percent }
-\@writefile{toc}{\contentsline {paragraph}{CPU-side LOD.}{8}{subsection.7.2}\protected@file@percent }
-\@writefile{toc}{\contentsline {paragraph}{Stride-based subsampling.}{8}{subsection.7.2}\protected@file@percent }
-\@writefile{toc}{\contentsline {paragraph}{No compression.}{8}{subsection.7.2}\protected@file@percent }
-\@writefile{toc}{\contentsline {paragraph}{Local storage only.}{8}{subsection.7.2}\protected@file@percent }
-\@writefile{toc}{\contentsline {paragraph}{No splatting.}{8}{subsection.7.2}\protected@file@percent }
-\@writefile{toc}{\contentsline {paragraph}{Rigid plane model.}{8}{subsection.7.2}\protected@file@percent }
+\@writefile{lot}{\contentsline {table}{\numberline {5}{\ignorespaces Semantic segmentation approaches compared on four properties. \emph  {Preprocessing-free}: usable without an offline pass over the whole dataset. \emph  {Bounded tile RAM}: peak memory is independent of query or scene size. \emph  {Out-of-core}: operates without the full cloud resident in RAM. \emph  {CPU-only}: runs without a compute-capable GPU.}}{13}{table.caption.5}\protected@file@percent }
+\newlabel{tab:seg}{{5}{13}{Semantic segmentation approaches compared on four properties. \emph {Preprocessing-free}: usable without an offline pass over the whole dataset. \emph {Bounded tile RAM}: peak memory is independent of query or scene size. \emph {Out-of-core}: operates without the full cloud resident in RAM. \emph {CPU-only}: runs without a compute-capable GPU}{table.caption.5}{}}
+\@writefile{toc}{\contentsline {paragraph}{Attribute analysis without full-cloud residency.}{13}{subsection.9.1}\protected@file@percent }
+\@writefile{toc}{\contentsline {paragraph}{Interactive out-of-core semantic segmentation.}{13}{subsection.9.1}\protected@file@percent }
+\@writefile{toc}{\contentsline {subsection}{\numberline {9.2}Limitations}{13}{subsection.9.2}\protected@file@percent }
+\@writefile{toc}{\contentsline {paragraph}{CPU-side LOD.}{13}{subsection.9.2}\protected@file@percent }
+\@writefile{toc}{\contentsline {paragraph}{Stride-based subsampling.}{13}{subsection.9.2}\protected@file@percent }
+\@writefile{toc}{\contentsline {paragraph}{No compression.}{13}{subsection.9.2}\protected@file@percent }
+\@writefile{toc}{\contentsline {paragraph}{Local storage only.}{13}{subsection.9.2}\protected@file@percent }
+\@writefile{toc}{\contentsline {paragraph}{No splatting.}{13}{subsection.9.2}\protected@file@percent }
+\@writefile{toc}{\contentsline {paragraph}{Rigid plane model.}{13}{subsection.9.2}\protected@file@percent }
+\@writefile{toc}{\contentsline {paragraph}{Node-level attribute granularity.}{13}{subsection.9.2}\protected@file@percent }
 \bibstyle{plain}
-\bibcite{axelsson2000ground}{1}
-\bibcite{bentley1975multidimensional}{2}
-\bibcite{besl1988}{3}
-\bibcite{borrmann2011}{4}
-\bibcite{cloudcompare}{5}
-\bibcite{3dtiles2019}{6}
-\bibcite{eldar1997farthest}{7}
-\bibcite{ept2019}{8}
-\bibcite{fischler1981}{9}
-\bibcite{golub2013}{10}
-\@writefile{lot}{\contentsline {table}{\numberline {3}{\ignorespaces Comparison of large point cloud visualization systems. $\text  {$\mathsurround \z@ \mathchar "458$}$~=~yes, $\times $~=~no, $\sim $~=~partial.}}{9}{table.caption.3}\protected@file@percent }
-\newlabel{tab:comparison}{{3}{9}{Comparison of large point cloud visualization systems. $\checkmark $~=~yes, $\times $~=~no, $\sim $~=~partial}{table.caption.3}{}}
-\@writefile{toc}{\contentsline {section}{\numberline {8}Conclusion}{9}{section.8}\protected@file@percent }
-\newlabel{sec:conclusion}{{8}{9}{Conclusion}{section.8}{}}
-\bibcite{lebeda2012}{11}
-\bibcite{luebke2003level}{12}
-\bibcite{qi2017}{13}
-\bibcite{papon2013}{14}
-\bibcite{qi2017b}{15}
-\bibcite{raguram2013}{16}
-\bibcite{roussopoulos1995}{17}
-\bibcite{rusu2011}{18}
-\bibcite{rusinkiewicz2000qsplat}{19}
-\bibcite{schnabel2007}{20}
-\bibcite{schutz2016potree}{21}
-\bibcite{schutz2020billion}{22}
-\bibcite{shimrat1962}{23}
-\bibcite{thomas2019}{24}
-\bibcite{vo2015}{25}
-\bibcite{wimmer2006instant}{26}
-\gdef \@abspage@last{10}
+\bibcite{asprslas2019}{1}
+\bibcite{axelsson2000ground}{2}
+\bibcite{bentley1975multidimensional}{3}
+\bibcite{besl1988}{4}
+\@writefile{lot}{\contentsline {table}{\numberline {6}{\ignorespaces Comparison of large point cloud visualization systems. $\text  {$\mathsurround \z@ \mathchar "458$}$~=~yes, $\times $~=~no, $\sim $~=~partial.}}{14}{table.caption.6}\protected@file@percent }
+\newlabel{tab:comparison}{{6}{14}{Comparison of large point cloud visualization systems. $\checkmark $~=~yes, $\times $~=~no, $\sim $~=~partial}{table.caption.6}{}}
+\@writefile{toc}{\contentsline {paragraph}{Fixed segmentation taxonomy and tile fusion.}{14}{subsection.9.2}\protected@file@percent }
+\@writefile{toc}{\contentsline {section}{\numberline {10}Conclusion}{14}{section.10}\protected@file@percent }
+\newlabel{sec:conclusion}{{10}{14}{Conclusion}{section.10}{}}
+\bibcite{borrmann2011}{5}
+\bibcite{cloudcompare}{6}
+\bibcite{3dtiles2019}{7}
+\bibcite{cyclone3dr}{8}
+\bibcite{displaz}{9}
+\bibcite{eldar1997farthest}{10}
+\bibcite{ept2019}{11}
+\bibcite{faroscene}{12}
+\bibcite{fischler1981}{13}
+\bibcite{golub2013}{14}
+\bibcite{hu2020randlanet}{15}
+\bibcite{lidar360}{16}
+\bibcite{lebeda2012}{17}
+\bibcite{luebke2003level}{18}
+\bibcite{qi2017}{19}
+\bibcite{onnxruntime}{20}
+\bibcite{papon2013}{21}
+\bibcite{qi2017b}{22}
+\bibcite{raguram2013}{23}
+\bibcite{realworks}{24}
+\bibcite{roussopoulos1995}{25}
+\bibcite{rusu2011}{26}
+\bibcite{rusu2008}{27}
+\bibcite{rusinkiewicz2000qsplat}{28}
+\bibcite{schnabel2007}{29}
+\bibcite{schutz2016potree}{30}
+\bibcite{schutz2020billion}{31}
+\bibcite{shimrat1962}{32}
+\bibcite{thomas2019}{33}
+\bibcite{vo2015}{34}
+\bibcite{wimmer2006instant}{35}
+\gdef \@abspage@last{16}
