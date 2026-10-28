@@ -13,7 +13,7 @@
 #include <omp.h>
 #endif
 
-TressDetector::TressDetector(OocCloud* cloud, QObject* parent)
+TressDetector::TressDetector(ICloudSource* cloud, QObject* parent)
     : QObject(parent), cloud_(cloud) {}
 
 // ── TressStats::summary ───────────────────────────────────────────────────────
@@ -316,7 +316,7 @@ void TressDetector::startDetection(float x, float y, float z, const Params& para
     if (running_ || !cloud_ || cloud_->nodeCount() == 0) return;
     running_ = true;
 
-    OocCloud* cloud = cloud_;
+    ICloudSource* cloud = cloud_;
     QPointer<TressDetector> self(this);
 
     using Payload = std::pair<SelectionResult, TressStats>;

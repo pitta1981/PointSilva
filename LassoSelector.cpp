@@ -8,7 +8,7 @@
 #include <cmath>
 #include <functional>
 
-LassoSelector::LassoSelector(OocCloud* cloud, QObject* parent)
+LassoSelector::LassoSelector(ICloudSource* cloud, QObject* parent)
     : QObject(parent), cloud_(cloud) {}
 
 // ── Internal types ─────────────────────────────────────────────────────────────
@@ -133,7 +133,7 @@ static bool bboxMightOverlapLasso(
 // O(nodeCount) metadata reads from RAM — sub-millisecond even for large trees.
 
 static void collectCandidates(
-    const OocCloud* cloud, int nodeIdx,
+    const ICloudSource* cloud, int nodeIdx,
     const double mvp[16], int W, int H,
     double lxmin, double lxmax, double lymin, double lymax,
     std::vector<int>& out)
@@ -189,7 +189,7 @@ void LassoSelector::startSelection(
     collectCandidates(cloud_, 0, mvpVec.data(), W, H,
                       lxmin, lxmax, lymin, lymax, candidates);
 
-    OocCloud* cloud = cloud_;
+    ICloudSource* cloud = cloud_;
     QPointer<LassoSelector> self(this);
 
     // ── Phase 2: parallel point testing (thread pool via mappedReduced) ───────

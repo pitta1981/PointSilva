@@ -1,5 +1,5 @@
 #pragma once
-#include "OocCloud.h"
+#include "ICloudSource.h"
 #include "LassoSelector.h"   // reuse SelectionResult
 #include <QObject>
 #include <QPointer>
@@ -27,7 +27,7 @@ class PlaneSelector : public QObject
 {
     Q_OBJECT
 public:
-    explicit PlaneSelector(OocCloud* cloud, QObject* parent = nullptr);
+    explicit PlaneSelector(ICloudSource* cloud, QObject* parent = nullptr);
 
     // Async connected-surface query.
     // (x,y,z): world-space seed point (e.g. from vtkPointPicker).
@@ -63,6 +63,6 @@ private:
     static float aabbGapSq(const float* amin, const float* amax,
                             const float* bmin, const float* bmax);
 
-    OocCloud* cloud_;
+    ICloudSource* cloud_;
     bool      running_ = false;
 };

@@ -7,7 +7,7 @@
 
 // ── Phase 1: per-node density from metadata ───────────────────────────────────
 
-void DensityMap::compute(const OocCloud& cloud)
+void DensityMap::compute(const ICloudSource& cloud)
 {
     const int N = cloud.nodeCount();
 

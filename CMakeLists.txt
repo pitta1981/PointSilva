@@ -1,6 +1,22 @@
 cmake_minimum_required(VERSION 3.20)
 project(OocViewer LANGUAGES C CXX)
 
+# ── Build type ───────────────────────────────────────────────────────────────
+#   A viewer of this kind lives or dies on per-point loops (LOD selection, the
+#   per-frame merge into one vtkPolyData, the octree build), and an unoptimised
+#   build of those is several times slower — enough to turn a smooth drag into a
+#   visibly stuttering one. Configuring with no build type at all gives exactly
+#   that (empty flags), so default to an optimised one with symbols kept.
+#   An explicit -DCMAKE_BUILD_TYPE=... on the command line always wins, and a
+#   build directory already configured keeps whatever it was configured with:
+#   to change an existing one, re-run cmake with the flag.
+if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(CMAKE_BUILD_TYPE RelWithDebInfo CACHE STRING "Build type" FORCE)
+    message(STATUS "Build type: RelWithDebInfo (default)")
+else()
+    message(STATUS "Build type: ${CMAKE_BUILD_TYPE}")
+endif()
+
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_AUTOMOC ON)
@@ -24,8 +40,16 @@ find_package(VTK 9.0 REQUIRED COMPONENTS
 set(SOURCES
     main.cpp
     OocCloud.cpp
+    Potree1Cloud.cpp
+    Potree2Cloud.cpp
+    CloudSourceFactory.cpp
+    CloudBenchmark.cpp
+    FileMapping.cpp
     DensityMap.cpp
     CloudReader.cpp
+    CloudWriter.cpp
+    E57Metadata.cpp
+    AttrColoring.cpp
     InteractorStyle.cpp
     LodManager.cpp
     LassoSelector.cpp
@@ -33,6 +57,7 @@ set(SOURCES
     PlaneSelector.cpp
     NeighborSearch.cpp
     PointMask.cpp
+    CloudStats.cpp
     NoiseFilter.cpp
     TressDetector.cpp
     MainWindow.cpp
@@ -58,11 +83,83 @@ else()
     message(STATUS "ONNX Runtime: NO   (install via: brew install onnxruntime)")
 endif()
 
+# ── Optional: COPC backend via laz-perf ──────────────────────────────────────
+# COPC (https://copc.io) is LAZ 1.4 carrying its own octree hierarchy, so it can
+# be viewed in place with no import step. Reading one node means decoding one
+# LAZ chunk, which needs a chunk-level decompressor: PDAL does not expose one
+# (its lazperf copy is private), so laz-perf is used directly.
+# Prefer a system-installed LAZPERF; fall back to the bundled submodule.
+# If the submodule is missing: git submodule update --init --recursive
+find_package(LAZPERF QUIET)
+if(LAZPERF_FOUND)
+    set(_copc_lib LAZPERF::lazperf)
+    message(STATUS "COPC support: YES (system laz-perf)")
+elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/external/laz-perf/cpp/CMakeLists.txt")
+    message(STATUS "COPC support: YES (building laz-perf from submodule)")
+    set(WITH_TESTS      OFF CACHE BOOL "" FORCE)   # its tests download a fixture
+    set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE) # static: no runtime dep to ship
+    add_subdirectory(external/laz-perf EXCLUDE_FROM_ALL)
+    set(_copc_lib lazperf)
+else()
+    set(_copc_lib "")
+    message(STATUS "COPC support: NO  (run: git submodule update --init --recursive)")
+endif()
+
+if(_copc_lib)
+    list(APPEND SOURCES CopcCloud.cpp)
+endif()
+
 if(APPLE)
     list(APPEND SOURCES MacTrackpad.mm)
 endif()
 
 add_executable(OocViewer ${SOURCES})
+
+# ── macOS: keep the linker and its libLTO in step ────────────────────────────
+#   On macOS the link is driven by the SYSTEM linker (/usr/bin/ld), but a
+#   non-Apple Clang — Homebrew LLVM, which is what this project is usually
+#   built with — hands it ITS OWN libLTO.dylib through -lto_library. ld loads
+#   that library as soon as any input carries LLVM bitcode (some Homebrew
+#   dylibs do), and a libLTO newer than the system linker can then abort the
+#   link outright, with no reference to the offending file:
+#
+#       LLVM ERROR: Unsupported stack probing method
+#       clang++: error: unable to execute command: Abort trap: 6
+#
+#   Nothing here is built with LTO, so the fix is simply to let the system
+#   linker use the system libLTO. Applied only when one is actually found, so
+#   a machine without Xcode / the Command Line Tools is left as it was, and
+#   only for a non-Apple Clang — Apple's own already pairs them correctly.
+if(APPLE AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+    execute_process(
+        COMMAND xcode-select -p
+        OUTPUT_VARIABLE _xcode_dev_dir
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        ERROR_QUIET
+    )
+    find_file(OOC_SYSTEM_LIBLTO libLTO.dylib
+        HINTS
+            "${_xcode_dev_dir}/usr/lib"
+            "${_xcode_dev_dir}/Toolchains/XcodeDefault.xctoolchain/usr/lib"
+            /Library/Developer/CommandLineTools/usr/lib
+            /Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib
+        NO_DEFAULT_PATH
+    )
+    mark_as_advanced(OOC_SYSTEM_LIBLTO)
+    if(OOC_SYSTEM_LIBLTO)
+        message(STATUS "Link: system libLTO (${OOC_SYSTEM_LIBLTO})")
+        target_link_options(OocViewer PRIVATE "LINKER:-lto_library,${OOC_SYSTEM_LIBLTO}")
+    else()
+        message(STATUS "Link: system libLTO not found; using the compiler's own")
+    endif()
+endif()
+
+if(_copc_lib)
+    target_link_libraries(OocViewer PRIVATE ${_copc_lib})
+    target_include_directories(OocViewer PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/external/laz-perf/cpp")
+    target_compile_definitions(OocViewer PRIVATE HAVE_COPC)
+endif()
 
 target_include_directories(OocViewer PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 
@@ -147,16 +244,25 @@ else()
 endif()
 
 message(STATUS "")
-message(STATUS "  Formats supported:")
-message(STATUS "    .las  : always (direct reader, no extra deps)")
+message(STATUS "  Formats supported (import / export):")
+message(STATUS "    .las  : YES / YES  (direct reader, no extra deps; lossless)")
 if(E57Format_FOUND)
-message(STATUS "    .e57  : YES")
+message(STATUS "    .e57  : YES / YES  (lossless: scans, poses, images, XML)")
 else()
-message(STATUS "    .e57  : NO  (libE57Format not found)")
+message(STATUS "    .e57  : NO  / NO   (libE57Format not found)")
 endif()
-if(PDAL_FOUND)
-message(STATUS "    .laz  : YES")
+if(_copc_lib)
+message(STATUS "    .laz  : YES / YES  (laz-perf; lossless raw records)")
+elseif(PDAL_FOUND)
+message(STATUS "    .laz  : YES / NO   (PDAL fallback — GEOMETRY ONLY, no attributes)")
+message(STATUS "            build laz-perf to import .laz losslessly:")
+message(STATUS "            git submodule update --init --recursive")
 else()
-message(STATUS "    .laz  : NO  (PDAL not found)")
+message(STATUS "    .laz  : NO  / NO   (neither laz-perf nor PDAL found)")
+endif()
+if(_copc_lib)
+message(STATUS "    .copc.laz : YES — opened in place, no import")
+else()
+message(STATUS "    .copc.laz : NO  (laz-perf not found)")
 endif()
 message(STATUS "")

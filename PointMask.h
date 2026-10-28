@@ -1,5 +1,5 @@
 #pragma once
-#include "OocCloud.h"
+#include "ICloudSource.h"
 #include "LassoSelector.h"   // SelectionResult
 #include <QString>
 #include <vector>
@@ -32,12 +32,12 @@ static_assert(sizeof(LabelDef) == 36);
 //   Persisted to a sidecar binary file (cloud.ooc1mask) so flags survive
 //   across sessions without modifying the immutable OOC1 data.
 //
-//   Call init() once after loading the OocCloud, then optionally load().
+//   Call init() once after loading the ICloudSource, then optionally load().
 class PointMask {
 public:
     // Must be called (once) after the cloud is loaded.
     // Reads node point-counts from metadata — no disk I/O on point data.
-    void init(const OocCloud& cloud);
+    void init(const ICloudSource& cloud);
 
     bool load(const QString& path);
     bool save(const QString& path) const;
@@ -46,6 +46,11 @@ public:
 
     // Per-point flag access
     uint8_t getFlag(int nodeIdx, uint32_t ptIdx) const;
+
+    // Whole flag array of a node (pointCount entries), or nullptr if the node
+    // has no flags. Lets hot loops do one lookup per node instead of one hash
+    // lookup per point. Invalidated by any flag-modifying call.
+    const uint8_t* nodeFlags(int nodeIdx) const;
 
     // Bulk flag operations on a SelectionResult
     void applyFlags(const SelectionResult& sel, uint8_t orMask);

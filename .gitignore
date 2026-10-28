@@ -69,3 +69,12 @@ vcpkg_installed/
 # test output & cache
 Testing/
 .cache/
+
+# benchmark datasets (bench/run-benchmark.sh)
+bench-data/
+
+# benchmark tooling built by bench/build-potree-converters.sh
+bench/tools/
+
+# page-cache evictor compiled from bench/evict.c by measure-cold-firstframe.sh
+bench/evict

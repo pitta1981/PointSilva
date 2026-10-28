@@ -1,0 +1,932 @@
+% ---------------------------------------------------------------------
+% EG author guidelines plus sample file for EG publication using LaTeX2e input
+% D.Fellner, v2.04, Dec 14, 2023
+
+
+\title[oocView]%
+      {A Unified Out-of-Core Architecture for Large-Scale Point Cloud Visualization and Processing}
+
+% for anonymous conference submission please enter your SUBMISSION ID
+% instead of the author's name (and leave the affiliation blank) !!
+% for final version: please provide your *own* ORCID in the brackets following \orcid; see https://orcid.org/ for more details.
+\author[%S. Pittaluga \& D. Cabiddu
+]
+{\parbox{\textwidth}{\centering %S. Pittaluga$^{1,2}$\orcid{0000-0001-7756-0901} and D. Cabiddu$^{1}$\orcid{0000-0002-3246-8893}
+%        S. Spencer$^2$\thanks{Chairman Siggraph Publications Board}
+        }
+        \\
+% For Computer Graphics Forum: Please use the abbreviation of your first name.
+{\parbox{\textwidth}{\centering %$^1$CNR
+%        $^2$ Another Department to illustrate the use in papers from authors
+%             with different affiliations
+       }
+}
+}
+% ------------------------------------------------------------------------
+
+% if the Editors-in-Chief have given you the data, you may uncomment
+% the following five lines and insert it here
+%
+% \volume{36}   % the volume in which the issue will be published;
+% \issue{1}     % the issue number of the publication
+% \pStartPage{1}      % set starting page
+
+\usepackage{changes}
+
+\newcommand{\dani}	[1]{{\begin{small}\color{red}	\textbf{[DC:] #1}\end{small}}}
+
+\newcommand{\pitta}	[1]{{\begin{small}\color{blue}	\textbf{[SP:] #1}\end{small}}}
+
+\newcommand{\toolname}	[1]{{\textsc{OocViewer}}}
+\newcommand{\formatname}	[1]{{\textsc{Occ1}}}
+
+
+
+
+%-------------------------------------------------------------------------
+\begin{document}
+
+%\teaser{
+% \includegraphics[width=0.9\linewidth]{eg_new}
+% \centering
+%  \caption{New EG Logo}
+%\label{fig:teaser}
+%}
+
+\maketitle
+%-------------------------------------------------------------------------
+\begin{abstract}
+
+\replaced{Large point}{Point} clouds acquired through laser scanning and photogrammetry often
+exceed the memory available on desktop computers, \replaced{making}{limiting} interactive
+\replaced{visualization}{inspection} and processing \added{challenging}. We present \toolname{}, an out-of-core system that \replaced{provides}{combines} view-dependent visualization \replaced{and}{with a shared infrastructurefor} local point-cloud \replaced{processing through a shared data-access infrastructure.}{operations. Like the other spatial data structures
+considered,} \replaced{a shared data-access infrastructure.}{the native OOC1 format is built from source point clouds through a dedicated converter. Its memory-bounded builder organises LAS
+and E57 data into an uncompressed octree with fixed-size point records.}
+The spatial index remains resident in memory, while point data are \replaced{loaded}{accessed} on demand. Budgeted refinement preserves visible coverage and prioritises regions with low screen-space point density. \replaced{The same access abstraction}{A common access interface also} supports \added{LAS/LAZ, E57, }COPC and Potree datasets, and enables local selection, nearest-neighbour search, primitive fitting, and the application of deep-learning models without loading the \replaced{the complete point cloud in memory.}{full payload.}
+
+We evaluate construction and data access on synthetic \added{point} clouds and three
+field datasets using a mid-range desktop computer. \added{The memory-bounded converter handles datasets of up to 1.28 billion points.} \replaced{For repeated local access with data already available in the system cache,}{In the budgeted, cache-resident access tests,} OOC1 achieves the highest traversal throughput and lowest warm preload latency among the tested backends.
+\deleted{It also converts a 1.28-billion-point dataset on the same machine.
+The system targets repeated local access with adaptive detail rather
+than unrestricted full-resolution scans.} \replaced{Addoitional cold-access}{Cold access} and full-file stress tests show that its performance advantage is workload-dependent. \replaced{Overall, OocViewer provides a unified infrastructure for interactive visualization and repeated local processing of large point clouds, with OOC1 favouring fast adaptive access at the cost of a modest (VERO?) increase storage.}{These results support uncompressed storage for the intended local-access workflow, at the cost of larger files.}
+
+%-------------------------------------------------------------------------
+%  ACM CCS 1998
+%  (see https://www.acm.org/publications/computing-classification-system/1998)
+% \begin{classification} % according to https://www.acm.org/publications/computing-classification-system/1998
+% \CCScat{Computer Graphics}{I.3.3}{Picture/Image Generation}{Line and curve generation}
+% \end{classification}
+%-------------------------------------------------------------------------
+%  ACM CCS 2012
+% (see https://www.acm.org/publications/class-2012)
+%The tool at \url{http://dl.acm.org/ccs.cfm} can be used to generate
+% CCS codes.
+%Example:
+\begin{CCSXML}
+<ccs2012>
+<concept>
+<concept_id>10010147.10010371.10010352.10010381</concept_id>
+<concept_desc>Computing methodologies~Collision detection</concept_desc>
+<concept_significance>300</concept_significance>
+</concept>
+<concept>
+<concept_id>10010583.10010588.10010559</concept_id>
+<concept_desc>Hardware~Sensors and actuators</concept_desc>
+<concept_significance>300</concept_significance>
+</concept>
+<concept>
+<concept_id>10010583.10010584.10010587</concept_id>
+<concept_desc>Hardware~PCB design and layout</concept_desc>
+<concept_significance>100</concept_significance>
+</concept>
+</ccs2012>
+\end{CCSXML}
+
+\ccsdesc[300]{Computing methodologies~Collision detection}
+\ccsdesc[300]{Hardware~Sensors and actuators}
+\ccsdesc[100]{Hardware~PCB design and layout}
+
+\dani{DA CORREGGERE LA CLASSIFICAZIONE QUI SOTTO}
+
+\printccsdesc
+\end{abstract}
+%-------------------------------------------------------------------------
+\section{Introduction}
+
+\dani{rephrase e aggiunta contributo}
+
+LiDAR surveys, photogrammetric reconstructions, and industrial scanning systems routinely produce point clouds \replaced{containing hundreds of millions or even billions of points. Such datasets can exceed the main and GPU memory available on standard desktop computers, making it impractical to load, visualize, and process them in their entirety.}{whose size exceeds the available main memory and GPU memory of standard desktop computers. As a result, interactive visualization often requires reducing the dataset before loading it into memory.}
+
+\replaced{For visualization, this limitation can be addressed by reducing the number of displayed points or by loading data selectively according to the current view. However, working with a point cloud often requires access at different spatial scales and resolutions. A user may, for example, inspect the overall geometry of a building façade and subsequently examine, select, or process a small architectural detail at the original data resolution. A globally decimated representation may be sufficient for the former task but may no longer contain the information required for the latter.}{A common solution is point cloud decimation, which produces a smaller representation that can be rendered efficiently. While suitable for visualization, this approach may become limiting when the same dataset must be inspected at multiple spatial scales. For example, a user may need to identify or annotate an entire building façade while also examining fine architectural details that are only preserved in the original-resolution point cloud.}
+
+\replaced{Out-of-core approaches address this problem by organizing point data through hierarchical spatial structures and loading only the portions required at a given time. This strategy underlies several established formats and systems, including Potree, Entwine Point Tiles (EPT), OGC 3D Tiles, CloudCompare, and displaz. These solutions differ in their storage layouts, level-of-detail representations, and rendering strategies.}{The management of large point clouds has been extensively investigated, and numerous solutions have been proposed. A common strategy is to organize the data using hierarchical spatial indexing structures that enable selective loading of only the portions of the dataset required for the current view. This principle is adopted by several widely used systems, including web-oriented streaming formats such as Potree, Entwine Point Tiles (EPT), and OGC 3D Tiles, as well as desktop applications such as CloudCompare and displaz, although these systems differ substantially in their data organization, level-of-detail management, and rendering strategies.} \added{When visualization is combined with interactive analysis, however, an additional requirement arises: the same large dataset should remain accessible for local operations at the resolution required by the task, without loading the complete point cloud into memory or maintaining a separate working representation.}
+
+We present \added{\toolname{},} a desktop \replaced{system that uses a common out-of-core infrastructure for both view-dependent visualization and local point-cloud processing. Its native \formatname{} backend organizes point data in an uncompressed octree with fixed-size records and keeps only the spatial index resident in memory, loading point data on demand. The same access interface also supports COPC and Potree datasets, allowing different storage backends to be used by the visualization and processing components.}{tool built around an indexed octree with optimised disk access, for the visual inspection and interactive manipulation of point clouds too large to be held in core. We show that streaming data from disk in this way supports efficient visualization while also enabling selection, nearest-neighbour search, primitive fitting, and the execution of deep-learning models over large datasets on mid-range machines.}
+
+\added{The main contributions of this work are:}
+\begin{itemize}
+\item \added{\toolname{}, a common out-of-core access infrastructure for view-dependent visualization and local processing of point clouds that exceed the available memory;}
+\item \added{\formatname{}, a memory-bounded, octree-based representation designed for efficient repeated local access while retaining the original point data;}
+\item \added{a backend-independent interface that exposes \formatname{}, COPC, and Potree datasets to the same visualization and processing operations;}
+\item \added{an experimental evaluation of construction, local data access, and full-file access on synthetic and field datasets, including a point cloud containing 1.28 billion points.}
+\end{itemize}
+
+%-------------------------------------------------------------------------
+%-------------------------------------------------------------------------
+\section{Related work}
+\label{sec:sota}
+
+Large point-cloud systems use spatial hierarchies to limit the data
+required for visualization and processing. Planar tiling and
+quadtrees~\cite{axelsson2000ground} suit airborne LiDAR, but are less
+suited to scans with substantial vertical structure, such as multiple
+floors and overhangs. Octrees extend spatial subdivision to three
+dimensions, supporting selective access to volumetric regions.
+Multiresolution representations also associate coarse point samples with
+internal nodes, allowing a scene to be displayed without loading its
+full resolution.
+
+\label{sec:sota-web}
+\label{sec:sota-lod}
+Potree~\cite{schutz2016potree} combines a multiresolution octree with
+view-dependent streaming for web visualization. Its original design
+builds on the Multiresolution Nested Octree proposed for out-of-core
+point-cloud editing~\cite{scheiblauer2011}, using spatially distributed
+samples to represent coarse levels. Nodes are selected according to their
+projected importance under a point budget. Potree~2.0 introduces a
+chunk-based out-of-core construction method and consolidates the octree
+into a small set of files, reducing the overhead of per-node
+storage~\cite{schutz2020octree}. Entwine Point Tiles
+(EPT)~\cite{ept2019} instead retains a directory-based octree with
+separate node payloads. Its additive organization reconstructs a region
+by accumulating points along the hierarchy, separating the storage
+format from the viewer that consumes it.
+
+Cloud Optimized Point Cloud (COPC)~\cite{copc2021} packages an
+EPT-style octree and compressed point blocks in a single LAZ file.
+This supports selective local or remote access while retaining
+compatibility with conventional LAZ readers. OGC 3D
+Tiles~\cite{3dtiles2019} addresses a broader streaming setting: its
+hierarchical tiles can contain point clouds, meshes, and other geospatial
+models, with refinement controlled by projected geometric error. These
+approaches share selective hierarchical access, but differ in file
+organization, compression, and the types of content they support.
+
+\label{sec:sota-alt}
+\label{sec:sota-others}
+Other rendering strategies use different hierarchies or avoid spatial
+preprocessing altogether. QSplat~\cite{rusinkiewicz2000qsplat} uses a
+compact hierarchy of bounding spheres refined according to projected
+size. Instant Points~\cite{wimmer2006instant} interleaves disk access
+and rendering of unprocessed clouds, avoiding index construction but
+requiring the data to be streamed to obtain a complete image.
+Progressive GPU rendering~\cite{schutz2020progressive} similarly avoids
+building an acceleration structure and refines the image from a shuffled
+point buffer, but requires the cloud to fit in GPU memory. These methods
+illustrate the trade-off between preprocessing, memory capacity, and
+control over the data needed for a view.
+
+\label{sec:sota-libs}
+\label{sec:sota-pcl}
+Out-of-core indexing is also available in the Point Cloud Library
+through its disk-backed octree~\cite{pclofc}. It stores node metadata
+and compressed point blocks separately and supports hierarchical
+navigation and spatial range queries without loading the entire cloud.
+\label{sec:sota-incore}
+Desktop applications such as CloudCompare~\cite{cloudcompare} and
+displaz~\cite{foster2017displaz} primarily follow an in-core workflow.
+CloudCompare uses an octree to accelerate geometric queries and offers
+extensive processing tools, whereas displaz emphasises programmable GPU
+visualization and render-time decimation. In these workflows, reducing
+the number of displayed points does not remove the requirement to keep
+the underlying cloud in main memory.
+
+\label{sec:sota-positioning}
+OocViewer builds on these principles by combining view-dependent
+visualization with a shared access infrastructure for local processing.
+Its native OOC1 format uses an uncompressed, disk-backed octree, while
+a common spatial index interface also supports COPC and both Potree
+versions. The distinction is therefore not out-of-core access alone,
+which several existing systems already provide, but the combination of
+memory-bounded construction, direct access to point blocks, and
+screen-space-density-aware refinement. This design favours repeated
+local access over storage compactness and complements existing formats
+rather than replacing their interoperability or compression benefits.
+
+Section~\ref{sec:methods} describes the spatial index, storage layout,
+construction pipeline, and rendering strategy.
+Section~\ref{sec:benchmarks} evaluates construction and data-access
+performance on synthetic and field datasets.
+Section~\ref{sec:conclusions} summarises the findings and limitations.
+%------------------------------------------------------------------------
+% ─────────────────────────────────────────────────────────────────────────────
+\section{\replaced{Out-of-Core Data Architecture}{Methods}}
+\label{sec:methods}
+
+\toolname{} is organised around a \replaced{common out-of-core representation shared by visualization and local processing. The representation combines}{single data structure that three distinct concerns share without translation:} a spatial index that partitions the cloud, a storage format that persists that index alongside the point data it describes, and a rendering stage that selects a subset of the index to draw each frame. \deleted{This section presents them in that order, because each is a
+precondition for the next --- the index defines what a node is, the format determines what it costs to obtain a node's points, and the renderer's selection strategy is shaped by both.} \added{Both rendering and processing operate directly on this representation, without constructing task-specific copies of the point cloud.} \added{Figure~\ref{fig:architecture} summarises the resulting architecture.}
+
+\input{architecture-diagram.tex}
+
+
+\replaced{The architecture follows two main principles.The former}{The organising principle} is a separation between \emph{topology} and \emph{payload}. Topology --- bounding boxes, parent/child links, point counts --- is small enough to keep entirely resident in memory for clouds of
+any practical size, and is therefore treated as always available at no I/O cost. Payload --- the points themselves --- is the only quantity that scales
+with the dataset and is fetched strictly on demand. Every algorithm in the system is written to answer as much as possible from topology alone and to
+touch payload only for the subset that survives all topological tests. The LOD traversal described later in this section is one instance of this pattern; the interactive query tools described afterward are others.
+
+\replaced{The}{A} second principle is that parameters governing the shape of the built tree are properties of the \emph{file}, not of the binary that reads it. They are
+chosen at build time, validated against the constraints that bound them, and serialized into the file, so that a dataset built with one configuration remains correctly interpretable by a build whose defaults differ.
+
+\added{These principles determine the organization of the spatial index, its on-disk representation, and the mechanisms used to access it for visualization and processing, which are described in the following
+sections.}
+
+\subsection{\added{Spatial index}}
+\label{sec:methods-index}
+\toolname{} indexes a cloud as a \emph{flat} \dani{cosa intendoi con flat? da verificare il termine perché per me ha un significato diverso} octree: every point belongs to
+exactly one node. This distinguishes it from the \emph{nested} octrees
+popularised by Potree~1.x~\cite{schutz2016potree}, in which a coarse
+subsample of a region is replicated at every ancestor level so that a
+partial traversal already yields a displayable image. Exclusive assignment
+is not unique to \toolname{}, COPC, EPT and Potree~2.0 use the same
+additive scheme~\cite{copc2021,ept2019,schutz2020octree}, but it is a
+precondition for the query tools presented later, which rely on the fact
+that visiting every node exactly once visits every point exactly once.
+
+Construction is a recursive spatial partition. A node is a leaf when its
+point count is at most $L$ or its level reaches $D$; it stores all remaining
+points and stops. Otherwise the node retains
+$k=\min(I,\mathrm{count})$ points and partitions the remainder among the
+eight octants by counting sort in $O(n)$ with one auxiliary allocation.
+Every point is therefore assigned to exactly one node.
+
+The internal sample is selected with Knuth's Algorithm~S \cite{knuth1997art}, a single-pass,
+constant-memory method. The random generator is seeded from the node
+bounding box and level, making the sample reproducible across runs and
+thread counts. Random selection avoids the regular sampling patterns that a
+fixed stride can introduce in LiDAR files ordered along the acquisition
+trajectory, including grid or moir\'e artefacts and resonance with sensor
+periodicity. It requires one random draw per input point and is measurably
+slower than pure stride sampling. Writing each node payload as soon as it is
+produced avoids accumulating the complete tree before serialisation. During
+parallel construction, a child containing at most $L$ points is built inline
+rather than scheduled as a separate task.
+
+Each node is described by a fixed 80-byte record, \texttt{NodeDesc}
+(Table~\ref{tab:nodedesc}), holding an axis-aligned bounding box, a child
+bitmask with eight child indices, a point count, the absolute byte offset of
+the node's payload, and the node's depth and self-index. Children are
+referenced by array index rather than by pointer or by file offset, which
+makes the record position-independent: the same array serves as the on-disk
+layout, the in-memory index, and the structure every traversal walks, with
+no unpacking step between them.
+
+\begin{table}[ht]
+\centering
+\caption{\texttt{NodeDesc}: 80 bytes, identical on disk and in memory. The
+  first three fields are the only ones a payload fetch needs; the rest are
+  consumed by traversal alone.}
+\label{tab:nodedesc}
+\renewcommand{\arraystretch}{1.05}
+\setlength{\tabcolsep}{4pt}
+\small
+\begin{tabular}{llr}
+\toprule
+\textbf{Field} & \textbf{Role} & \textbf{Bytes} \\
+\midrule
+\texttt{dataOffset}         & absolute file offset of payload      & 8  \\
+\texttt{pointCount}         & points owned by this node            & 4  \\
+\texttt{childMask} + pad    & bit $i$ set $\Rightarrow$ child $i$ exists & 4  \\
+\texttt{childIdx[8]}        & child array indices, $-1$ if absent  & 32 \\
+\texttt{bmin[3]}, \texttt{bmax[3]} & node AABB                     & 24 \\
+\texttt{level}, \texttt{selfIdx}   & depth, own index              & 8  \\
+\midrule
+Total                       &                                      & 80 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The parent map is not stored: it is reconstructed in $O(N)$ from the child
+links at load time, since it is needed by the renderer's ancestor-fallback
+path (Section~\ref{sec:methods-rendering}) but would otherwise cost four
+bytes per node on disk for information already present.
+
+The index is independent of the storage format. An abstract interface
+(\texttt{ICloudSource}) defines a cloud as exactly this \texttt{NodeDesc}
+array plus a payload accessor, and four backends populate it: the native
+format described in Section~\ref{sec:methods-format}, a COPC file whose
+hierarchy EVLR is translated into the same shape at load time, and Potree
+2.0 and 1.x datasets likewise. Topology access is non-virtual, since it is
+exercised on the order of $10^5$--$10^6$ times per frame by the selection
+loop and a virtual dispatch per access is measurable; only payload access,
+which differs fundamentally between formats, is virtual. This arrangement
+also serves a methodological purpose: because traversal and every consumer
+above it are identical across backends, a measured difference between them
+isolates the cost of the storage strategy rather than confounding it with
+differences in tree shape or traversal policy.
+
+\subsection{\added{OOC1 Storage and Construction}}
+\label{sec:methods-params}
+\replaced{The native OOC1 representation is determined at construction time by three parameters:}{The three build parameters are fields of \texttt{OocBuildParams}:}
+\texttt{internalMax} ($I$), \texttt{leafMax} ($L$), and
+\texttt{maxLevel} ($D$). Their defaults are respectively 8000, 50000, and
+10. They are fixed when the dataset is built, stored in the OOC1 header,
+and can be changed only by importing the source again. Table~\ref{tab:params}
+summarises their roles.
+
+\begin{table}[ht]
+\centering
+\caption{OOC1 build parameters.}
+\label{tab:params}
+\renewcommand{\arraystretch}{1.25}
+\setlength{\tabcolsep}{3pt}
+\small
+\begin{tabular}{llrp{3.5cm}}
+\toprule
+\textbf{Symbol} & \textbf{Field} & \textbf{Default} & \textbf{Role} \\
+\midrule
+$I$ & \texttt{internalMax} & 8000 & maximum sample retained by an internal node \\
+\addlinespace
+$L$ & \texttt{leafMax} & 50000 & point-count threshold for creating a leaf \\
+\addlinespace
+$D$ & \texttt{maxLevel} & 10 & maximum octree level \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\replaced{Since builder threads reserve node slots concurrently, the node table is pre-allocated using an upper bound on the number of nodes produced from $N$ points, where $N$ denotes the number of points in the (sub)tree being built and $\mathrm{start}$ its starting level:}{For an in-memory build, the node table is pre-allocated using}
+% [SP] Equation revised to match treeNodeBound() in OocCloud.cpp.
+% Previous version:
+%   \min\!\left(\sum_{\ell=\mathrm{start}}^{D}8^{\ell},\, 8\frac{N}{I}+9\right).
+\begin{equation}
+  \min\!\left(\sum_{k=0}^{D-\mathrm{start}}8^{k},\,
+  8\left\lceil\frac{N}{I}\right\rceil+1\right).
+  \label{eq:node-bound}
+\end{equation}
+
+\dani{manca la definizione di $N$}
+
+\added{The first term is the size of a complete octree between levels $\mathrm{start}$ and $D$. The second follows from the fact that each internal node retains exactly $I$ points and that every point belongs to a single node: there are at most $N/I$ internal nodes, and every node other than the root is a child of one of them.} The second bound requires $I<L$: an internal node then always retains
+exactly $I$ points. This strict inequality is therefore a correctness
+constraint rather than a tuning recommendation. \added{In the streaming builder, the same bound is evaluated for each sector subtree and summed.}
+
+\added{The bound is distribution-independent and therefore conservative: on the tested field datasets it exceeds the actual node count by a factor of 12--16, and the unused slots account for less than 0.2\% of the file size. Because payload offsets are fixed before construction, the unused slots remain in the file as a zero-filled gap between the node table and the point payload. This gap could be removed by writing the node table after the payload and storing its offset in the header, so that no space would need to be reserved in advance; this alternative layout requires a change to the file format and will be the subject of further investigation.}
+
+\smallskip\noindent\textbf{\added{Parameter selection.}}
+\deleted{The GUI exposes the parameters when a raw LAS or E57 file is opened through \emph{File $>$ Open cloud}. The import dialog provides one spinbox per parameter, with ranges $I\in[1,300000]$, $L\in[1,10^7]$, and $D\in[1,24]$; their tooltips describe the corresponding trade-offs. An invalid combination displays the validation message and keeps the dialog open. Cancelling aborts the import. If an OOC1 file with the same name already exists, the user may reuse it; in that case its stored parameters are retained and no dialog is shown. Headless conversion is available through \texttt{OocViewer --import <src> [out.ooc]} with the optional arguments \texttt{--internal-max N}, \texttt{--leaf-max N}, \texttt{--max-level N}, and \texttt{--streaming}. Opening a raw source from the startup chooser or by passing it directly when launching the viewer uses the defaults without showing the dialog.}
+\dani{troppo tecnico qui - al più aggiungerei una sezione gui e cli alla fine}
+
+\deleted{Both GUI and CLI validation enforce $I\geq1$, $L\geq1$, $D\geq1$, $I<L$, $I\leq300000$, and $D\leq24$. The upper bound on $I$ matches the smallest interactive point budget, since the root is always drawn; the depth cap reflects float32 spatial precision. Dataset-size-dependent guidance for $I$ and for the depth needed to reach the leaf capacity remains advisory, because validation does not depend on the input point count.}
+
+\deleted{The viewer does not read $I$, $L$, or $D$ when selecting nodes at runtime; it identifies leaves from the absence of children. The stored values are shown in the storage-metrics panel, while version-1 files display the defaults flagged as assumed. The only indirect coupling is startup preload: levels 0--2 contain at most 73 internal nodes, each with at most $I$ points, for an upper bound of approximately $73I\times16$ bytes of point data.}
+
+\added{The parameters are selected when a LAS or E57 source is converted, either interactively through an import dialog or through a headless command-line conversion; when no choice is made, the defaults in Table~\ref{tab:params} are used. Validation enforces $I<L$ together with upper bounds on $I$ and $D$: $I$ may not exceed the smallest interactive point budget, since the root node is always drawn, and $D$ is limited by the spatial resolution of single-precision coordinates. Guidance that depends on the size of the input is shown to the user but is not enforced.}
+
+\added{Once the file has been built, the parameters no longer affect runtime behaviour. Node selection identifies leaves from the structure of the tree rather than from $L$ or $D$, so a dataset remains readable regardless of the configuration used to produce it. The only indirect effect concerns startup, when the three upper levels are preloaded: these contain at most $1+8+64=73$ internal nodes and therefore at most $73I$ points, which bounds the initial memory footprint.}
+
+\smallskip\noindent\textbf{\added{File layout.}}
+\label{sec:methods-format}
+\deleted{The current OOC1 layout is version 3. It begins with a 256-byte header, followed by the complete array of 80-byte \texttt{NodeDesc} records and, when attributes are present, a parallel array of 16-byte \texttt{NodeAttrDesc} records. After padding to a 64-byte boundary, the file stores the point payload, the attribute payload, metadata-blob payloads, and the blob directory. Points use fixed 16-byte \texttt{Point3f} records. The header stores a double-precision coordinate origin, the build parameters, offsets to the attribute table and metadata directory, the attribute schema, stride and flags, the source format, and reserved space.}
+\dani{in che senso? vedo che ne parla anche dopo ma non capisco a cosa riferice il versioning}
+
+\deleted{The header is versioned and must be sized before seeking to the node array. Version 1 uses a 48-byte header and does not store build parameters; readers report the assumed values 8000, 50000, and 10. Version 2 uses 64 bytes and adds \texttt{internalMax}, \texttt{leafMax}, and \texttt{maxLevel}, plus two reserved words. Version 3 uses 256 bytes, with its first 64 bytes byte-identical to version 2, and adds the coordinate origin, attribute and metadata information described above. The \texttt{NodeDesc} layout remains 80 bytes in all these files, and the rendering point payload and traversal are unchanged from version 2.}
+
+\added{An OOC1 dataset is stored in a single file composed of a fixed-size header, the complete node table, and the point payload. The header records the build parameters, a double-precision coordinate origin, and the schema of optional per-point attributes. The node table stores the \texttt{NodeDesc} records of Section~\ref{sec:methods-index} contiguously, so that the complete topology can be loaded into memory independently of the payload; when attributes are present, it is followed by a parallel table of per-node attribute descriptors. The payload section stores the points of each node as a contiguous block, followed by attribute data and optional metadata.}
+
+\added{The format is versioned so that files produced by earlier releases of the converter remain readable. Successive versions extended the header, first to store the build parameters and then to include the coordinate origin, attribute, and metadata information, while the node record and the point layout used for rendering were left unchanged. For files that predate the storage of build parameters, the default values are reported as assumed.}
+
+\smallskip\noindent\textbf{\added{Data access.}}
+\deleted{Point payloads are stored uncompressed in the layout used by the renderer. The file is memory-mapped once at load using \texttt{MAP\_SHARED}. Random-access advice is used because LOD traversal does not follow file order. Callers access each node's points through a pointer into the mapping, without decoding, intermediate buffers, or per-node allocations. The header and node array are loaded separately into memory. The operating system's page cache manages access to the mapped payloads.}
+
+\deleted{Compressed payloads must instead be decoded before their coordinates can be read. COPC uses LAZ and Potree~2.0 uses Brotli~\mbox{\cite{copc2021,potreeformat}}. The interface supports both access modes. If a backend cannot provide a direct pointer, the zero-copy accessor returns null and the caller falls back to buffered access.}
+
+\deleted{Zero-copy access ends at the mapped file. To build a frame, the renderer still copies selected points into one contiguous buffer for a single draw call. Masking and recolouring are applied before GPU upload. Memory mapping avoids decoding, but does not remove this copy.}
+
+\deleted{Every format considered here requires acquired point clouds to be converted before use. COPC and Potree rely on their own external converters; OOC1 conversion is available through the viewer's import dialog, the headless command-line interface, and the automatic import path that uses the default parameters.}
+
+\added{Point payloads are stored uncompressed as fixed-size 16-byte records, in the same layout consumed by the renderer. The file is memory-mapped at load time, and the points of a node are accessed through a pointer into the mapping, without decoding, intermediate buffers, or per-node allocations; residency of payload pages is delegated to the operating system's page cache. Formats with compressed payloads, such as COPC (LAZ) and Potree~2.0 (Brotli), must instead decode each block before its coordinates can be read~\cite{copc2021,potreeformat}. The access interface supports both modes: when a backend cannot expose a direct pointer, callers fall back to buffered access.}
+
+\added{Direct access removes decoding cost but not all data movement: to issue a single draw call, the renderer still copies the selected points into one contiguous buffer, where masking and recolouring are applied before GPU upload. The main cost of the design is storage, since uncompressed records produce larger files than compressed formats. As with COPC and Potree, a conversion step is required before a dataset can be used; in \toolname{} this step is integrated into the viewer and is also available in a headless command-line mode.}
+
+\smallskip\noindent\textbf{\added{Construction.}}
+\deleted{Figure~\ref{fig:ooc-build} summarises the streaming build pipeline and the recursive construction of each sector subtree.}
+
+\deleted{Builder threads write payloads through a positional file handle (\texttt{pwrite}, or its Windows equivalent) rather than a buffered stream, since each thread targets a disjoint byte range and a shared stream would require a mutex around every write, serialising the build. The only shared mutable state in the parallel phase is two atomic bump allocators, one for output byte ranges and one for node indices: each thread reserves its slice with a single fetch-and-add and then proceeds without locking. The node allocator draws from the pre-sized array introduced earlier; if that bound is ever exceeded, it raises a failure flag rather than growing.}
+
+\deleted{Inputs larger than available memory are handled by a two-pass streaming builder. The first pass streams the data once, splitting it into sector files by a two-level octant subdivision; points are binned locally per thread and merged after each batch, so no lock is held during classification. The second pass builds each sector independently as its own subtree, scheduling sectors in waves sized so that their combined projected peak memory stays within a measured fraction of free system memory. A final serial pass then assembles the topmost levels, whose child masks span multiple sectors and so cannot be completed until every sector is done. The root receives at most $I$ points in total, with a quota of $I/8$ from each populated level-0 octant. Each level-1 node concatenates quotas obtained by dividing $I$ among its populated sectors. Deeper nodes follow the in-memory rule, so every internal node retains at most $I$ points. The pass then writes the final header in place of the placeholder.}
+
+\added{Two construction strategies are provided (Figure~\ref{fig:ooc-build}). When the input fits in memory, the octree is built in parallel following the recursive rule of Section~\ref{sec:methods-index}. Each thread writes node payloads directly to disjoint regions of the output file, and the only coordination between threads is the atomic reservation of output space and node indices, so no locks are held during the build. The node table is pre-allocated using the bound of Equation~\ref{eq:node-bound}; exceeding it is reported as a failure rather than handled by reallocation.}
+
+\added{Inputs larger than the available memory are processed by a two-pass streaming builder. The first pass reads the source once and distributes the points into spatial sectors obtained by two levels of octant subdivision. The second pass builds each sector as an independent subtree; sectors are processed in groups whose estimated peak memory is kept within a fraction of the free system memory, so that the memory required does not grow with the input size. A final pass assembles the upper levels of the tree, which span several sectors, by combining an equal quota of samples from each populated sub-region, so that every internal node, including the root, retains at most $I$ points. The header is written last, completing the file.}
+
+\input{ooc-build-diagram.tex}
+%\paragraph*{Rendering}
+\subsection{\added{View-Dependent Rendering}}
+\label{sec:methods-rendering}
+The renderer must represent the whole visible cloud under a fixed point
+budget. Assigning the same number of points to every node, or refining only
+the largest projected nodes, does not produce a uniform image: nodes with a
+similar screen footprint may contain very different numbers of points, and
+near and distant regions do not contribute equally to perceived detail.
+The objective is therefore a complete visible cut with a balanced
+screen-space density, rather than a uniform octree depth or an equal
+allocation per node. Figure~\ref{fig:rendering-budget} summarises the
+selection and allocation process.
+
+\input{rendering-budget-diagram.tex}
+
+For each visible node, the bounding sphere is projected and clipped to the
+viewport to obtain its screen footprint $A_{\mathrm{px}}(n)$. Given a target
+point spacing $s$ in pixels, the number of points required to cover that
+footprint is
+\begin{equation}
+  \mathrm{need}(n) = \max\!\bigl(1,\, A_{\mathrm{px}}(n)/s^{2}\bigr)
+  \label{eq:need}
+\end{equation}
+This area-based demand expresses the desired visual density and adapts to
+distance, field of view, and viewport resolution.
+
+The traversal starts from the root and replaces one node at a time with its
+visible children. A node is removed only when its children take its place,
+so the selected cut always covers the complete visible volume. Refinement
+priority is based on the ratio between perceptual demand and the points
+currently available at the node:
+\begin{equation}
+  \mathrm{hunger}(n) = \frac{\mathrm{need}(n)}{\max(1,\,|n|)},
+  \label{eq:starve}
+\end{equation}
+which identifies the regions that are most undersampled on screen. The node
+with the greatest hunger is refined first. Refinement stops when the current
+level provides sufficient coverage relative to its children, using the
+criterion $\mathrm{need}(n)\leq\sqrt{|n|\sum_i|c_i|}$. It also stops when a
+selection ceiling is reached. Because nodes are processed in hunger order,
+the remaining variation follows perceptual demand rather than traversal
+order.
+
+Selection uses a ceiling larger than the final draw budget $B$ to keep the
+chosen cut spatially distributed. The final budget is then shared among
+the selected nodes instead of removing complete regions.
+
+First, each node is given an upper limit:
+\begin{equation}
+  \mathrm{cap}(n)=\min\!\bigl(\mathrm{need}(n),|n|\bigr).
+  \label{eq:cap}
+\end{equation}
+This prevents the renderer from assigning more points than the node contains
+or more than its projected area requires.
+
+Each selected node also receives a small minimum allocation,
+$\varphi(n)=\min(\varphi_{\min},\mathrm{cap}(n))$. This keeps every selected
+region visible and prevents holes in the image.
+
+The remaining points are distributed according to the weight
+\begin{equation}
+  w(n) = \frac{\mathrm{need}(n)}{\bigl(d(n)/d_{\mathrm{ref}}\bigr)^{\gamma}},
+  \label{eq:weight}
+\end{equation}
+where $d_{\mathrm{ref}}$ is the distance of the nearest selected node. A
+larger screen-space demand increases the weight. The distance term moves
+more of the reduction towards distant regions.
+
+Finally, the number of points taken from node $n$ is
+\begin{equation}
+  t(n) = \operatorname{clamp}\!\bigl(\lambda w(n),\,
+  \varphi(n),\,\mathrm{cap}(n)\bigr).
+  \label{eq:take}
+\end{equation}
+The common scale $\lambda$ is chosen so that $\sum_n t(n)=B$. Thus, the
+allocation uses the available budget while respecting both the minimum and
+maximum assigned to every node.
+
+Nodes selected but not yet resident are requested asynchronously while their
+nearest cached ancestor is drawn in their place, so a region remains visible
+at a coarser resolution rather than disappearing. The upper levels are
+preloaded at startup, and completed requests are grouped before rebuilding
+the frame.
+
+All selected nodes are merged into a single poly-vertex cell and drawn as one
+actor. A lower budget is used while the camera moves and a higher budget is
+used for the still view, trading temporary detail for responsiveness while
+preserving the same perceptual allocation strategy.
+
+\subsection{\replaced{Local Point-Cloud Processing}{Tools}}
+\label{sec:methods-query}
+Beyond loading and drawing the full cloud, OocViewer provides a set of
+interactive tools for selecting, searching, cleaning and segmenting points.
+Each follows the same topology-first principle as the renderer: node
+metadata is consulted first to discard the parts of the tree that cannot
+contribute to the result, and point payload is loaded only for the nodes
+that survive this pruning, so cost tracks the size of the answer rather than
+the size of the dataset.
+
+Two tools support region selection. A lasso tool accepts an arbitrary
+polygon drawn in screen space and tests each node's projected bounding box
+against it before testing any point, discarding whole subtrees that fall
+outside the polygon without reading their payload. A planar-region tool
+instead grows a selection from local geometry: a plane is fitted by RANSAC
+to a small seed neighbourhood, and the selection is expanded by a
+breadth-first traversal of spatially adjacent nodes, admitting a node only
+while its points remain compatible with the fitted plane within a distance
+and orientation tolerance. This isolates flat surfaces --- walls, road
+segments, facades --- directly from the octree without a prior full-cloud
+segmentation pass.
+
+A neighbour-search tool answers k-nearest-neighbour and radius queries by
+branch-and-bound traversal: each node's minimum possible distance to the
+query point lower-bounds the distance of any point it can contain, so nodes
+are visited in order of increasing bound and skipped entirely once that
+bound exceeds the distance of the current worst accepted candidate. As with
+the LOD traversal, the bound is computed from the bounding box alone, so
+most of the tree is discarded before any payload is touched.
+
+Cleaning is handled by two purpose-built detectors. A noise filter runs in
+two passes: the first identifies candidate regions from density anomalies
+computed over stored point counts and node volumes, without loading
+payload; the second loads only the flagged regions and classifies isolated
+clusters by the eigenvalue ratios of their local covariance, separating
+locally planar or linear structure from the unstructured blobs
+characteristic of scanner noise. A second, specialised detector targets a
+recurring artifact of handheld and mobile acquisition, in which operator or
+platform motion during a scan leaves elongated, braid-like trails of
+misplaced points; these are identified from their characteristic elongation
+and flagged for review independently of the general noise filter.
+
+Semantic segmentation is provided by a classifier built on KPConv \cite{thomas2019kpconv}, a
+point-based convolutional network, exported to ONNX and executed locally
+rather than through an external service. The cloud is partitioned into
+overlapping spherical tiles sized to the network's receptive field; each
+tile is inferred independently and the resulting per-point class
+predictions are merged back into the octree. The shipped model assigns ten
+semantic classes and was trained on outdoor mobile-mapping data from the
+Paris-Lille-3D benchmark \cite{roynard2018parislille}; the network itself is a replaceable component
+rather than a contribution of this work, and can be substituted with a
+model retrained on a different acquisition modality without changes to the
+tiling or merging pipeline.
+
+The outputs of selection, cleaning and segmentation are recorded in a
+sparse per-point mask rather than by rewriting the file: labels are stored
+in a small sidecar alongside the original data and merged transparently on
+load, so repeated editing sessions accumulate without modifying,
+duplicating or reordering the underlying point data. The same
+node-metadata-first, payload-on-demand structure also backs a standalone
+density map, computed cheaply from node counts and refined with a
+per-point voxel-hash estimate only where finer resolution is requested; the
+noise filter's first pass is one consumer of this map, but it is also
+exposed directly for inspection of acquisition coverage.
+
+%------------------------------------------------------------------------
+% ─────────────────────────────────────────────────────────────────────────────
+\section{Benchmarks}
+\label{sec:benchmarks}
+
+Section~\ref{sec:methods} motivates OocViewer's design choices --- a flat
+octree, uncompressed fixed-size payload records, mmap-based access --- from
+their effect on what a traversal has to do. This section measures whether
+those choices translate into a difference in wall-clock cost, whether that
+difference holds as $N$ grows by several orders of magnitude, and whether it
+survives the move from synthetic to field-collected data. All figures below
+are single-machine measurements (Apple M1, 16\,GB RAM, macOS/APFS). The
+cold-cache costs reported later in this section originate in page-fault
+handling under a memory mapping, so a different filesystem, page-cache
+policy, or storage medium would be expected to shift the absolute latencies
+by changing how aggressively the operating system clusters and prefetches
+those faults; the relative ordering between backends, which tracks each
+format's own access pattern rather than the platform underneath it, is the
+more portable result, and specific points below where a platform dependency
+is likely are flagged as such.
+
+Figure~\ref{fig:benchmark-overview} summarises the benchmark suite and the
+purpose of each test.
+
+\input{benchmark-diagram.tex}
+
+\label{sec:bench-method}
+Four backends are compared: OOC1 (Section~\ref{sec:methods-format}), COPC
+via its reference LAZ~1.4 encoding~\cite{copc2021}, and Potree~1.x and
+Potree~2.0 via their respective official converters~\cite{schutz2016potree,
+schutz2020octree}. A synthetic corpus of nine sizes, $10^{5}$ to
+$4\times10^{7}$ points, is generated once as uniformly random positions
+within a fixed $500\times500\times80\,\mathrm{m}$ extent with colour derived
+from height, and converted identically into all four formats, so that size
+is the only variable across the sweep. A second corpus of three
+field-collected datasets (Table~\ref{tab:datasets}) extends the size range
+by a further $32\times$ and tests whether conclusions drawn on uniform
+synthetic data hold on real, non-uniformly distributed scans; the one that
+arrives as E57 is translated to LAS once with PDAL before the COPC and
+Potree conversions, a cost reported separately since it is specific to the
+source format, not to the destination backend.
+
+\begin{table}[t]
+\centering
+\caption{The three field-collected datasets used below, in increasing
+  point count.}
+\label{tab:datasets}
+\small
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lrl}
+\toprule
+\textbf{Dataset} & \textbf{Points} & \textbf{Source} \\
+\midrule
+Piazza del Duomo (Catania)      & 20{,}081{,}682    & LAS, terrestrial, RGB \\
+Chiesa di Donna Lina (Matera)   & 485{,}978{,}662   & E57, merged multi-scan \\
+Urban LiDAR survey (Catania)    & 1{,}282{,}864{,}155 & LAS, 33\,GB on disk \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Every backend is driven through the same instrumented access pattern: a
+breadth-first descent from the root, budgeted by point count rather than by
+octree level, since two backends can shape their trees differently and
+``levels 0--2'' would then not represent the same amount of work in each.
+Three quantities are reported. \emph{Open} parses the file's index only, no
+payload touched. \emph{First frame} descends the tree up to a $10^{6}$-point
+budget --- the coarse preload a viewer must have resident before it can draw
+anything. It is measured with the relevant file data removed from the
+operating system's cache before each run (\emph{cold}, median of three)
+and with the same data already cached (\emph{warm}, best of three).
+\emph{Traversal}
+descends up to a $2\times10^{7}$-point budget, best of three repeats,
+mirroring the LOD refinement of Section~\ref{sec:methods-rendering}; on
+inputs whose point count exceeds this budget, only the points the budget
+allows are compared, and throughput above that threshold is not
+extrapolated to the rest of the file. After each traversal, decoded extent
+and mean colour are compared across backends (and, when the budget covers
+the whole file, point count and a coordinate checksum as well) to confirm
+that a timing difference reflects access cost and not a backend silently
+decoding a different subset of the data. All four backends are read by 32
+concurrent readers by default, the same reader count OocViewer itself now
+uses for node loading (four times the test machine's 8 logical cores, since
+that work is page-fault-wait bound rather than CPU-bound, see
+Section~\ref{sec:methods-rendering}); a sweep over 4--128 readers on the
+field datasets found wall-clock time still improving past the physical core
+count and flattening out around this figure.
+
+\smallskip\noindent\textbf{Construction cost.} OOC1 is the fastest to build at
+every synthetic size tested. At $4\times10^7$ points, construction takes
+7.4\,s for OOC1, 122.6\,s for COPC, 241.8\,s for Potree~1.x, and
+413.2\,s for Potree~2.0. Conversion of inputs larger than RAM is assessed
+separately below.
+
+\smallskip\noindent\textbf{Traversal throughput.}
+Table~\ref{tab:bench-throughput} and Figure~\ref{fig:throughput-scaling}
+report steady-state throughput at the $2\times10^7$-point budget directly:
+OOC1 reads at 1733--1909\,Mpts/s across every synthetic and field dataset
+tested, Potree~1.x sits at 457--616\,Mpts/s and Potree~2.0 at
+632--818\,Mpts/s, and COPC reads at 15.2--19.4\,Mpts/s --- roughly two
+orders of magnitude slower than OOC1, consistent with the decode cost its
+LAZ payload trades against on-disk size~\cite{copc2021,potreeformat}: OOC1
+and the Potree formats hand back memory-resident or lightly-packed records,
+while COPC must entropy-decode each accessed chunk first.
+
+\begin{table}[t]
+\centering
+\caption{Steady-state traversal throughput (Mpts/s) at the $2\times10^7$-point
+  budget, on the largest synthetic size and on all three field datasets.}
+\label{tab:bench-throughput}
+\small
+\setlength{\tabcolsep}{5pt}
+\begin{tabular}{lrrrr}
+\toprule
+\textbf{Backend} & \textbf{Synth.\ 20M} & \textbf{Piazza} & \textbf{D.\ Lina} & \textbf{Catania} \\
+\midrule
+OOC1       & 1733.3 & 1902.4 & 1908.9 & 1780.1 \\
+COPC       & 15.2   & 19.4   & 15.6   & --- \\
+Potree~1.x & 456.9  & 585.6  & 616.3  & 613.5 \\
+Potree~2.0 & 632.0  & 791.0  & 817.9  & 812.9 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{Figs/fig_throughput_scaling-latest.png}
+\caption{Steady-state traversal throughput vs.\ cloud size $N$ (log--log
+  axes), at the $2\times10^7$-point budget. Lines are the synthetic sweep
+  (nine sizes, $10^5$--$4\times10^7$); open markers are the three field
+  datasets, plotted at their true size to show whether the synthetic trend
+  extrapolates.}
+\label{fig:throughput-scaling}
+\end{figure}
+
+The three field datasets test whether the synthetic results hold on
+real scans with non-uniform point distributions. OOC1
+tracks its synthetic throughput within about $10\%$ on all three real
+scans, despite the largest field dataset exceeding the synthetic sweep's
+maximum size by a factor of 32. COPC and Potree~2.0 read faster still on
+the field datasets, by roughly $3$--$29\%$ over their synthetic figure
+depending on the scan. Potree~1.x departs the most: it reads $28$--$35\%$
+faster on every field dataset than on the synthetic sweep at the same
+budget --- the largest margin of the four backends --- and the cause is
+not identified here.
+
+\smallskip\noindent\textbf{Beyond the budget.} The $2\times10^7$-point budget above is a
+small fraction of the two largest files: $1.6\%$ of Catania1's
+$1.28\times10^9$ points, $4.1\%$ of Donna Lina's $4.86\times10^8$, chosen to
+compare backends on equal work rather than to represent a full scan.
+Repeating the traversal without a cap (Table~\ref{tab:bench-fullscale},
+Figure~\ref{fig:fullscale-throughput}) shows the throughput above does not
+extrapolate to one: OOC1 falls by $10.6$--$12.3\times$ and Potree~2.0 by
+about $20.5\times$, while Potree~1.x falls by a much smaller
+$3.0$--$3.1\times$, enough to leave it clearly ahead of OOC1 at full scale
+($202.1$ vs.\ $152.3$\,Mpts/s on Catania1; $197.8$ vs.\ $158.4$\,Mpts/s on
+Donna Lina) despite reading well under half as fast at the smaller budget.
+COPC is unaffected, consistent with a cost that was already CPU-bound
+rather than I/O-bound. The mechanism is the same one behind the cold/warm
+gap below: a file larger than the machine's RAM cannot stay cached, so an
+uncapped scan pays the cold cost on nearly every node instead of only the
+first one. In practice this matters less than the raw numbers suggest,
+since the viewer's refinement loop never requests more than a
+bounded amount per frame (Section~\ref{sec:methods-rendering}) --- the
+cache-resident regime measured at $2\times10^7$ points is the one it
+actually operates in.
+
+\begin{table}[t]
+\centering
+\caption{Traversal throughput (Mpts/s) at the $2\times10^7$-point budget
+  versus the full file, on the two field datasets whose payload exceeds the
+  16\,GB test machine's physical memory.}
+\label{tab:bench-fullscale}
+\small
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lrrrr}
+\toprule
+& \multicolumn{2}{c}{Catania1 (1.28\,B pts)} & \multicolumn{2}{c}{D.\ Lina (486\,M pts)} \\
+\textbf{Backend} & @20M & full file & @20M & full file \\
+\midrule
+OOC1       & 1613.4 & 152.3 & 1947.8 & 158.4 \\
+COPC       & ---    & ---   & 15.6   & 14.7  \\
+Potree~1.x & 597.3  & 202.1 & 615.5  & 197.8 \\
+Potree~2.0 & 798.6  & 38.7  & 820.6  & 40.1  \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{Figs/fig_fullscale_throughput-latest.png}
+\caption{Traversal throughput at the $2\times10^7$-point budget versus the
+  full, uncapped file, on the two field datasets larger than the test
+  machine's RAM. Potree~1.x's smaller fall-off leaves it ahead of OOC1 at
+  full scale on both datasets, despite reading well under half as fast at
+  the budgeted size; COPC's cost was already CPU-bound and is essentially
+  unaffected by the cap.}
+\label{fig:fullscale-throughput}
+\end{figure}
+
+\smallskip\noindent\textbf{Cache state and first-frame latency.} First-frame latency
+depends on whether the touched pages are already resident, and by how much
+depends sharply on the backend (Table~\ref{tab:bench-firstframe}, synthetic
+sweep, $N\!\geq\!10^6$). Warm, OOC1 is flat at 2.6\,ms regardless of
+$N$ and is the fastest of the four; COPC keeps growing with $N$ even warm,
+since its cost is decode rather than I/O. Cold, OOC1's latency is
+8.3--9.8$\times$ its warm figure, Potree~2.0's is 4.4--5.3$\times$,
+Potree~1.x's is 2.0--5.0$\times$, and COPC's is essentially unchanged
+($1.0\times$) --- consistent with a cost that is already CPU-bound. This
+pass is single-threaded by construction, so it is unaffected by the reader
+count discussed above.
+
+Potree~1.x is also the only backend whose \emph{absolute} cold latency falls
+as $N$ grows (34.1 to 11.2\,ms), the opposite of every other backend in
+Table~\ref{tab:bench-firstframe}. Its converter sizes each node's sampling
+grid from the bounding box alone, not from the point count, so over a fixed
+spatial extent a denser input fills the same near-root grid cells more
+completely instead of pushing detail into deeper, additional levels: at
+$N=4\times10^{7}$ the root and its first two children already exceed the
+$10^{6}$-point budget, against dozens of node files at $N=10^{6}$, where the
+same nodes are sparse and satisfying the budget requires descending much
+further into the tree. Because each node is a separate file, first-frame
+cost here tracks nodes opened rather than bytes read, so the denser dataset
+is faster to preload despite being $40\times$ larger.
+
+\begin{table}[t]
+\centering
+\caption{First-frame latency (ms) at $N=10^6$ and $N=4\times10^7$ synthetic
+  points, cold (pages explicitly evicted beforehand, median of three) and
+  warm (pages resident, best of three).}
+\label{tab:bench-firstframe}
+\small
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{lrrrr}
+\toprule
+& \multicolumn{2}{c}{$N=10^6$} & \multicolumn{2}{c}{$N=4\times10^7$} \\
+\textbf{Backend} & cold & warm & cold & warm \\
+\midrule
+OOC1       & 22.0  & 2.6   & 25.7  & 2.6 \\
+COPC       & 373.5 & 363.3 & 907.9 & 876.2 \\
+Potree~1.x & 34.1  & 6.9   & 11.2  & 5.7 \\
+Potree~2.0 & 34.0  & 6.4   & 34.4  & 7.9 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+OOC1 groups reads within each node's contiguous point block, allowing the
+operating system to fetch adjacent data together even when traversal jumps
+between nodes. On the tested macOS/APFS system with NVMe storage, cold
+first-frame latency is 22.0--25.7\,ms, compared with 2.6\,ms for cached
+data (Table~\ref{tab:bench-firstframe}). These results reflect the cost
+of disk access in addition to processing and may differ on other platforms.
+
+\smallskip\noindent\textbf{Memory-bounded conversion.} Construction of the largest field
+dataset ($1.28\times10^9$ points, 33\,GB on disk) was attempted with all
+four backends on the 16\,GB test machine. OOC1's streaming builder, which
+bounds peak memory to a measured fraction of free system memory
+independently of input size, and both Potree converters completed without
+incident. The COPC encoder did not: the conversion was monitored throughout
+and terminated automatically once system-wide swap usage, sampled every
+five seconds, had grown by more than 2\,GB since the process started --- a
+threshold it crossed after growing 2749\,MB in under one minute. This is an
+outcome of the specific encoder invoked here (PDAL's \texttt{writers.copc})
+on this input and this machine, not a property of the COPC container format
+itself, which does not preclude an out-of-core encoding strategy; no
+attempt was made to test an alternative encoder or a machine with more
+available memory.
+
+
+%-------------------------------------------------------------------------
+\section{Conclusions}
+\label{sec:conclusions}
+
+We presented OocViewer, a desktop system for the visualization and local
+processing of point clouds larger than main memory. Its common spatial
+index interface supports native OOC1 datasets alongside COPC and
+Potree~1.x and~2.0, allowing the viewer to work with existing conversion
+and indexing tools. For LAS and E57 inputs, the system also provides an
+out-of-core conversion pipeline that builds an uncompressed octree.
+The resulting layout favours direct point access over storage compactness.
+
+View-dependent streaming loads the nodes needed for the current view,
+while budgeted refinement maintains visible coverage and prioritises
+regions with low screen-space point density. The same separation between
+the resident index and disk-backed points supports local selection,
+nearest-neighbour search, primitive fitting, and the application of
+deep-learning models to dataset regions that fit in memory. These
+operations can therefore use the same access infrastructure without
+requiring the complete cloud to be loaded at once. The intended workflow
+is dynamic local inspection at an appropriate level of detail, not
+simultaneous access to all full-resolution points.
+
+In the budgeted, cache-resident tests on synthetic and field datasets,
+OOC1 provides the highest traversal throughput and lowest warm preload
+latency among the tested backends. Its streaming builder also completes
+conversion of a 1.28-billion-point dataset on the 16\,GB test machine.
+These results support the use of the proposed representation for repeated
+access to a limited working set, as required by local visualization and
+processing.
+
+Uncapped full-file traversals serve as stress tests outside the primary
+interactive workload. When the scanned payload exceeds RAM, throughput
+falls substantially for OOC1 and both Potree formats. OOC1 remains
+competitive with Potree~1.x, which is faster on the two reported full
+scans. Cold preload can also favour Potree~1.x. These cases delimit the
+performance advantage rather than establish a general ranking of formats.
+A point budget limits the work requested but does not guarantee that the
+requested data are already cached, particularly when entering a new region.
+
+These results support uncompressed, directly accessible storage as a
+practical choice for repeated local access, at the cost of larger files
+and an initial conversion step. The evaluation concerns data access and
+construction on a single hardware and operating-system configuration;
+it does not establish end-to-end performance for every rendering or
+analysis task. Further evaluation should cover additional platforms and
+measure complete interactive and local-processing workflows, including
+deep-learning inference.
+
+%-------------------------------------------------------------------------
+% bibtex
+%\bibliographystyle{eg-alpha-doi}
+%\bibliography{egbibsample}
+
+% biblatex with biber
+\printbibliography
+
+%-------------------------------------------------------------------------
+%Color tables are no longer required for purely electronic publications.
+\newpage
+
+
+\begin{figure*}[tbp]
+  \centering
+  \mbox{} \hfill
+  % the following command controls the width of the embedded PS file
+  % (relative to the width of the current column)
+  \includegraphics[width=.3\linewidth]{sampleFig}
+  % replacing the above command with the one below will explicitly set
+  % the bounding box of the PS figure to the rectangle (xl,yl),(xh,yh).
+  % It will also prevent LaTeX from reading the PS file to determine
+  % the bounding box (i.e., it will speed up the compilation process)
+  % \includegraphics[width=.3\linewidth, bb=39 696 126 756]{sampleFig}
+  \hfill
+  \includegraphics[width=.3\linewidth]{sampleFig}
+  \hfill \mbox{}
+  \caption{\label{fig:ex3}%
+           For publications with color tables (i.e., publications not offering
+           color throughout the paper) please \textbf{observe}:
+           for the printed version -- and ONLY for the printed
+           version -- color figures have to be placed in the last page.
+           \newline
+           For the electronic version, which will be converted to PDF before
+           making it available electronically, the color images should be
+           embedded within the document. Optionally, other multimedia
+           material may be attached to the electronic version. }
+\end{figure*}
+
+\end{document}

@@ -1,111 +1,440 @@
 #pragma once
+#include "ICloudSource.h"     // Point3f, NodeDesc, ICloudSource, CloudMetrics
+#include "OocFormat.h"        // OocHeader, NodeAttrDesc, OocBlob, OocSourceInfo
 #include <QString>
 #include <vector>
 #include <functional>
 #include <cstdint>
 #include <cstddef>
+#include <cstring>
 #include <fstream>
 #include <atomic>
 
-// ── Point layout: 16 bytes (3×float + 3×uint8 + 1 pad) ─────────────────────
-struct Point3f {
-    float   x, y, z;
-    uint8_t r, g, b, pad;
-};
-static_assert(sizeof(Point3f) == 16);
+// Point3f and NodeDesc now live in ICloudSource.h, so that the COPC backend can
+// share them; this header still pulls them in for every existing includer.
+// The on-disk header, blob directory and attribute descriptors live in
+// OocFormat.h, which is the file to read for the format contract itself.
 
-// ── Octree node descriptor (80 bytes, lives in-memory after load) ────────────
-//   Each point belongs to EXACTLY ONE node (no duplicates).
-//   Internal nodes hold a coarse subsample; leaves hold all remaining points.
-struct NodeDesc {
-    uint64_t dataOffset;    // absolute byte offset of this node's points in file
-    uint32_t pointCount;    // number of points owned by this node
-    uint8_t  childMask;     // bit i set  → child i exists
-    uint8_t  pad[3];
-    int32_t  childIdx[8];   // global node index, -1 if absent
-    float    bmin[3];       // AABB min (local coords)
-    float    bmax[3];       // AABB max
-    int32_t  level;
-    int32_t  selfIdx;
-};
-static_assert(sizeof(NodeDesc) == 80);
+// ── PointSet — points and their attributes, moved as one ─────────────────────
+//
+//   The octree builder permutes points relentlessly: it samples them, compacts
+//   the survivors in place, counting-sorts them into octants and slices the
+//   result for its children. Every one of those permutations has to be applied
+//   to the attribute bytes too, or a point would end up wearing another point's
+//   intensity — a corruption that no assertion downstream would ever catch.
+//
+//   Binding the two arrays into one object with a shared index is what makes
+//   that impossible to get wrong by accident: there is no operation that moves
+//   a point without moving its attributes.
+//
+//   attr is a flat byte array of size() × stride bytes, NOT a vector of
+//   records: the stride is a runtime property of the source file (a LAS point
+//   record is 20–67 bytes and can carry arbitrary extra bytes), so there is no
+//   compile-time record type to hold.
+struct PointSet {
+    std::vector<Point3f> xyz;
+    std::vector<uint8_t> attr;
+    uint32_t             stride = 0;   // 0 ⇒ geometry only, attr stays empty
 
-// ── File header ──────────────────────────────────────────────────────────────
-static constexpr uint32_t OOC_MAGIC   = 0x434F4F31; // 'OOC1'
-static constexpr uint32_t OOC_VERSION = 1;
-static constexpr int      INTERNAL_MAX = 8000;   // points kept at each internal node
-static constexpr int      LEAF_MAX     = 50000;  // max points in a leaf
-static constexpr int      MAX_LEVEL    = 10;     // safety depth cap
+    size_t size()      const { return xyz.size(); }
+    bool   empty()     const { return xyz.empty(); }
+    bool   hasAttr()   const { return stride != 0; }
 
-struct OocHeader {
-    uint32_t magic;
-    uint32_t version;
-    uint64_t totalPoints;
-    float    globalBmin[3];
-    float    globalBmax[3];
-    uint32_t nodeCount;
-    uint32_t pad;
-    // Followed by nodeCount × NodeDesc, then 64-byte-aligned point data
+    uint8_t*       attrAt(size_t i)       { return attr.data() + i * stride; }
+    const uint8_t* attrAt(size_t i) const { return attr.data() + i * stride; }
+
+    void resize(size_t n) {
+        xyz.resize(n);
+        if (stride) attr.resize(n * stride);
+    }
+    void reserve(size_t n) {
+        xyz.reserve(n);
+        if (stride) attr.reserve(n * stride);
+    }
+    void clear() {
+        xyz.clear();
+        attr.clear();
+    }
+    // Releases capacity, not just contents: the builder relies on this to keep
+    // a node's working buffers from surviving into the recursion below it.
+    void release() {
+        std::vector<Point3f> deadP; deadP.swap(xyz);
+        std::vector<uint8_t> deadA; deadA.swap(attr);
+    }
+
+    // Appends point `i` of `src` (which must share this set's stride).
+    void append(const PointSet& src, size_t i) {
+        xyz.push_back(src.xyz[i]);
+        if (stride) attr.insert(attr.end(), src.attrAt(i), src.attrAt(i) + stride);
+    }
+
+    // dst ← src, within this set. Used by the in-place compaction passes, where
+    // dst ≤ src always holds, so the copy never clobbers an unread element.
+    void moveWithin(size_t dst, size_t src) {
+        xyz[dst] = xyz[src];
+        if (stride && dst != src)
+            std::memcpy(attrAt(dst), attrAt(src), stride);
+    }
+
+    // this[dstIdx] ← other[srcIdx]. Used by the counting-sort scatter.
+    void copyFrom(size_t dstIdx, const PointSet& other, size_t srcIdx) {
+        xyz[dstIdx] = other.xyz[srcIdx];
+        if (stride) std::memcpy(attrAt(dstIdx), other.attrAt(srcIdx), stride);
+    }
+
+    // A detached copy of [begin, begin+count) — the child slice cut out of a
+    // counting-sorted parent buffer.
+    PointSet slice(size_t begin, size_t count) const {
+        PointSet out;
+        out.stride = stride;
+        out.xyz.assign(xyz.begin() + static_cast<ptrdiff_t>(begin),
+                       xyz.begin() + static_cast<ptrdiff_t>(begin + count));
+        if (stride)
+            out.attr.assign(attr.begin() + static_cast<ptrdiff_t>(begin * stride),
+                            attr.begin() + static_cast<ptrdiff_t>((begin + count) * stride));
+        return out;
+    }
+
+    // Bytes one point occupies in RAM, used by the streaming memory budget.
+    uint32_t bytesPerPoint() const {
+        return static_cast<uint32_t>(sizeof(Point3f)) + stride;
+    }
 };
+
+// Values the v1 builder was hard-coded with. A v1 file does not record its
+// build parameters, so these are what it must be interpreted with — NOT the
+// current defaults, which may since have changed. Reinterpreting an old file
+// with new parameters would misdescribe it in the metrics panel and, worse,
+// feed a wrong internalMax to any bound derived from it.
+static constexpr uint32_t OOC_V1_INTERNAL_MAX = 8000;
+static constexpr uint32_t OOC_V1_LEAF_MAX     = 50000;
+static constexpr uint32_t OOC_V1_MAX_LEVEL    = 10;
+
+// ── OocBuildParams — the octree's shape, chosen at build time ────────────────
+//
+//   These govern how points are distributed across the tree. They are a
+//   property of the BUILT FILE, not of the binary reading it, so they are
+//   serialized into the header (v2+): a file built with leafMax=20000 stays
+//   correctly interpretable by a build whose defaults differ.
+//
+//   None of the three is free: each is bounded on both sides by a constraint
+//   that lives in a different part of the system. The derivations below are
+//   the rules; the numbers are what those rules evaluate to for a reference
+//   workload of N = 1e9 points. Change the workload and the numbers move — the
+//   rules do not.
+struct OocBuildParams {
+
+    // ── internalMax — points kept as the subsample at each internal node ─────
+    //
+    //   Bounded BELOW by the node-table allocation. treeNodeBound()'s
+    //   consumption bound is 8·(N/internalMax)+9 nodes, and nodes_ is *sized*
+    //   to that bound before the parallel phase (it cannot grow later without
+    //   invalidating references held by other threads). At 80 B/NodeDesc:
+    //
+    //       tableBytes ≈ 640 · N / internalMax
+    //
+    //   Holding that under 128 MiB at N = 1e9 needs internalMax ≥ ~4770.
+    //   Note the direction: a SMALLER internalMax inflates the allocation.
+    //   This is the constraint most likely to be violated by someone lowering
+    //   the value to "keep the coarse levels light".
+    //
+    //   Bounded ABOVE by the synchronous startup preload. LodManager's
+    //   constructor calls preloadTopLevels(2), which loads levels 0..2 —
+    //   at most 1+8+64 = 73 internal nodes — before the first frame:
+    //
+    //       preloadBytes ≈ 73 · internalMax · 16
+    //
+    //   Keeping that under 16 MiB needs internalMax ≤ ~14400. At the default
+    //   it is ~9.3 MB, which is a page-cache hit with mmap and a LASzip
+    //   decode with COPC — the latter is what actually sets the ceiling.
+    //
+    //   Also bounded above, but far more loosely, by rendering: the root is
+    //   always part of the LOD cut, and a node of the cut is READ whole even
+    //   when only a fraction of it is drawn (LodManager thins at upload time),
+    //   so the root should fit the smallest interactive budget, 300k points.
+    //   Non-binding at any sane value — see kInteractBudgetFloorPoints below.
+    //
+    //   ⇒ defensible window ≈ [4770, 14400]. 8000 sits mid-range.
+    uint32_t internalMax = 8000;
+
+    // ── leafMax — point ceiling above which a node is subdivided ─────────────
+    //
+    //   HONEST NOTE: unlike the other two, this default is EMPIRICAL. It is
+    //   not derived from any constraint below — it is a chosen granularity for
+    //   the LOD refinement step, and it should be re-tuned against measurements
+    //   rather than defended from first principles.
+    //
+    //   What IS derivable are the bounds it must stay inside:
+    //
+    //   Hard lower bound: leafMax > internalMax. treeNodeBound()'s consumption
+    //   bound assumes every internal node consumes exactly internalMax points
+    //   ("count > leafMax > internalMax, so the subsample always fills"). If
+    //   this is violated the bound stops being an upper bound and the
+    //   pre-allocated node table can overflow — the "Node count exceeded
+    //   estimate" failure. Enforced by validateBuildParams().
+    //
+    //   Soft upper bound from refinement cost: descending one level swaps a
+    //   parent for up to 8 children, which are READ whole — ~8·leafMax points
+    //   at the finest level — however few of them end up drawn. For that step
+    //   to be affordable in STILL mode:
+    //       8 · leafMax ≤ kMinStillBudget (2e6)  ⇒  leafMax ≤ 250'000.
+    //   The default clears this by 5×. It does NOT clear the same test against
+    //   the 300k interactive floor (8·50000 = 400k > 300k), so on a low-RAM
+    //   machine a drag that descends to the finest level reads more points than
+    //   it can draw. That is an I/O cost, not a correctness or coverage
+    //   problem: the budget is honoured by thinning each node at upload time
+    //   (LodManager::assignTakes), not by refusing to descend. Descent itself
+    //   is driven by on-screen need (LodManager::selectCut), so the finest
+    //   level IS reached while dragging when the camera is close enough to
+    //   genuinely need it.
+    uint32_t leafMax = 50000;
+
+    // ── maxLevel — depth cap ─────────────────────────────────────────────────
+    //
+    //   Bounded BELOW by the depth actually needed to get leaves under leafMax.
+    //   Under a uniform distribution that is L ≥ log8(N / leafMax); at
+    //   N = 1e9, leafMax = 5e4 that is L ≥ 4.8, so 5. Real data is clustered
+    //   and drives some cells deeper, so the surplus over that figure IS the
+    //   clustering headroom: each extra level absorbs another 8× local density
+    //   concentration. The default leaves 5 such levels (8^5 ≈ 32000×).
+    //
+    //   Bounded ABOVE by float32 geometry. Node bboxes are float32 and each
+    //   level bisects them, so after L levels the cell spans extent/2^L. Once
+    //   that approaches the float32 spacing near the coordinates themselves
+    //   (~2^-24 of their magnitude) the midpoint test stops discriminating and
+    //   deeper levels cannot separate anything ⇒ L ≲ 24.
+    //
+    //   It does NOT meaningfully affect the node-table allocation: raising it
+    //   grows treeNodeBound()'s structural term Σ8^k, but that term is the
+    //   min() loser against the consumption bound for any realistic N.
+    //
+    //   ⇒ defensible window ≈ [5, 24] for a billion-point cloud. 10 is
+    //   deliberately mid-range rather than minimal: the cost of excess depth
+    //   is nil (see above), the cost of too little is unsplittable mega-leaves.
+    uint32_t maxLevel = 10;
+
+    // The v1 builder's fixed configuration, for interpreting legacy files.
+    static OocBuildParams v1Defaults() {
+        return OocBuildParams{ OOC_V1_INTERNAL_MAX, OOC_V1_LEAF_MAX, OOC_V1_MAX_LEVEL };
+    }
+};
+
+// Smallest draw budget the LOD engine can ever run with — LodManager clamps the
+// interactive budget to this floor. Mirrored here (rather than included from
+// LodManager) only so the bound above can be stated where the parameter it
+// constrains is defined; validateBuildParams() checks against it.
+static constexpr uint32_t kInteractBudgetFloorPoints = 300'000;
 
 // ── Main class ───────────────────────────────────────────────────────────────
-class OocCloud {
+//   Native backend: points are stored pre-decoded, so a node payload is a
+//   memcpy (or, when mmap'd, no copy at all). See CopcCloud for the standard
+//   -format alternative that trades this for zero import cost.
+class OocCloud : public ICloudSource {
 public:
     OocCloud() = default;
-    ~OocCloud();
+    ~OocCloud() override;
 
-    // Non-copyable (holds mmap handle)
+    // Non-copyable (holds mmap handle) — also enforced by ICloudSource.
     OocCloud(const OocCloud&)            = delete;
     OocCloud& operator=(const OocCloud&) = delete;
 
-    // Build an OOC file from an in-memory point array (suitable for ≤~100M pts).
+    // Rejects parameter sets the builder cannot honour. `why` is filled with a
+    // message stating the CONSEQUENCE of the violation, not merely that a
+    // range was missed — the caller shows it to a user who has to choose a
+    // different number and needs to know which way to move.
+    static bool validateBuildParams(const OocBuildParams& p, QString* why);
+
+    // Build an OOC file from an in-memory point set (suitable for ≤~100M pts).
     // pts is consumed (moved/sorted internally).
-    bool build(const QString& outPath, std::vector<Point3f> pts);
+    // Fails if `params` does not pass validateBuildParams().
+    //
+    // `src` carries everything needed to make the output lossless: the origin
+    // the coordinates were shifted by, the attribute schema and stride, and the
+    // verbatim source metadata blobs. Passing a default-constructed OocSourceInfo
+    // produces a geometry-only v3 file — still readable, simply not shareable
+    // back to the source format.
+    bool build(const QString& outPath, PointSet pts,
+               const OocBuildParams& params = {},
+               const OocSourceInfo& src = {});
 
     // Streaming build for files too large to fit in RAM.
     // readerFn streams all points through a BatchCb; it is called exactly once.
     // bmin/bmax must be the world-space bounding box of the streamed coordinates
     // (use CloudReader::peekBbox to obtain them cheaply from file headers).
-    // Points are binned into 8 temporary sector files on the same filesystem as
+    // Points are binned into 64 temporary sector files on the same filesystem as
     // outPath, each sector is then built in-memory, and the sectors are merged.
-    using BatchCb = std::function<void(std::vector<Point3f>&&, int64_t)>;
+    //
+    // The batches handed to BatchCb must carry a stride equal to
+    // src.attrRecordStride(); a mismatch aborts the build rather than writing a
+    // file whose attribute records are silently misaligned.
+    using BatchCb = std::function<void(PointSet&&, int64_t)>;
     bool buildStreaming(const QString& outPath,
                         const float bmin[3], const float bmax[3],
                         std::function<bool(BatchCb, QString*)> readerFn,
-                        QString* error = nullptr);
+                        QString* error = nullptr,
+                        const OocBuildParams& params = {},
+                        const OocSourceInfo& src = {});
 
     // Load only the node metadata (cheap, called at startup).
     bool load(const QString& path);
 
     // Thread-safe: uses mmap if available, else opens its own file handle.
-    bool loadNodeData(int nodeIdx, std::vector<Point3f>& out) const;
+    bool loadNodeData(int nodeIdx, std::vector<Point3f>& out) const override;
 
     // Zero-copy: direct pointer into the memory-mapped file.
     // Valid for the lifetime of this OocCloud. nullptr if not mmap'd.
-    const Point3f* nodeDataView(int nodeIdx) const;
-    uint32_t       nodeDataCount(int nodeIdx) const { return nodes_[nodeIdx].pointCount; }
-    bool           isMapped()               const { return mappedFile_ != nullptr; }
+    const Point3f* nodeDataView(int nodeIdx) const override;
+    bool           isMapped() const override { return mappedFile_ != nullptr; }
 
-    // Parent index of a node (-1 for root). Built at load() time in O(N).
-    int  parentOf(int nodeIdx) const { return parentOf_[nodeIdx]; }
+    // Re-advises the mapping between MADV_SEQUENTIAL and the MADV_RANDOM
+    // default. Both the point payload and the attribute blocks live in this
+    // one mapping, so a single call covers loadNodeData/nodeDataView and
+    // loadNodeAttr/nodeAttrView alike. See ICloudSource::adviseSequentialScan.
+    void adviseSequentialScan(bool on) const override;
+    void prefetchNode(int nodeIdx) const override;
 
-    int          nodeCount()   const { return static_cast<int>(nodes_.size()); }
-    const NodeDesc& node(int i) const { return nodes_[i]; }
-    const float* globalBmin()  const { return hdr_.globalBmin; }
-    const float* globalBmax()  const { return hdr_.globalBmax; }
-    uint64_t     totalPoints() const { return hdr_.totalPoints; }
+    const float* globalBmin()  const override { return hdr_.globalBmin; }
+    const float* globalBmax()  const override { return hdr_.globalBmax; }
+    uint64_t     totalPoints() const override { return hdr_.totalPoints; }
+
+    const char*  backendName()   const override { return "OOC1"; }
+    uint64_t     storageBytes()  const override;
+    QString      formatDetails() const override;
+
+    // nodeCount(), node(), parentOf() and nodeDataCount() come from
+    // ICloudSource, which owns the nodes_ / parentOf_ arrays.
+
+    // Parameters the LOADED file was built with (v1 files report the historical
+    // values, not the current defaults). Meaningful only after load(); during a
+    // build it holds the parameters being applied.
+    const OocBuildParams& buildParams() const { return params_; }
+
+    // ── v3: archive payload ──────────────────────────────────────────────────
+    //
+    //   None of this is touched by the rendering path. It exists so a .ooc can
+    //   be handed to someone else and turned back into the file it came from.
+
+    // World coordinates = local coordinates + origin(). Zero for v1/v2 files,
+    // whose origin was never recorded — see OocHeader::originX.
+    const double* origin() const { return origin_; }
+
+    OocAttrSchema   attrSchema()   const { return static_cast<OocAttrSchema>(hdr_.attrSchema); }
+    OocSourceFormat sourceFormat() const { return static_cast<OocSourceFormat>(hdr_.sourceFormat); }
+
+    // Bytes per attribute record, INCLUDING the trailing source index when
+    // present. 0 when the file stores no attributes.
+    uint32_t attrStride()     const { return hdr_.attrStride; }
+    bool     hasAttributes()  const { return hdr_.attrStride != 0 && !attrNodes_.empty(); }
+    uint32_t canonFieldMask() const { return hdr_.canonFieldMask; }
+
+    // RawLas only: the source point data record format and length. The stored
+    // record is that format's, verbatim, so an exporter needs no interpretation.
+    uint32_t lasPointFormat() const { return hdr_.sourcePointFormat; }
+    uint32_t lasRecordLen()   const { return hdr_.sourcePointRecLen; }
+
+    // True when every attribute record ends with the point's index in the
+    // source file, i.e. when an export can restore the original record order.
+    bool hasSourceIndex() const { return (hdr_.attrFlags & OocAttr_SourceIndex) != 0; }
+
+    // Byte offset of the source index inside an attribute record (== the
+    // schema's own record length), or -1 when absent.
+    int sourceIndexOffset() const {
+        return hasSourceIndex() ? static_cast<int>(hdr_.attrStride) - 8 : -1;
+    }
+
+    // Attribute block for one node: attrStride() bytes per point, in the same
+    // order as the node's Point3f payload — attribute i belongs to point i.
+    // Returns false when the file has no attributes.
+    bool loadNodeAttr(int nodeIdx, std::vector<uint8_t>& out) const;
+
+    // Zero-copy equivalent; nullptr when not mmap'd or no attributes stored.
+    const uint8_t* nodeAttrView(int nodeIdx) const;
+
+    // ── Source metadata blobs ────────────────────────────────────────────────
+    //
+    //   Verbatim regions of the source file (LAS public header, VLRs, EVLRs,
+    //   E57 XML…) plus the JSON descriptions this importer generated. See
+    //   OocBlobTag.
+    //
+    //   Only the DIRECTORY is read at load(); payloads are fetched on first
+    //   access and cached. Most blobs are kilobytes, but the embedded E57
+    //   photographs are not — a survey with twenty high-resolution images would
+    //   otherwise cost hundreds of megabytes on every open, including the opens
+    //   that only ever draw the cloud.
+    const std::vector<OocBlobEntry>& blobDirectory() const { return blobDir_; }
+
+    // Payload of the first blob with this tag (and, when `flags` is given, this
+    // sub-index), or an empty QByteArray.
+    QByteArray blob(uint32_t tag, int flags = -1) const;
+
+    // CRS as WKT, empty when the source carried none.
+    QString crsWkt() const;
 
 private:
     // Recursive builder: writes node data to the output file immediately, frees
     // RAM. Safe to call concurrently on disjoint subtrees. Returns false on
     // I/O error.
-    bool buildNode(std::vector<Point3f>& pts,
+    bool buildNode(PointSet& pts,
                    const float bmin[3], const float bmax[3],
                    int level, int selfIdx);
 
-    QString                path_;
+    // buildNode for a streaming-build cell too large to load: splits its spill
+    // file on disk, one level at a time, until each piece fits `memBudget`.
+    // `skim` optionally receives `skimCount` points drawn before the node's own
+    // sample (the octant quota buildSector takes). Consumes the spill file.
+    bool buildNodeFromSpill(const QString& spillPath, int64_t count,
+                            const float bmin[3], const float bmax[3],
+                            int level, int selfIdx, int64_t memBudget,
+                            PointSet* skim, int64_t skimCount);
+
+    // Emits one node's payload: Point3f block into the point region, attribute
+    // block into the attribute region, and records both locations. Shared by
+    // buildNode and the streaming skeleton assembly so the two cannot drift.
+    bool writeNodePayload(int selfIdx, PointSet& data);
+
+    // Common tail of build()/buildStreaming(): appends the blob payload and its
+    // directory, then rewrites the header, node table and attribute table over
+    // the region reserved for them. Leaves the output closed.
+    bool finalizeOutput(const QString& outPath, QString* error);
+
+    // Fills hdr_ and the attribute/blob bookkeeping from `src`. Called before
+    // the node bound is known, so it does not touch file offsets.
+    void beginOutput(const OocSourceInfo& src, uint64_t totalPoints,
+                     const float bmin[3], const float bmax[3]);
+
+    // Splits the file past `dataBase` into a point region and an attribute
+    // region and points the two write cursors at them. Called right after
+    // openOutput(), once the node table's reserved size is known.
+    void reserveRegions(uint64_t dataBase, uint64_t totalPoints);
+
+    // Byte size of the reserved metadata block (header + node table + attribute
+    // table), 64-byte aligned. This is where the point payload starts.
+    uint64_t metadataBlockBytes(uint64_t maxNodes) const;
+
+    // path_ and nodes_ are inherited from ICloudSource.
     OocHeader              hdr_{};
-    std::vector<NodeDesc>  nodes_;
+
+    // ── v3 archive state ─────────────────────────────────────────────────────
+    //   attrNodes_ is parallel to nodes_ and is allocated with it, so a node
+    //   index addresses both tables. Empty when the file stores no attributes.
+    std::vector<NodeAttrDesc> attrNodes_;
+
+    // Written by the builder (blobs_ holds the payloads to emit); read back by
+    // load() as a directory only, with payloads faulted in through blobCache_.
+    std::vector<OocBlob>      blobs_;
+    std::vector<OocBlobEntry> blobDir_;
+    mutable std::vector<QByteArray> blobCache_;   // parallel to blobDir_
+    mutable std::vector<bool>       blobCached_;
+
+    double                    origin_[3] = {0.0, 0.0, 0.0};
+    uint32_t                  attrStride_ = 0;   // build-time mirror of hdr_.attrStride
+
+    // Set at the top of build()/buildStreaming() and read by buildNode() and
+    // the node-bound computation; refilled from the header by load(). Held as
+    // state rather than threaded through buildNode()'s recursion, which is
+    // already re-entered concurrently by sibling subtrees — it is written once
+    // before any builder thread starts and only read thereafter.
+    OocBuildParams         params_{};
 
     // ── Build-time output state (valid only during build()/buildStreaming()) ──
     // The payload is written through a raw positional handle rather than a
@@ -122,9 +451,19 @@ private:
     void closeOutput();
     bool writeAt(uint64_t offset, const void* data, size_t bytes) const;
 
-    // Bump allocator for output byte ranges: a thread claims its slice with one
+    // Bump allocators for output byte ranges: a thread claims its slice with one
     // fetch_add, then writes outside any lock.
+    //
+    //   Points and attributes get SEPARATE cursors, and therefore separate
+    //   contiguous regions of the file, rather than one cursor interleaving them
+    //   node by node. Interleaving would scatter the render payload across the
+    //   attribute blocks, so every page the LOD traversal faults in would drag
+    //   along attribute bytes it never reads — the whole point of keeping the
+    //   two streams apart. Sizing the regions up front is possible because the
+    //   octree is a partition: exactly totalPoints points get written.
     std::atomic<uint64_t> buildWriteOffset_{0};
+    std::atomic<uint64_t> attrWriteOffset_{0};
+    uint64_t              attrRegionEnd_ = 0;   // first byte past the attr region
 
     // Bump allocator for node indices. nodes_ is pre-sized to the upper bound
     // before the parallel phase starts, so handing out an index needs no lock
@@ -144,6 +483,6 @@ private:
     void unmapFile();
     bool mapFile(const QString& path);
 
-    // Parent index per node (-1 for root). Built in O(N) during load().
-    std::vector<int32_t> parentOf_;
+    // parentOf_ (parent index per node, -1 for root) is inherited from
+    // ICloudSource and filled in O(N) during load().
 };

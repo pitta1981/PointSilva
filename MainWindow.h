@@ -1,5 +1,6 @@
 #pragma once
-#include "OocCloud.h"
+#include "OocCloud.h"      // still needed: the import path builds .ooc files
+#include "ICloudSource.h"  // the viewer itself is backend-agnostic
 #include "LassoSelector.h"
 #include "PlaneSelector.h"
 #include "NeighborSearch.h"
@@ -7,6 +8,7 @@
 #include "PointMask.h"
 #include "NoiseFilter.h"
 #include "TressDetector.h"
+#include "AttrColoring.h"
 #ifdef HAVE_ONNXRUNTIME
 #include "KPConvClassifier.h"
 #endif
@@ -26,6 +28,12 @@ class QPushButton;
 class QDoubleSpinBox;
 class QSpinBox;
 class QTimer;
+class QMenu;
+class QAction;
+class QActionGroup;
+class QDockWidget;
+class QTreeWidget;
+class QTreeWidgetItem;
 
 class LodManager;
 class LassoOverlay;
@@ -53,7 +61,10 @@ protected:
 private slots:
     void onCameraInteracting();
     void onCameraStill();
-    void onSSEChanged(int sliderVal);
+    // Undo trail for accidental mouse gestures (rotate/pan/zoom).
+    void onCameraInteractionStart();   // pushes the pre-gesture camera state
+    void onPreviousViewClicked();      // pops it and restores the camera
+    void onSpacingChanged(int sliderVal);
     void onMaxPointsChanged(int thousandsOfPoints);
     void onLassoToggled(bool on);
     void onLassoDrawn(const std::vector<QPoint>& qtPts, Qt::KeyboardModifiers mods);
@@ -62,8 +73,11 @@ private slots:
     void onPlaneSelectionComplete(SelectionResult result);
     void clearHighlight();
     void onOpenFile();
+    void onShowStorageMetrics();   // backend efficiency panel (OOC1 vs COPC)
+    void onExportCloud();          // write the cloud back out as LAS/LAZ/E57
     void onDensityToggled(bool on);
     void onOctreeBoxesToggled(bool on);   // octree AABB overlay
+    void onColorByTriggered(QAction* act);   // "View → Color by" menu selection
     // ── Mask actions ──────────────────────────────────────────────────────────
     void onHideSelection();      // hide lastSelection_ points
     void onLabelSelection();     // assign a name+colour label to lastSelection_
@@ -83,6 +97,26 @@ private slots:
     // ── KPConv AI classifier ──────────────────────────────────────────────────
     void onKPConvToggled(bool on);
     void onKPConvClassificationComplete(std::vector<SelectionResult> perClass);
+    // Reflects the just-loaded model's kind in the toolbar: V2's input grid
+    // is fixed by its own calibration, so the Δ spacing spinner (a free V1
+    // parameter) is disabled and relabelled rather than silently ignored.
+    void onKPConvModelLoaded();
+#endif
+
+private:
+#ifdef HAVE_ONNXRUNTIME
+    // ── KPConv results panel ──────────────────────────────────────────────────
+    //   Every classification run is kept; the dock lists runs → classes with
+    //   checkboxes, and the overlay draws every checked (run, class) pair in
+    //   its class colour.
+    void setupKPConvPanel();
+    void addKPConvTreeItem(int runIndex);
+    void refreshKPConvOverlay();
+    void onKPConvItemChanged(QTreeWidgetItem* item, int column);
+    void onKPConvTreeContextMenu(const QPoint& pos);
+    void setAllKPConvChecks(bool on, int onlyClass = -1);
+    void useCheckedKPConvAsSelection();
+    void clearKPConvRuns();
 #endif
 
 private:
@@ -111,6 +145,21 @@ private:
     void openCloud(const QString& oocPath);
     void fitCamera();
 
+    // Snapshot of the active camera, enough to restore rotate/pan/zoom
+    // (no parallel projection anywhere in this app, so no ParallelScale).
+    struct CameraState {
+        double pos[3];
+        double focal[3];
+        double viewUp[3];
+    };
+
+    // Enables/shows exactly the "Color by" attribute entries the just-loaded
+    // cloud_ actually carries, and resets the menu's checked state to match
+    // the freshly constructed LodManager (which always starts at Rgb).
+    // Called once from the constructor and once from openCloud() — both
+    // places that (re)create lodMgr_ for a new cloud_.
+    void refreshColorByMenu();
+
     // ── VTK objects ──────────────────────────────────────────────────────────
     QVTKOpenGLNativeWidget*                       vtkWidget_  = nullptr;
     LassoOverlay*                                 lassoOverlay_ = nullptr;
@@ -121,7 +170,10 @@ private:
     vtkSmartPointer<vtkActor>                     neighborActor_;   // K-NN/radius result highlight
 
     // ── Logic ────────────────────────────────────────────────────────────────
-    std::unique_ptr<OocCloud>       cloud_;
+    // Held as the interface, not as a concrete backend: whether these points
+    // came from an .ooc octree or straight out of a COPC/LAZ file is decided
+    // once, by openCloudSource(), and nothing downstream needs to know.
+    std::unique_ptr<ICloudSource>   cloud_;
     std::unique_ptr<LodManager>     lodMgr_;
     std::unique_ptr<LassoSelector>  lassoSel_;
     std::unique_ptr<PlaneSelector>  planeSel_;
@@ -132,7 +184,20 @@ private:
     std::unique_ptr<NeighborSearch> neighborSearch_;
 #ifdef HAVE_ONNXRUNTIME
     std::unique_ptr<KPConvClassifier> kpconvClassifier_;
-    std::vector<SelectionResult>      kpconvPerClass_;   // last classification result
+    // One entry per completed classification click.
+    struct KPConvRun {
+        int   id;
+        float cx, cy, cz;
+        float radius, spacing, tileRadius;
+        std::vector<SelectionResult> perClass;   // index = class
+    };
+    std::vector<KPConvRun>            kpconvRuns_;
+    int                               kpconvNextRunId_ = 1;
+    KPConvRun                         kpconvPending_{};   // params of the run in flight
+    QDockWidget*                      kpconvDock_  = nullptr;
+    QTreeWidget*                      kpconvTree_  = nullptr;
+    bool                              kpconvTreeUpdating_ = false;   // mute itemChanged
+    bool                              kpconvOverlayQueued_ = false;  // rebuild already scheduled
 #endif
     SelectionResult                 lastSelection_;   // accumulated plane/lasso/noise selection
     // SelectionMode: New=replace current selection, Add=union, Subtract=set-difference.
@@ -152,6 +217,17 @@ private:
     QPushButton*     densityBtn_      = nullptr;
     QWidget*         densityScale_    = nullptr;
     QPushButton*     octreeBoxBtn_    = nullptr;   // octree AABB overlay toggle
+    // ── "View → Color by" menu ────────────────────────────────────────────────
+    //   One exclusive, checkable action per mode. RGB/Elevation/Density are
+    //   fixed entries; the attribute entries mirror kAllAttrFields and are
+    //   individually shown/enabled per file by refreshColorByMenu() — a COPC
+    //   or v1/v2 .ooc has none of them to offer.
+    QMenu*           colorByMenu_        = nullptr;
+    QActionGroup*    colorByGroup_       = nullptr;
+    QAction*         colorByRgbAct_      = nullptr;
+    QAction*         colorByDensityAct_  = nullptr;   // kept in sync with densityBtn_
+    struct ColorByAttrAction { QAction* action; AttrField field; };
+    std::vector<ColorByAttrAction> colorByAttrActs_;
     // ── Mask action buttons ───────────────────────────────────────────────────
     QPushButton*     hideBtn_         = nullptr;   // hide lastSelection_
     QPushButton*     labelBtn_        = nullptr;   // label lastSelection_
@@ -174,14 +250,25 @@ private:
     bool             radiusPicking_   = false;
 #ifdef HAVE_ONNXRUNTIME
     QPushButton*     kpconvBtn_       = nullptr;   // AI classify (KPConv)
+    QDoubleSpinBox*  kpconvRadiusSpin_ = nullptr;  // query sphere around the click
+    QDoubleSpinBox*  kpconvSpacingSpin_ = nullptr; // voxel spacing of the model input
+    QDoubleSpinBox*  kpconvTileSpin_  = nullptr;   // radius of each inference tile
+    QPushButton*     kpconvPanelBtn_  = nullptr;   // show/hide the results dock
     bool             kpconvPicking_   = false;     // waiting for a pick click
 #endif
     // ── Selection mode toggle ─────────────────────────────────────────────────
     QPushButton*     modeAddBtn_      = nullptr;   // persistent Add mode
     QPushButton*     modeSubBtn_      = nullptr;   // persistent Subtract mode
-    QTimer*  stillTimer_  = nullptr;
-    float    curSSE_      = 2.0f;
+    QTimer*  stillTimer_    = nullptr;
+    float    curSpacingPx_  = 2.0f;   // target on-screen point spacing (LOD detail slider)
     QSpinBox* maxPtsSpin_ = nullptr;   // still-view point budget, in thousands of points
+
+    // ── Camera undo ("Previous view") ─────────────────────────────────────────
+    //   One entry pushed per mouse-driven camera gesture (see
+    //   onCameraInteractionStart()), capped in the .cpp; lets an accidental
+    //   rotate/pan/zoom be undone.
+    QPushButton*            prevViewBtn_ = nullptr;
+    std::vector<CameraState> viewHistory_;
 
     // Returns the effective selection mode: Shift/Alt override the persistent button state.
     SelectionMode currentMode(Qt::KeyboardModifiers mods) const;

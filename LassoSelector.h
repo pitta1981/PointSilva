@@ -1,5 +1,5 @@
 #pragma once
-#include "OocCloud.h"
+#include "ICloudSource.h"
 #include <QObject>
 #include <QPointer>
 #include <vector>
@@ -32,7 +32,7 @@ class LassoSelector : public QObject
 {
     Q_OBJECT
 public:
-    explicit LassoSelector(OocCloud* cloud, QObject* parent = nullptr);
+    explicit LassoSelector(ICloudSource* cloud, QObject* parent = nullptr);
 
     // Launch an asynchronous selection.
     // polygon: screen-space vertices in VTK display coords (y from bottom-left).
@@ -47,6 +47,6 @@ signals:
     void selectionComplete(SelectionResult result);
 
 private:
-    OocCloud* cloud_;
+    ICloudSource* cloud_;
     bool      running_ = false;
 };

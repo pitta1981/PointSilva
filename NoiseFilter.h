@@ -1,5 +1,5 @@
 #pragma once
-#include "OocCloud.h"
+#include "ICloudSource.h"
 #include "LassoSelector.h"   // SelectionResult
 #include <QObject>
 #include <QPointer>
@@ -32,7 +32,7 @@ class NoiseFilter : public QObject
 {
     Q_OBJECT
 public:
-    explicit NoiseFilter(OocCloud* cloud, QObject* parent = nullptr);
+    explicit NoiseFilter(ICloudSource* cloud, QObject* parent = nullptr);
 
     // Launch asynchronous detection.  Emits detectionComplete() when done.
     //
@@ -58,6 +58,6 @@ private:
     static bool pca3(const Point3f* pts, uint32_t count,
                      float eval[3], float centroid[3]);
 
-    OocCloud* cloud_;
+    ICloudSource* cloud_;
     bool      running_ = false;
 };

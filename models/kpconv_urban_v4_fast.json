@@ -1,0 +1,77 @@
+{
+ "model": "kpconv_urban_v4_best.pth",
+ "epoch": 1,
+ "opset": 17,
+ "classes": [
+  "unclassified",
+  "ground",
+  "buildings",
+  "poles",
+  "bollards",
+  "trash_cans",
+  "barriers",
+  "pedestrians",
+  "cars",
+  "natural",
+  "stairs",
+  "roofs",
+  "windows"
+ ],
+ "input_grid_m": 0.08,
+ "level_voxel_m": [
+  0.08,
+  0.2,
+  0.4,
+  0.8
+ ],
+ "level_radius_m": [
+  0.2,
+  0.5,
+  1.0,
+  2.0
+ ],
+ "k_self": [
+  20,
+  25,
+  25,
+  25
+ ],
+ "k_down": 25,
+ "region_points": 16384,
+ "recommended_buffer_m": 8.0,
+ "features": [
+  "1",
+  "intensity normalised with cloud-level 1st/99th percentiles, clipped to [0,1]",
+  "height above ground (m) clipped to [-3,40] / 10"
+ ],
+ "ground": "morphological opening of 1 m cell minima, window 15 m, 3x3 mean smoothing",
+ "inputs": [
+  "feats",
+  "xyz0",
+  "xyz1",
+  "xyz2",
+  "xyz3",
+  "self0",
+  "self1",
+  "self2",
+  "self3",
+  "down1",
+  "down2",
+  "down3",
+  "up1",
+  "up2",
+  "up3",
+  "pool1",
+  "pool2",
+  "pool3"
+ ],
+ "output": "logits (M0,10)",
+ "neighbour_padding": -1,
+ "index_dtype": "int64",
+ "graph": "shared-influence, matmul distances",
+ "validation": {
+  "max_abs_diff": 3.0517578125e-05,
+  "argmax_agreement": 1.0,
+  "dynamic_agreement": 1.0
+ }
+}

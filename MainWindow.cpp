@@ -1,5 +1,6 @@
 #include "MainWindow.h"
 #include "LodManager.h"
+#include "CloudBenchmark.h"
 #include "PlaneSelector.h"
 #include "InteractorStyle.h"
 #include "LassoOverlay.h"
@@ -59,6 +60,7 @@ private:
 #include <QToolBar>
 #include <QLabel>
 #include <QSlider>
+#include <algorithm>
 #include <QDoubleSpinBox>
 #include <QSpinBox>
 #include <QPushButton>
@@ -68,11 +70,184 @@ private:
 #include <QWidget>
 #include <QFileInfo>
 #include <QEvent>
+#include <QDialog>
+#include <QDialogButtonBox>
+#include <QPlainTextEdit>
+#include <QFontDatabase>
 #include <QMouseEvent>
 #include <QInputDialog>
 #include <QColorDialog>
+#include <QFormLayout>
+#include <QMessageBox>
+#include <QCheckBox>
+#include <QFrame>
 #include <cmath>
 #include <cstring>
+#include "CloudReader.h"
+#include "CloudWriter.h"
+
+namespace {
+
+// ── askOocBuildParams ───────────────────────────────────────────────────────
+//   Asks for the three octree build parameters before an import. Returns false
+//   if the user cancels (which cancels the import — see the call site).
+//
+//   The labels state what each parameter COSTS rather than what it is, because
+//   the number alone tells the user nothing about which way to move it. The
+//   same reasoning is why validateBuildParams()'s messages name consequences;
+//   this dialog surfaces those messages verbatim on a bad combination instead
+//   of silently clamping, so the user learns the constraint rather than having
+//   their choice quietly overridden.
+bool askOocBuildParams(QWidget* parent, OocBuildParams& params,
+                       OocSourceInfo& src, int64_t estimatedPoints)
+{
+    QDialog dlg(parent);
+    dlg.setWindowTitle("Import options");
+
+    auto* internalSpin = new QSpinBox(&dlg);
+    internalSpin->setRange(1, static_cast<int>(kInteractBudgetFloorPoints));
+    internalSpin->setSingleStep(500);
+    internalSpin->setValue(static_cast<int>(params.internalMax));
+    internalSpin->setToolTip(
+        "Points kept as the coarse sample at every internal node.\n\n"
+        "Lower  → the builder's pre-allocated node table grows "
+        "(≈640·N/value bytes), and the build can run out of RAM.\n"
+        "Higher → the synchronous preload of the top 3 levels at startup gets "
+        "heavier (≈73·value·16 bytes before the first frame).");
+
+    auto* leafSpin = new QSpinBox(&dlg);
+    leafSpin->setRange(1, 10'000'000);
+    leafSpin->setSingleStep(5000);
+    leafSpin->setValue(static_cast<int>(params.leafMax));
+    leafSpin->setToolTip(
+        "Point count above which a node is split further.\n\n"
+        "Lower  → more nodes, so a larger NodeDesc array both on disk and in "
+        "RAM, but finer LOD refinement steps.\n"
+        "Higher → fewer, coarser nodes; above ~250 000 the finest level stops "
+        "being reachable within the still-mode draw budget.\n\n"
+        "Must be greater than the internal-node sample.");
+
+    auto* levelSpin = new QSpinBox(&dlg);
+    levelSpin->setRange(1, 24);
+    levelSpin->setValue(static_cast<int>(params.maxLevel));
+    levelSpin->setToolTip(
+        "Hard depth cap, reached only where data is dense enough to keep "
+        "splitting.\n\n"
+        "Too low  → dense clusters end up in one oversized leaf that can never "
+        "be refined.\n"
+        "Too high → no benefit: past ~24 levels float32 node boxes can no "
+        "longer separate distinct points.");
+
+    auto* form = new QFormLayout;
+    form->addRow("Internal-node sample:", internalSpin);
+    form->addRow("Leaf capacity:",        leafSpin);
+    form->addRow("Depth cap:",            levelSpin);
+
+    auto* note = new QLabel(
+        "These describe the octree being built and are stored in the .ooc "
+        "file, so a cloud stays interpretable regardless of the defaults of "
+        "whichever build opens it later.", &dlg);
+    note->setWordWrap(true);
+    note->setStyleSheet("color: gray;");
+
+    // ── Fidelity: what this import will and will not carry across ────────────
+    //
+    //   Shown rather than assumed, because the answer depends on the source
+    //   file and on how this binary was built. A user who converts a LAZ on a
+    //   machine without laz-perf gets a viewable file that quietly cannot be
+    //   exported; saying so at import time is the only moment where that is
+    //   still actionable.
+    auto* fidelity = new QLabel(&dlg);
+    fidelity->setWordWrap(true);
+    if (src.hasAttributes()) {
+        QString what;
+        switch (src.schema) {
+            case OocAttrSchema::RawLas:
+                what = QString("every LAS field (record format %1, %2 B/point) "
+                               "plus the public header, VLRs and EVLRs")
+                           .arg(src.lasPointFormat).arg(src.lasRecordLen);
+                break;
+            case OocAttrSchema::CanonicalE57: {
+                QStringList f;
+                for (uint32_t b = 0; b < E57F_Count; ++b)
+                    if (src.canonFieldMask & (1u << b)) f << oocE57FieldName(b);
+                what = QString("E57 fields [%1] (%2 B/point) plus scan headers, "
+                               "poses, images and the source XML")
+                           .arg(f.join(", ")).arg(src.attrStride);
+                break;
+            }
+            default: what = "per-point attributes"; break;
+        }
+        fidelity->setText("✔ Lossless import: " + what +
+                          " will be stored and can be exported back.");
+    } else {
+        fidelity->setText(
+            "⚠ Geometry and colour only. This source cannot be read losslessly "
+            "by this build, so the resulting .ooc will not be exportable back "
+            "to its original format.");
+        fidelity->setStyleSheet("color: #a06000;");
+    }
+
+    // ── Source order ─────────────────────────────────────────────────────────
+    auto* orderBox = new QCheckBox("Preserve original point order", &dlg);
+    orderBox->setChecked(src.storeSourceIndex);
+    orderBox->setEnabled(src.hasAttributes());
+    orderBox->setToolTip(
+        "Stores each point's index in the source file (8 bytes per point).\n\n"
+        "On   → an export reproduces the original record order exactly, so the "
+        "result can be byte-compared against the file it came from.\n"
+        "Off  → values are still preserved in full; only the order of the "
+        "records changes.\n\n"
+        "Off by default: on a billion-point cloud this is 8 GB, and most "
+        "consumers do not depend on record order.");
+
+    auto* orderCost = new QLabel(&dlg);
+    orderCost->setStyleSheet("color: gray;");
+    auto updateCost = [&, orderCost, orderBox] {
+        if (estimatedPoints <= 0 || !src.hasAttributes()) { orderCost->clear(); return; }
+        const double gb = static_cast<double>(estimatedPoints) * 8.0 / (1024.0*1024.0*1024.0);
+        orderCost->setText(orderBox->isChecked()
+            ? QString("   adds ≈ %1 GB to this file").arg(gb, 0, 'f', 2)
+            : QString("   would add ≈ %1 GB to this file").arg(gb, 0, 'f', 2));
+    };
+    QObject::connect(orderBox, &QCheckBox::toggled, &dlg, updateCost);
+    updateCost();
+
+    auto* buttons = new QDialogButtonBox(
+        QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dlg);
+
+    auto* layout = new QVBoxLayout(&dlg);
+    layout->addLayout(form);
+    layout->addWidget(note);
+    auto* sep = new QFrame(&dlg);
+    sep->setFrameShape(QFrame::HLine);
+    layout->addWidget(sep);
+    layout->addWidget(fidelity);
+    layout->addWidget(orderBox);
+    layout->addWidget(orderCost);
+    layout->addWidget(buttons);
+
+    QObject::connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+    QObject::connect(buttons, &QDialogButtonBox::accepted, &dlg, [&] {
+        OocBuildParams candidate;
+        candidate.internalMax = static_cast<uint32_t>(internalSpin->value());
+        candidate.leafMax     = static_cast<uint32_t>(leafSpin->value());
+        candidate.maxLevel    = static_cast<uint32_t>(levelSpin->value());
+
+        QString why;
+        if (!OocCloud::validateBuildParams(candidate, &why)) {
+            QMessageBox::warning(&dlg, "Unusable combination", why);
+            return;                       // keep the dialog open on the bad value
+        }
+        params = candidate;
+        CloudReader::setStoreSourceIndex(src, orderBox->isChecked());
+        dlg.accept();
+    });
+
+    return dlg.exec() == QDialog::Accepted;
+}
+
+} // namespace
 
 
 // ── Constructor ───────────────────────────────────────────────────────────────
@@ -92,6 +267,9 @@ MainWindow::MainWindow(const QString& oocPath, QWidget* parent)
     // (toolbar, menu, primo render) dipende dal fatto che cloud_ sia pronto.
     setupVtk(oocPath);
     setupToolbar();
+#ifdef HAVE_ONNXRUNTIME
+    setupKPConvPanel();
+#endif
     setupMenuBar();
 
     // Debounce timer: when the camera stops moving, do a full-quality update.
@@ -192,9 +370,20 @@ void MainWindow::setupVtk(const QString& oocPath)
     });
     cbEnd->SetClientData(this);
 
-    // Registra i due callback come osservatori degli eventi dell'interactor:
-    // da qui in poi ogni movimento di camera aggiorna automaticamente cosa
-    // viene disegnato, senza bisogno di polling.
+    auto cbStart = vtkSmartPointer<vtkCallbackCommand>::New();
+    cbStart->SetCallback([](vtkObject*, unsigned long, void* cd, void*) {
+        // Scatta all'inizio di ogni interazione (pressione del mouse, prima
+        // che rotazione/pan/zoom la spostino): salva la camera com'era PRIMA
+        // di quel gesto, così un colpo di mouse errato è reversibile col
+        // pulsante "Previous view".
+        reinterpret_cast<MainWindow*>(cd)->onCameraInteractionStart();
+    });
+    cbStart->SetClientData(this);
+
+    // Registra i callback come osservatori degli eventi dell'interactor: da
+    // qui in poi ogni movimento di camera aggiorna automaticamente cosa
+    // viene disegnato e la cronologia di viste, senza bisogno di polling.
+    iren->AddObserver(vtkCommand::StartInteractionEvent, cbStart);
     iren->AddObserver(vtkCommand::InteractionEvent, cbInteract);
     iren->AddObserver(vtkCommand::EndInteractionEvent, cbEnd);
 
@@ -204,18 +393,22 @@ void MainWindow::setupVtk(const QString& oocPath)
 
     // ── Point cloud logic ────────────────────────────────────────────────────
     cloudPath_ = oocPath;               // percorso salvato per usi successivi (es. sidecar .ooc1mask)
-    cloud_ = std::make_unique<OocCloud>();
-    // Questo è il vero e proprio "import" della nuvola in memoria: OocCloud
-    // apre il file .ooc, ne legge (tipicamente via mmap) l'indice
-    // dell'octree e i metadati dei nodi, senza necessariamente materializzare
-    // subito tutti i punti (i dati dei singoli nodi vengono poi caricati on
-    // demand da LodManager tramite loadNodeData). Se il file non è valido o
-    // non è leggibile, l'app termina con un errore fatale: da qui in poi
-    // cloud_ è garantito essere valido e utilizzabile da tutte le altre
-    // sottocomponenti (LodManager, selettori, ecc.).
-    if (!cloud_->load(oocPath)) {
-        qFatal("Cannot load OOC cloud: %s", qUtf8Printable(oocPath));
+    // Questo è il vero e proprio "import" della nuvola in memoria:
+    // openCloudSource sceglie il backend guardando il CONTENUTO del file
+    // (.ooc → OocCloud, COPC/LAZ → CopcCloud) e ne legge l'indice dell'octree
+    // — via mmap + tabella nodi per OOC1, via EVLR di gerarchia per COPC —
+    // senza materializzare i punti (caricati on demand da LodManager tramite
+    // loadNodeData). Se il file non è valido o non è leggibile, l'app termina
+    // con un errore fatale: da qui in poi cloud_ è garantito essere valido e
+    // utilizzabile da tutte le altre sottocomponenti (LodManager, selettori,
+    // ecc.), che parlano solo con l'interfaccia ICloudSource.
+    QString openErr;
+    cloud_ = openCloudSource(oocPath, &openErr);
+    if (!cloud_) {
+        qFatal("Cannot load cloud %s: %s",
+               qUtf8Printable(oocPath), qUtf8Printable(openErr));
     }
+    qInfo() << "Backend:" << cloud_->backendName() << "—" << cloud_->formatDetails();
 
     // Da qui in poi la nuvola di punti è considerata "importata": tutto ciò
     // che segue costruisce le sottocomponenti (LOD, selezione, maschere,
@@ -226,11 +419,12 @@ void MainWindow::setupVtk(const QString& oocPath)
     // disegnare e con che dettaglio, e che li fonde in un SINGOLO vtkActor
     // (una sola draw call) aggiunto a renderer_. Non carica mai l'intera
     // nuvola: parte dai livelli alti (grossolani) e li raffina solo dove
-    // servono più dettagli (vedi selectNodes/SSE in LodManager.cpp).
+    // servono più dettagli (vedi selectCut/assignTakes in LodManager.cpp).
     // Da questo momento in poi tutto il rendering della nuvola passa da qui;
     // MainWindow si limita a dirgli "la camera è cambiata, aggiornati"
     // (vedi updateScene() più sotto e onCameraInteracting/onCameraStill).
     lodMgr_   = std::make_unique<LodManager>(cloud_.get(), renderer_, this);
+    refreshColorByMenu();   // enable the attribute fields THIS file carries
 
     // Selettori di query (lazo/piano): NON disegnano nulla direttamente, ma
     // interrogano cloud_ in modo asincrono e producono un SelectionResult
@@ -293,8 +487,11 @@ void MainWindow::setupVtk(const QString& oocPath)
     // avanzamento/completamento che aggiornano la status bar e (a
     // classificazione completata) i colori/etichette mostrati dal LodManager.
     kpconvClassifier_ = std::make_unique<KPConvClassifier>(cloud_.get(), this);
+    kpconvClassifier_->setStatsPath(cloudPath_);
     connect(kpconvClassifier_.get(), &KPConvClassifier::classificationComplete,
             this, &MainWindow::onKPConvClassificationComplete);
+    connect(kpconvClassifier_.get(), &KPConvClassifier::modelLoaded,
+            this, &MainWindow::onKPConvModelLoaded);
     connect(kpconvClassifier_.get(), &KPConvClassifier::classificationFailed,
             this, [this](const QString& msg) {
                 if (kpconvBtn_) kpconvBtn_->setEnabled(true);
@@ -320,8 +517,19 @@ void MainWindow::setupVtk(const QString& oocPath)
 
 void MainWindow::setupToolbar()
 {
-    auto* tb = addToolBar("Controls");
-    tb->setMovable(false);
+    // Controls are split over three fixed rows (selection / view & analysis /
+    // AI & display) so that nothing ends up in a toolbar's overflow menu on a
+    // normal-width window.  The rows cannot be moved, floated or hidden from
+    // the main window's context menu.
+    auto newRow = [this](const QString& name, bool breakBefore) {
+        if (breakBefore) addToolBarBreak();
+        auto* t = addToolBar(name);
+        t->setMovable(false);
+        t->setFloatable(false);
+        t->toggleViewAction()->setVisible(false);
+        return t;
+    };
+    auto* tb = newRow("Selection", false);
 
     // Lasso toggle
     lassoBtn_ = new QPushButton("✏ Lasso");
@@ -420,18 +628,37 @@ void MainWindow::setupToolbar()
         "Increase to bridge LiDAR occlusion shadows (parked cars, pillars).");
     tb->addWidget(connectSpin_);
 
+    tb = newRow("View & analysis", true);
+
+    // Undo the last camera move (rotate/pan/zoom). One history entry is
+    // pushed at the START of every mouse-driven camera interaction (see
+    // cbStart in setupVtk), so this restores the view exactly as it was
+    // right before the most recent drag — the fix for an accidental/wrong
+    // mouse gesture.
+    prevViewBtn_ = new QPushButton("↩ Previous view");
+    prevViewBtn_->setEnabled(false);
+    prevViewBtn_->setToolTip(
+        "Undo the last mouse-driven camera move (rotate/pan/zoom).\n"
+        "Click repeatedly to step further back.");
+    tb->addWidget(prevViewBtn_);
+    connect(prevViewBtn_, &QPushButton::clicked, this, &MainWindow::onPreviousViewClicked);
+
     tb->addSeparator();
 
-    // SSE slider  (smaller = finer detail = more nodes rendered)
+    // Target on-screen point spacing  (smaller = denser = more points drawn)
     tb->addWidget(new QLabel("  LOD detail: "));
-    auto* sseSlider = new QSlider(Qt::Horizontal);
-    sseSlider->setRange(1, 100);
-    sseSlider->setValue(60);          // default: ~12 px — coarse overview; slide left for detail
-    sseSlider->setFixedWidth(160);
-    sseSlider->setToolTip("Screen-space error threshold (px). Low = more detail.");
-    tb->addWidget(sseSlider);
-    connect(sseSlider, &QSlider::valueChanged, this, &MainWindow::onSSEChanged);
-    onSSEChanged(sseSlider->value());
+    auto* spacingSlider = new QSlider(Qt::Horizontal);
+    spacingSlider->setRange(1, 100);
+    spacingSlider->setValue(50);      // default: ~2.7 px/pt (log scale) — slide left for detail
+    spacingSlider->setFixedWidth(160);
+    spacingSlider->setToolTip(
+        "Target on-screen point spacing, 0.6-12 px per point (log scale).\n"
+        "It sets how many points each node NEEDS to cover its footprint,\n"
+        "which decides both how deep the octree is walked and how the point\n"
+        "budget is shared out. Low = denser = more detail.");
+    tb->addWidget(spacingSlider);
+    connect(spacingSlider, &QSlider::valueChanged, this, &MainWindow::onSpacingChanged);
+    onSpacingChanged(spacingSlider->value());
 
     // Max points (still view): how many points LodManager may draw once the
     // camera has settled. Defaults to a value LodManager derives from
@@ -440,7 +667,9 @@ void MainWindow::setupToolbar()
     // same fixed cap everywhere.
     tb->addWidget(new QLabel("  Max pts: "));
     maxPtsSpin_ = new QSpinBox();
-    maxPtsSpin_->setRange(500, 200000);      // in thousands: 500k .. 200M
+    // Range in thousands of points; must match LodManager's own clamp, or the
+    // box would show a value the LOD engine silently refuses to honour.
+    maxPtsSpin_->setRange(2000, 100000);     // 2M .. 100M
     maxPtsSpin_->setSingleStep(500);
     maxPtsSpin_->setSuffix(" k pts");
     maxPtsSpin_->setFixedWidth(110);
@@ -538,19 +767,75 @@ void MainWindow::setupToolbar()
     radiusSpin_->setToolTip("Search radius around the clicked point.");
     tb->addWidget(radiusSpin_);
 
-    tb->addSeparator();
+    tb = newRow("AI & display", true);
 
 #ifdef HAVE_ONNXRUNTIME
     // KPConv semantic classification
     kpconvBtn_ = new QPushButton("🤖 AI Classify…");
     kpconvBtn_->setCheckable(true);
     kpconvBtn_->setToolTip(
-        "Click a point to semantically classify a 10 m sphere using KPConv\n"
+        "Click a point to semantically classify the surrounding sphere using KPConv\n"
         "(Paris-Lille-3D, 10 classes: ground, buildings, poles, cars, …).\n\n"
         "Results are shown per class. Pick a class in the dialog to\n"
         "make it the active selection for Hide / Label.");
     tb->addWidget(kpconvBtn_);
     connect(kpconvBtn_, &QPushButton::toggled, this, &MainWindow::onKPConvToggled);
+
+    tb->addWidget(new QLabel(" r:"));
+    kpconvRadiusSpin_ = new QDoubleSpinBox();
+    kpconvRadiusSpin_->setRange(1.0, 50.0);
+    kpconvRadiusSpin_->setSingleStep(1.0);
+    kpconvRadiusSpin_->setDecimals(1);
+    kpconvRadiusSpin_->setValue(10.0);
+    kpconvRadiusSpin_->setSuffix(" m");
+    kpconvRadiusSpin_->setFixedWidth(80);
+    kpconvRadiusSpin_->setToolTip(
+        "Radius of the sphere classified around the clicked point.\n"
+        "Inference runs on overlapping tiles, so time grows with r³.");
+    tb->addWidget(kpconvRadiusSpin_);
+
+    // Input spacing: every point is binned into a voxel grid of this size and
+    // each voxel reaches the model as the barycentre of its points, so clouds
+    // from different scanners (density, noise, scan-line patterns) all arrive
+    // at the same density.
+    tb->addWidget(new QLabel(" Δ:"));
+    kpconvSpacingSpin_ = new QDoubleSpinBox();
+    kpconvSpacingSpin_->setRange(0.02, 1.00);
+    kpconvSpacingSpin_->setSingleStep(0.02);
+    kpconvSpacingSpin_->setDecimals(2);
+    kpconvSpacingSpin_->setValue(0.10);
+    kpconvSpacingSpin_->setSuffix(" m");
+    kpconvSpacingSpin_->setFixedWidth(80);
+    kpconvSpacingSpin_->setToolTip(
+        "Point spacing of the input fed to KPConv.\n"
+        "Points are grouped in cubes of this size; each cube becomes one input\n"
+        "point at the average position of its points.  Every point of the cloud\n"
+        "then takes the class of its cube.\n\n"
+        "Increase it to reduce false detections on dense or noisy clouds whose\n"
+        "characteristics differ from the training data (default 0.10 m).");
+    tb->addWidget(kpconvSpacingSpin_);
+
+    tb->addWidget(new QLabel(" tile:"));
+    kpconvTileSpin_ = new QDoubleSpinBox();
+    kpconvTileSpin_->setRange(1.0, 8.0);
+    kpconvTileSpin_->setSingleStep(0.5);
+    kpconvTileSpin_->setDecimals(1);
+    kpconvTileSpin_->setValue(3.0);
+    kpconvTileSpin_->setSuffix(" m");
+    kpconvTileSpin_->setFixedWidth(75);
+    kpconvTileSpin_->setToolTip(
+        "Radius of each inference tile (the context the model sees at once).\n"
+        "The model condenses every tile into 128 centres, so large tiles spread\n"
+        "them thin (façades tend to become \"poles\") and small tiles lose context.\n"
+        "Default 3 m, calibrated on an urban MLS cloud; time grows as tiles shrink.");
+    tb->addWidget(kpconvTileSpin_);
+
+    kpconvPanelBtn_ = new QPushButton("🗂 Classes");
+    kpconvPanelBtn_->setCheckable(true);
+    kpconvPanelBtn_->setToolTip(
+        "Show the panel listing every AI classification run.\n"
+        "Tick runs or single classes to show them together, untick to hide.");
+    tb->addWidget(kpconvPanelBtn_);
 
     tb->addSeparator();
 #endif
@@ -615,14 +900,63 @@ void MainWindow::onCameraStill()
     updateStatus();
 }
 
-void MainWindow::onSSEChanged(int val)
+// Cap on how many past views are kept — an undo trail, not an unbounded log.
+static constexpr int kMaxViewHistory = 30;
+
+void MainWindow::onCameraInteractionStart()
 {
-    // Map slider 1..100 → SSE 0.5..20 px (log-ish)
-    // Lower SSE means stricter error tolerance -> more nodes refined ->
-    // higher point count and heavier rendering.
-    curSSE_ = 0.5f + (val - 1) * 19.5f / 99.0f;
+    // Fires once per mouse-driven gesture (press → drag → release), right
+    // before VTK moves the camera: exactly the granularity of "one mouse
+    // stroke", so one click of prevViewBtn_ undoes one gesture.
+    auto* cam = renderer_->GetActiveCamera();
+    CameraState st;
+    cam->GetPosition(st.pos);
+    cam->GetFocalPoint(st.focal);
+    cam->GetViewUp(st.viewUp);
+    viewHistory_.push_back(st);
+    if (viewHistory_.size() > kMaxViewHistory)
+        viewHistory_.erase(viewHistory_.begin());
+
+    if (prevViewBtn_) prevViewBtn_->setEnabled(true);
+}
+
+void MainWindow::onPreviousViewClicked()
+{
+    if (viewHistory_.empty()) return;
+
+    const CameraState st = viewHistory_.back();
+    viewHistory_.pop_back();
+    if (prevViewBtn_) prevViewBtn_->setEnabled(!viewHistory_.empty());
+
+    auto* cam = renderer_->GetActiveCamera();
+    cam->SetPosition(st.pos);
+    cam->SetFocalPoint(st.focal);
+    cam->SetViewUp(st.viewUp);
+    renderer_->ResetCameraClippingRange();
+
+    lodMgr_->updateScene();
+    renderWin_->Render();
+    updateStatus("  ↩ Previous view restored");
+}
+
+void MainWindow::onSpacingChanged(int val)
+{
+    // Map slider 1..100 → target point spacing 0.6..12 px/point, logarithmically.
+    //
+    // The spacing is what gives the LOD engine an ABSOLUTE notion of how many
+    // points a node needs (projected area / spacing²), so the slider now moves
+    // both ends of the pipeline: how deep the octree cut goes, and how many
+    // points each node is granted out of the budget.
+    //
+    // 0.6 px is below one screen pixel per point (fully dense, budget-bound on
+    // any real cloud); 12 px is a deliberately sparse preview. The old slider
+    // was a screen-space-error threshold on a node's projected DIAMETER, which
+    // said nothing about density and therefore had no visible effect over most
+    // of its range on large clouds.
+    static constexpr float kSpacingMin = 0.6f, kSpacingMax = 12.0f;
+    curSpacingPx_ = kSpacingMin * std::pow(kSpacingMax / kSpacingMin, (val - 1) / 99.0f);
     if (lodMgr_) {
-        lodMgr_->setSSEpx(curSSE_);
+        lodMgr_->setTargetSpacingPx(curSpacingPx_);
         lodMgr_->updateScene();
         renderWin_->Render();
         updateStatus();
@@ -666,6 +1000,13 @@ void MainWindow::onDensityToggled(bool on)
         lodMgr_->setColorMode(LodManager::ColorMode::Rgb);
     }
 
+    // Keep the "Color by" menu's radio selection truthful whichever control
+    // changed the mode — the toolbar button and the menu entry are two faces
+    // of the same state. setChecked() alone does not re-emit triggered(), so
+    // this cannot recurse back into onColorByTriggered().
+    if (colorByDensityAct_) colorByDensityAct_->setChecked(on);
+    if (!on && colorByRgbAct_) colorByRgbAct_->setChecked(true);
+
     lodMgr_->updateScene();
     renderWin_->Render();
 }
@@ -695,8 +1036,20 @@ void MainWindow::onLassoToggled(bool on)
 // interactor does not start a rotation drag.
 bool MainWindow::eventFilter(QObject* obj, QEvent* ev)
 {
-    if (obj == vtkWidget_ && ev->type() == QEvent::Resize && lassoOverlay_)
-        lassoOverlay_->setGeometry(vtkWidget_->rect());
+    if (obj == vtkWidget_ && ev->type() == QEvent::Resize) {
+        if (lassoOverlay_) lassoOverlay_->setGeometry(vtkWidget_->rect());
+        // Il primo Resize "vero" (dimensione reale, non lo 0x0 visto dal
+        // costruttore) è ciò che sblocca il guard in updateScene(): senza
+        // questo, la vista resta quasi vuota finché non arriva un evento di
+        // interazione (es. muovendo il mouse). Ricalcolare ad ogni resize
+        // serve anche dopo: l'area proiettata dei nodi dipende dal viewport,
+        // quindi ridimensionare la finestra cambia legittimamente il taglio.
+        if (lodMgr_) {
+            lodMgr_->updateScene();
+            renderWin_->Render();
+            updateStatus();
+        }
+    }
 
     if (obj == vtkWidget_ && planePicking_
         && ev->type() == QEvent::MouseButtonPress) {
@@ -756,11 +1109,17 @@ bool MainWindow::eventFilter(QObject* obj, QEvent* ev)
             double* wp = picker->GetPickPosition();
             if (kpconvBtn_) kpconvBtn_->setEnabled(false);
             updateStatus("  ⏳ AI classify: running KPConv inference…");
+            kpconvPending_ = {};
+            kpconvPending_.cx         = static_cast<float>(wp[0]);
+            kpconvPending_.cy         = static_cast<float>(wp[1]);
+            kpconvPending_.cz         = static_cast<float>(wp[2]);
+            kpconvPending_.radius     = static_cast<float>(kpconvRadiusSpin_->value());
+            kpconvPending_.spacing    = static_cast<float>(kpconvSpacingSpin_->value());
+            kpconvPending_.tileRadius = static_cast<float>(kpconvTileSpin_->value());
             kpconvClassifier_->startClassification(
-                static_cast<float>(wp[0]),
-                static_cast<float>(wp[1]),
-                static_cast<float>(wp[2]),
-                10.0f);
+                kpconvPending_.cx, kpconvPending_.cy, kpconvPending_.cz,
+                kpconvPending_.radius, kpconvPending_.spacing,
+                kpconvPending_.tileRadius);
             return true;
         }
     }
@@ -1128,18 +1487,47 @@ void MainWindow::highlightSelection(const SelectionResult& result,
 {
     // Show only points already in the LOD cache; uncached points are counted
     // in the status bar but not visualised (loading all would defeat OOC purpose).
-    vtkIdType total = 0;
+    vtkIdType rawTotal = 0;
     for (auto& [nodeIdx, localIdxs] : result.byNode) {
         uint32_t cnt = 0;
         if (lodMgr_->getNodeData(nodeIdx, cnt))
-            total += static_cast<vtkIdType>(localIdxs.size());
+            rawTotal += static_cast<vtkIdType>(localIdxs.size());
     }
-    if (total == 0) return;
+    if (rawTotal == 0) return;
+
+    // Cap the highlight actor to the same point budget the main LOD cloud
+    // respects (lodMgr_->stillBudget()). Without this, a selection spanning
+    // many/large cached nodes (e.g. a whole plane, or a noise/AI-classify
+    // pass over the full cloud) draws EVERY selected point every frame,
+    // uncapped and unscaled by distance/screen size — unlike the main cloud,
+    // whose point count is always kept within budget. That made the view
+    // look "full detail" everywhere and made rendering unacceptably heavy
+    // once a large selection existed.
+    const vtkIdType budget = static_cast<vtkIdType>(lodMgr_->stillBudget());
+    const bool decimate = rawTotal > budget && budget > 0;
 
     // Two-pass strategy:
-    // pass 1 counts drawable points in currently cached nodes,
-    // pass 2 writes exact tuples into pre-sized VTK arrays.
-    // This avoids repeated reallocation in VTK containers.
+    // pass 1 counts drawable points in currently cached nodes (after
+    // decimation, if needed), pass 2 writes exact tuples into pre-sized VTK
+    // arrays. This avoids repeated reallocation in VTK containers.
+
+    struct NodeTakeLocal { const Point3f* pts; const std::vector<uint32_t>* idxs; size_t take; };
+    std::vector<NodeTakeLocal> nodeTakes;
+    nodeTakes.reserve(result.byNode.size());
+    vtkIdType total = 0;
+    for (auto& [nodeIdx, localIdxs] : result.byNode) {
+        uint32_t cnt = 0;
+        const Point3f* pts = lodMgr_->getNodeData(nodeIdx, cnt);
+        if (!pts) continue;
+        const size_t n = localIdxs.size();
+        const size_t take = decimate
+            ? std::max<size_t>(1, static_cast<size_t>(
+                  (static_cast<double>(n) * budget) / rawTotal))
+            : n;
+        nodeTakes.push_back({ pts, &localIdxs, take });
+        total += static_cast<vtkIdType>(take);
+    }
+    if (total == 0) return;
 
     auto vtk_pts = vtkSmartPointer<vtkPoints>::New();
     vtk_pts->SetNumberOfPoints(total);
@@ -1151,12 +1539,12 @@ void MainWindow::highlightSelection(const SelectionResult& result,
 
     const unsigned char kColor[3] = {hr, hg, hb};
     vtkIdType k = 0;
-    for (auto& [nodeIdx, localIdxs] : result.byNode) {
-        uint32_t cnt = 0;
-        const Point3f* pts = lodMgr_->getNodeData(nodeIdx, cnt);
-        if (!pts) continue;
-        for (uint32_t li : localIdxs) {
-            const Point3f& p = pts[li];
+    for (auto& nt : nodeTakes) {
+        const std::vector<uint32_t>& localIdxs = *nt.idxs;
+        const size_t n = localIdxs.size();
+        for (size_t i = 0; i < nt.take; ++i) {
+            const uint32_t li = decimate ? localIdxs[(i * n) / nt.take] : localIdxs[i];
+            const Point3f& p = nt.pts[li];
             vtk_pts->SetPoint(k, p.x, p.y, p.z);
             cols->SetTypedTuple(k, kColor);
             ++k;
@@ -1251,11 +1639,10 @@ void MainWindow::updateStatus(const QString& extra)
     if (lodMgr_) {
         int nodes = lodMgr_->visibleNodes();
         int pts   = lodMgr_->visiblePoints();
-        float sse = curSSE_;
-        QString base = QString("  Nodes visible: %1 | Points: %2k | SSE: %3 px")
+        QString base = QString("  Nodes visible: %1 | Points: %2k | Spacing: %3 px/pt")
                            .arg(nodes)
                            .arg(pts / 1000)
-                           .arg(static_cast<double>(sse), 0, 'f', 1);
+                           .arg(static_cast<double>(curSpacingPx_), 0, 'f', 1);
 
         if (!lodMgr_->showNodeBoxes()) {
             statusLabel_->setTextFormat(Qt::PlainText);
@@ -1598,10 +1985,13 @@ void MainWindow::onTressDetectionComplete(SelectionResult result, TressStats sta
 
 // ── KPConv AI classifier ──────────────────────────────────────────────────────
 #ifdef HAVE_ONNXRUNTIME
-#include <QDialog>
-#include <QListWidget>
-#include <QDialogButtonBox>
+#include <QDockWidget>
+#include <QTreeWidget>
+#include <QHeaderView>
+#include <QHBoxLayout>
 #include <QVBoxLayout>
+#include <QMenu>
+#include <QPixmap>
 #include <QSettings>
 #include <QDir>
 #include <QFileDialog>
@@ -1639,90 +2029,345 @@ void MainWindow::onKPConvToggled(bool on)
     if (planeBtn_)     planeBtn_->setChecked(false);
     planePicking_  = false;
     kpconvPicking_ = true;
-    updateStatus("  🤖 Click a point to classify the surrounding 10 m sphere with KPConv…");
+    updateStatus(QString("  🤖 Click a point to classify the surrounding %1 m sphere with KPConv (Δ %2 m, tile %3 m)…")
+                     .arg(kpconvRadiusSpin_->value(), 0, 'f', 1)
+                     .arg(kpconvSpacingSpin_->value(), 0, 'f', 2)
+                     .arg(kpconvTileSpin_->value(), 0, 'f', 1));
+}
+
+void MainWindow::onKPConvModelLoaded()
+{
+    if (!kpconvClassifier_ || !kpconvSpacingSpin_) return;
+
+    // V2's input grid is fixed by its own calibration (input_grid_m in its
+    // contract), not a free parameter the way V1's voxel spacing is — so the
+    // spinner is disabled and pinned to that value instead of being quietly
+    // ignored by startClassification().
+    const bool isV2 = kpconvClassifier_->modelKind() == ModelKind::V2;
+    kpconvSpacingSpin_->setEnabled(!isV2);
+    if (isV2) {
+        kpconvSpacingSpin_->setValue(0.08);
+        kpconvSpacingSpin_->setToolTip(
+            "Dimensione della griglia di input, fissata dalla calibrazione del\n"
+            "modello v2 (0.08 m) — non è un parametro libero per questo modello.");
+    } else {
+        kpconvSpacingSpin_->setToolTip(
+            "Point spacing of the input fed to KPConv.\n"
+            "Points are grouped in cubes of this size; each cube becomes one input\n"
+            "point at the average position of its points.  Every point of the cloud\n"
+            "then takes the class of its cube.\n\n"
+            "Increase it to reduce false detections on dense or noisy clouds whose\n"
+            "characteristics differ from the training data (default 0.10 m).");
+    }
 }
 
 void MainWindow::onKPConvClassificationComplete(std::vector<SelectionResult> perClass)
 {
     if (kpconvBtn_) kpconvBtn_->setEnabled(true);
 
-    kpconvPerClass_ = std::move(perClass);
-
-    // Count points per class
-    int total = 0;
-    for (auto& sr : kpconvPerClass_) total += sr.totalSelected;
+    uint64_t total = 0;
+    for (auto& sr : perClass) total += sr.totalSelected;
     if (total == 0) {
         updateStatus("  ⚠ AI classify: no points classified.");
         return;
     }
 
-    // Build a colour-coded multi-actor overlay, one per class
-    if (selActor_) {
-        renderer_->RemoveActor(selActor_);
-        selActor_ = nullptr;
+    KPConvRun run = kpconvPending_;
+    run.id       = kpconvNextRunId_++;
+    run.perClass = std::move(perClass);
+    kpconvRuns_.push_back(std::move(run));
+    addKPConvTreeItem(static_cast<int>(kpconvRuns_.size()) - 1);
+
+    if (kpconvDock_) kpconvDock_->show();
+    refreshKPConvOverlay();
+    updateStatus(QString("  🤖 KPConv run #%1: %2 pts classified — tick classes in the panel, "
+                         "then \"Use as selection\" to Hide / Label")
+                     .arg(kpconvRuns_.back().id)
+                     .arg(total));
+}
+
+// ── KPConv results panel ──────────────────────────────────────────────────────
+
+namespace {
+constexpr int kRunIdRole = Qt::UserRole;       // on run and class items
+constexpr int kClassRole = Qt::UserRole + 1;   // on class items only (-1 on runs)
+}
+
+void MainWindow::setupKPConvPanel()
+{
+    kpconvDock_ = new QDockWidget("AI classifications", this);
+    kpconvDock_->setObjectName("kpconvDock");
+    kpconvDock_->setFeatures(QDockWidget::DockWidgetClosable | QDockWidget::DockWidgetMovable);
+
+    auto* panel = new QWidget(kpconvDock_);
+    auto* lay   = new QVBoxLayout(panel);
+    lay->setContentsMargins(4, 4, 4, 4);
+
+    kpconvTree_ = new QTreeWidget(panel);
+    kpconvTree_->setColumnCount(2);
+    kpconvTree_->setHeaderLabels({ "Run / class", "Points" });
+    kpconvTree_->header()->setSectionResizeMode(0, QHeaderView::Stretch);
+    kpconvTree_->header()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
+    kpconvTree_->header()->setStretchLastSection(false);
+    kpconvTree_->setSelectionMode(QAbstractItemView::ExtendedSelection);
+    kpconvTree_->setContextMenuPolicy(Qt::CustomContextMenu);
+    lay->addWidget(kpconvTree_);
+
+    auto* row1 = new QHBoxLayout;
+    auto* allBtn  = new QPushButton("Show all");
+    auto* noneBtn = new QPushButton("Hide all");
+    row1->addWidget(allBtn);
+    row1->addWidget(noneBtn);
+    lay->addLayout(row1);
+
+    auto* useBtn = new QPushButton("Use ticked as selection");
+    useBtn->setToolTip("Union of every ticked class becomes the active selection for Hide / Label.");
+    lay->addWidget(useBtn);
+
+    auto* row2 = new QHBoxLayout;
+    auto* removeBtn = new QPushButton("Remove run");
+    removeBtn->setToolTip("Discard the runs of the highlighted rows.");
+    auto* clearBtn  = new QPushButton("Clear all");
+    row2->addWidget(removeBtn);
+    row2->addWidget(clearBtn);
+    lay->addLayout(row2);
+
+    kpconvDock_->setWidget(panel);
+    addDockWidget(Qt::RightDockWidgetArea, kpconvDock_);
+    kpconvDock_->hide();
+
+    connect(kpconvTree_, &QTreeWidget::itemChanged, this, &MainWindow::onKPConvItemChanged);
+    connect(kpconvTree_, &QWidget::customContextMenuRequested,
+            this, &MainWindow::onKPConvTreeContextMenu);
+    connect(allBtn,  &QPushButton::clicked, this, [this] { setAllKPConvChecks(true);  });
+    connect(noneBtn, &QPushButton::clicked, this, [this] { setAllKPConvChecks(false); });
+    connect(useBtn,  &QPushButton::clicked, this, &MainWindow::useCheckedKPConvAsSelection);
+    connect(clearBtn, &QPushButton::clicked, this, &MainWindow::clearKPConvRuns);
+    connect(removeBtn, &QPushButton::clicked, this, [this] {
+        std::unordered_set<int> ids;
+        for (auto* it : kpconvTree_->selectedItems())
+            ids.insert(it->data(0, kRunIdRole).toInt());
+        if (ids.empty()) return;
+        kpconvRuns_.erase(std::remove_if(kpconvRuns_.begin(), kpconvRuns_.end(),
+                              [&](const KPConvRun& r) { return ids.count(r.id) != 0; }),
+                          kpconvRuns_.end());
+        for (int t = kpconvTree_->topLevelItemCount() - 1; t >= 0; --t)
+            if (ids.count(kpconvTree_->topLevelItem(t)->data(0, kRunIdRole).toInt()))
+                delete kpconvTree_->takeTopLevelItem(t);
+        refreshKPConvOverlay();
+    });
+
+    // Toolbar button mirrors the dock's visibility (the dock can be closed by its ×).
+    if (kpconvPanelBtn_) {
+        connect(kpconvPanelBtn_, &QPushButton::toggled, kpconvDock_, &QDockWidget::setVisible);
+        connect(kpconvDock_, &QDockWidget::visibilityChanged, kpconvPanelBtn_, [this](bool v) {
+            // visibilityChanged(false) also fires when the dock is merely tabbed away
+            kpconvPanelBtn_->setChecked(v || !kpconvDock_->isHidden());
+        });
     }
+}
+
+void MainWindow::addKPConvTreeItem(int runIndex)
+{
+    const KPConvRun& run = kpconvRuns_[runIndex];
+    kpconvTreeUpdating_ = true;
+
+    uint64_t total = 0;
+    for (auto& sr : run.perClass) total += sr.totalSelected;
+
+    auto* runItem = new QTreeWidgetItem(kpconvTree_);
+    runItem->setText(0, QString("#%1  r %2 m · Δ %3 m · tile %4 m")
+                            .arg(run.id)
+                            .arg(run.radius, 0, 'f', 1)
+                            .arg(run.spacing, 0, 'f', 2)
+                            .arg(run.tileRadius, 0, 'f', 1));
+    runItem->setText(1, QString::number(total));
+    runItem->setToolTip(0, QString("Centre (%1, %2, %3)")
+                               .arg(run.cx, 0, 'f', 2).arg(run.cy, 0, 'f', 2).arg(run.cz, 0, 'f', 2));
+    runItem->setData(0, kRunIdRole, run.id);
+    runItem->setData(0, kClassRole, -1);
+    runItem->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable
+                    | Qt::ItemIsUserCheckable | Qt::ItemIsAutoTristate);
+
     for (int c = 0; c < KPConvClassifier::NUM_CLASSES; ++c) {
-        const SelectionResult& sr = kpconvPerClass_[c];
+        const SelectionResult& sr = run.perClass[c];
         if (sr.totalSelected == 0) continue;
         uint8_t r, g, b;
         KPConvClassifier::classColor(c, r, g, b);
-        highlightSelection(sr, r, g, b);
+        QPixmap swatch(12, 12);
+        swatch.fill(QColor(r, g, b));
+
+        auto* item = new QTreeWidgetItem(runItem);
+        item->setIcon(0, QIcon(swatch));
+        item->setText(0, KPConvClassifier::className(c));
+        item->setText(1, QString::number(sr.totalSelected));
+        item->setData(0, kRunIdRole, run.id);
+        item->setData(0, kClassRole, c);
+        item->setFlags(Qt::ItemIsEnabled | Qt::ItemIsSelectable | Qt::ItemIsUserCheckable);
+        item->setCheckState(0, Qt::Checked);
+    }
+    runItem->setExpanded(true);
+    kpconvTreeUpdating_ = false;
+}
+
+void MainWindow::onKPConvItemChanged(QTreeWidgetItem*, int column)
+{
+    if (column != 0 || kpconvTreeUpdating_) return;
+    // Ticking a run emits one itemChanged per child: coalesce into one rebuild.
+    if (kpconvOverlayQueued_) return;
+    kpconvOverlayQueued_ = true;
+    QTimer::singleShot(0, this, [this] {
+        kpconvOverlayQueued_ = false;
+        refreshKPConvOverlay();
+    });
+}
+
+void MainWindow::onKPConvTreeContextMenu(const QPoint& pos)
+{
+    QTreeWidgetItem* item = kpconvTree_->itemAt(pos);
+    if (!item) return;
+    const int cls = item->data(0, kClassRole).toInt();
+
+    QMenu menu(this);
+    if (cls >= 0) {
+        const QString name = KPConvClassifier::className(cls);
+        menu.addAction(QString("Show only \"%1\" (all runs)").arg(name), this, [this, cls] {
+            setAllKPConvChecks(false);
+            setAllKPConvChecks(true, cls);
+        });
+        menu.addAction(QString("Hide \"%1\" (all runs)").arg(name), this, [this, cls] {
+            kpconvTreeUpdating_ = true;
+            for (int t = 0; t < kpconvTree_->topLevelItemCount(); ++t) {
+                auto* runItem = kpconvTree_->topLevelItem(t);
+                for (int k = 0; k < runItem->childCount(); ++k)
+                    if (runItem->child(k)->data(0, kClassRole).toInt() == cls)
+                        runItem->child(k)->setCheckState(0, Qt::Unchecked);
+            }
+            kpconvTreeUpdating_ = false;
+            refreshKPConvOverlay();
+        });
+    }
+    menu.addAction("Show all", this, [this] { setAllKPConvChecks(true); });
+    menu.addAction("Hide all", this, [this] { setAllKPConvChecks(false); });
+    menu.exec(kpconvTree_->viewport()->mapToGlobal(pos));
+}
+
+// onlyClass < 0: every class item; otherwise only items of that class.
+void MainWindow::setAllKPConvChecks(bool on, int onlyClass)
+{
+    if (!kpconvTree_) return;
+    kpconvTreeUpdating_ = true;
+    for (int t = 0; t < kpconvTree_->topLevelItemCount(); ++t) {
+        auto* runItem = kpconvTree_->topLevelItem(t);
+        for (int k = 0; k < runItem->childCount(); ++k) {
+            auto* item = runItem->child(k);
+            if (onlyClass >= 0 && item->data(0, kClassRole).toInt() != onlyClass) continue;
+            item->setCheckState(0, on ? Qt::Checked : Qt::Unchecked);
+        }
+    }
+    kpconvTreeUpdating_ = false;
+    refreshKPConvOverlay();
+}
+
+// Hands every ticked (run, class) pair to LodManager as a colour overlay.
+// Nothing is drawn here: LodManager recolours only the points its LOD cut is
+// already drawing, so showing many runs costs no extra geometry, RAM or GPU
+// buffer.  Where runs overlap, the most recent run that shows a point wins.
+void MainWindow::refreshKPConvOverlay()
+{
+    if (!lodMgr_) return;
+
+    struct Layer { const SelectionResult* sr; int cls; };
+    std::vector<Layer> layers;   // newest run first
+    if (kpconvTree_) {
+        for (int t = kpconvTree_->topLevelItemCount() - 1; t >= 0; --t) {
+            auto* runItem = kpconvTree_->topLevelItem(t);
+            const int id = runItem->data(0, kRunIdRole).toInt();
+            auto run = std::find_if(kpconvRuns_.begin(), kpconvRuns_.end(),
+                                    [id](const KPConvRun& r) { return r.id == id; });
+            if (run == kpconvRuns_.end()) continue;
+            for (int k = 0; k < runItem->childCount(); ++k) {
+                auto* item = runItem->child(k);
+                if (item->checkState(0) != Qt::Checked) continue;
+                const int cls = item->data(0, kClassRole).toInt();
+                layers.push_back({ &run->perClass[cls], cls });
+            }
+        }
     }
 
-    // Show a class-picker dialog
-    auto* dlg  = new QDialog(this);
-    dlg->setWindowTitle("KPConv classification — pick a class");
-    auto* list = new QListWidget(dlg);
+    std::shared_ptr<LodManager::ColorOverlay> overlay;
+    if (!layers.empty()) {
+        overlay = std::make_shared<LodManager::ColorOverlay>();
+        for (int c = 0; c < KPConvClassifier::NUM_CLASSES; ++c) {
+            auto& rgb = overlay->palette[c];
+            KPConvClassifier::classColor(c, rgb[0], rgb[1], rgb[2]);
+        }
 
-    for (int c = 0; c < KPConvClassifier::NUM_CLASSES; ++c) {
-        const SelectionResult& sr = kpconvPerClass_[c];
-        if (sr.totalSelected == 0) continue;
-        uint8_t r, g, b;
-        KPConvClassifier::classColor(c, r, g, b);
-        auto* item = new QListWidgetItem(
-            QString("%1  (%2 pts)")
-                .arg(KPConvClassifier::className(c))
-                .arg(sr.totalSelected));
-        item->setData(Qt::UserRole, c);
-        item->setBackground(QColor(r, g, b, 80));
-        list->addItem(item);
+        // Per node: every (index, class) in newest-first order, then a stable
+        // sort by index keeps the newest run's class for duplicated indices.
+        std::unordered_map<int, std::vector<std::pair<uint32_t, uint8_t>>> gathered;
+        for (const Layer& L : layers)
+            for (auto& [nodeIdx, localIdxs] : L.sr->byNode) {
+                auto& v = gathered[nodeIdx];
+                for (uint32_t li : localIdxs) v.emplace_back(li, uint8_t(L.cls));
+            }
+        for (auto& [nodeIdx, v] : gathered) {
+            std::stable_sort(v.begin(), v.end(),
+                             [](const auto& a, const auto& b) { return a.first < b.first; });
+            auto& e = overlay->byNode[nodeIdx];
+            e.idx.reserve(v.size());
+            e.colour.reserve(v.size());
+            for (size_t i = 0; i < v.size(); ++i) {
+                if (i > 0 && v[i].first == v[i - 1].first) continue;
+                e.idx.push_back(v[i].first);
+                e.colour.push_back(v[i].second);
+            }
+        }
     }
-    list->setCurrentRow(0);
 
-    auto* btns = new QDialogButtonBox(
-        QDialogButtonBox::Ok | QDialogButtonBox::Cancel, dlg);
-    auto* lay = new QVBoxLayout(dlg);
-    lay->addWidget(new QLabel("Select which class to use as active selection:", dlg));
-    lay->addWidget(list);
-    lay->addWidget(btns);
+    lodMgr_->setColorOverlay(std::move(overlay));
+    lodMgr_->updateScene();
+    renderWin_->Render();
+}
 
-    connect(btns, &QDialogButtonBox::accepted, dlg, &QDialog::accept);
-    connect(btns, &QDialogButtonBox::rejected, dlg, &QDialog::reject);
-
-    if (dlg->exec() == QDialog::Accepted && list->currentItem()) {
-        int chosenClass = list->currentItem()->data(Qt::UserRole).toInt();
-        lastSelection_ = kpconvPerClass_[chosenClass];
-
-        if (hideBtn_)  hideBtn_->setEnabled(!lastSelection_.byNode.empty());
-        if (labelBtn_) labelBtn_->setEnabled(!lastSelection_.byNode.empty());
-
-        uint8_t cr, cg, cb;
-        KPConvClassifier::classColor(chosenClass, cr, cg, cb);
-        // Re-draw with only the chosen class highlighted in its colour
-        if (selActor_) { renderer_->RemoveActor(selActor_); selActor_ = nullptr; }
-        highlightSelection(lastSelection_, cr, cg, cb);
-
-        updateStatus(
-            QString("  🤖 KPConv [%1]: %2 pts — Hide or Label")
-                .arg(KPConvClassifier::className(chosenClass))
-                .arg(lastSelection_.totalSelected));
-    } else {
-        // User cancelled — clear the overlay
-        if (selActor_) { renderer_->RemoveActor(selActor_); selActor_ = nullptr; }
-        renderWin_->Render();
-        updateStatus();
+void MainWindow::useCheckedKPConvAsSelection()
+{
+    SelectionResult sel;
+    QStringList names;
+    for (int t = 0; t < kpconvTree_->topLevelItemCount(); ++t) {
+        auto* runItem = kpconvTree_->topLevelItem(t);
+        const int id = runItem->data(0, kRunIdRole).toInt();
+        auto run = std::find_if(kpconvRuns_.begin(), kpconvRuns_.end(),
+                                [id](const KPConvRun& r) { return r.id == id; });
+        if (run == kpconvRuns_.end()) continue;
+        for (int k = 0; k < runItem->childCount(); ++k) {
+            auto* item = runItem->child(k);
+            if (item->checkState(0) != Qt::Checked) continue;
+            const int cls = item->data(0, kClassRole).toInt();
+            mergeSelection(sel, run->perClass[cls]);
+            if (!names.contains(item->text(0))) names << item->text(0);
+        }
     }
-    dlg->deleteLater();
+    if (sel.totalSelected == 0) {
+        updateStatus("  ⚠ AI classify: no class ticked.");
+        return;
+    }
+
+    // No highlight actor: the ticked classes are already coloured in the LOD
+    // cloud, and a separate actor would upload every selected point.
+    lastSelection_ = std::move(sel);
+    if (hideBtn_)  hideBtn_->setEnabled(true);
+    if (labelBtn_) labelBtn_->setEnabled(true);
+    updateStatus(QString("  🤖 KPConv [%1]: %2 pts selected — Hide or Label")
+                     .arg(names.join(", "))
+                     .arg(lastSelection_.totalSelected));
+}
+
+void MainWindow::clearKPConvRuns()
+{
+    kpconvRuns_.clear();
+    if (kpconvTree_) kpconvTree_->clear();
+    refreshKPConvOverlay();
 }
 #endif
 
@@ -1733,6 +2378,8 @@ void MainWindow::onKPConvClassificationComplete(std::vector<SelectionResult> per
 #include <QMenuBar>
 #include <QMenu>
 #include <QAction>
+#include <QActionGroup>
+#include <QSignalBlocker>
 #include <QFileDialog>
 #include <QProgressDialog>
 #include <QMessageBox>
@@ -1752,13 +2399,32 @@ void MainWindow::setupMenuBar()
                                          QKeySequence::Open,
                                          this, &MainWindow::onOpenFile);
     openAct->setToolTip("Open .ooc, .las"
+#ifdef HAVE_COPC
+        ", COPC .laz (no import needed)"
+#endif
 #ifdef HAVE_E57
         ", .e57"
 #endif
 #ifdef HAVE_PDAL
         ", .laz"
 #endif
+        ", Potree 2.0 (metadata.json) or Potree 1.x (cloud.js) — "
+        "no import needed"
     );
+
+    fileMenu->addSeparator();
+
+    auto* exportAct = fileMenu->addAction("&Export cloud…",
+                                          QKeySequence("Ctrl+E"),
+                                          this, &MainWindow::onExportCloud);
+    exportAct->setToolTip("Write this cloud back out as LAS/LAZ or E57, "
+                          "with every attribute and header it carries");
+
+    fileMenu->addSeparator();
+
+    auto* metricsAct = fileMenu->addAction("Storage &metrics…",
+                                           this, &MainWindow::onShowStorageMetrics);
+    metricsAct->setToolTip("Measure what this file's storage format costs to read");
 
     fileMenu->addSeparator();
 #ifdef HAVE_ONNXRUNTIME
@@ -1778,28 +2444,368 @@ void MainWindow::setupMenuBar()
     fileMenu->addSeparator();
 #endif
     fileMenu->addAction("&Quit", QKeySequence::Quit, qApp, &QApplication::quit);
+
+    // ── View → Color by ──────────────────────────────────────────────────────
+    //   One place to pick what a point's colour means: its stored RGB, height,
+    //   local density, or — for a file imported with attributes (OOC1 v3) —
+    //   any per-point field the source actually carries. The attribute entries
+    //   are created once here (kAllAttrFields is fixed) and individually
+    //   enabled/hidden per loaded file by refreshColorByMenu(), so the menu is
+    //   always an honest list of what THIS file supports, not a generic one.
+    auto* viewMenu = menuBar()->addMenu("&View");
+    colorByMenu_  = viewMenu->addMenu("Colo&r by");
+    colorByGroup_ = new QActionGroup(this);
+    colorByGroup_->setExclusive(true);
+
+    auto addColorByAction = [&](const QString& text, const QString& tip, int kind) {
+        auto* act = colorByMenu_->addAction(text);
+        act->setCheckable(true);
+        act->setToolTip(tip);
+        act->setProperty("colorByKind", kind);   // 0=Rgb 1=Elevation 2=Density 3=Attribute
+        colorByGroup_->addAction(act);
+        return act;
+    };
+
+    colorByRgbAct_ = addColorByAction("&Original colour",
+        "The colour stored per point at import: the source file's RGB, or an "
+        "elevation ramp baked in once at import time for a file that had none.",
+        0);
+    colorByRgbAct_->setChecked(true);
+
+    addColorByAction("&Elevation",
+        "Recolour by height (blue = low, red = high), independent of "
+        "whatever colour is stored per point.",
+        1);
+
+    colorByDensityAct_ = addColorByAction("&Density",
+        "Colour by local point density (log scale). Same as the toolbar "
+        "◈ Density button — the two stay in sync.",
+        2);
+
+    colorByMenu_->addSeparator();
+
+    // Attribute entries: present for every field this build knows how to
+    // decode, but only ENABLED for the ones the currently loaded file
+    // actually carries — see refreshColorByMenu(), called after every load.
+    for (AttrField f : kAllAttrFields) {
+        auto* act = addColorByAction(attrFieldLabel(f), attrFieldTooltip(f), 3);
+        act->setProperty("attrField", static_cast<int>(f));
+        act->setEnabled(false);
+        act->setVisible(false);
+        colorByAttrActs_.push_back({act, f});
+    }
+
+    connect(colorByGroup_, &QActionGroup::triggered,
+            this, &MainWindow::onColorByTriggered);
+}
+
+// ── onColorByTriggered / refreshColorByMenu ──────────────────────────────────
+
+void MainWindow::onColorByTriggered(QAction* act)
+{
+    if (!lodMgr_ || !act) return;
+
+    const int kind = act->property("colorByKind").toInt();
+
+    if (kind == 2) {
+        // Density has its own toolbar control (lazy compute + sidecar cache,
+        // colour-scale widget); the menu entry just drives that same button
+        // rather than duplicating its logic. onDensityToggled() syncs this
+        // action's checked state back once the map is ready.
+        if (densityBtn_ && !densityBtn_->isChecked())
+            densityBtn_->setChecked(true);
+        return;
+    }
+
+    // Any other selection replaces density outright. Unchecking the button
+    // with signals blocked avoids onDensityToggled() also firing and setting
+    // Rgb, which setColorMode()/setAttributeColorMode() below would then have
+    // to immediately override — same end state, one less redundant rebuild.
+    if (densityBtn_ && densityBtn_->isChecked()) {
+        const QSignalBlocker block(densityBtn_);
+        densityBtn_->setChecked(false);
+        if (densityScale_) densityScale_->setVisible(false);
+    }
+
+    if (kind == 0) {
+        lodMgr_->setColorMode(LodManager::ColorMode::Rgb);
+    } else if (kind == 1) {
+        lodMgr_->setColorMode(LodManager::ColorMode::Elevation);
+    } else {
+        lodMgr_->setAttributeColorMode(
+            static_cast<AttrField>(act->property("attrField").toInt()));
+    }
+    lodMgr_->updateScene();
+    renderWin_->Render();
+}
+
+void MainWindow::refreshColorByMenu()
+{
+    if (!colorByMenu_) return;
+
+    auto* ooc = cloud_ ? dynamic_cast<OocCloud*>(cloud_.get()) : nullptr;
+    for (auto& entry : colorByAttrActs_) {
+        const bool avail = ooc && attrFieldAvailable(*ooc, entry.field);
+        entry.action->setVisible(avail);
+        entry.action->setEnabled(avail);
+    }
+
+    // The LodManager just (re)created for this cloud_ always starts at
+    // ColorMode::Rgb — reflect that rather than re-issuing a redundant call.
+    if (colorByRgbAct_) colorByRgbAct_->setChecked(true);
+}
+
+// ── onExportCloud ────────────────────────────────────────────────────────────
+//   Writes the loaded cloud back out to LAS/LAZ or E57.
+//
+//   Only an OocCloud can be exported, and only one that was imported with
+//   attributes. The other backends read their own standard formats in place —
+//   a COPC or Potree dataset already IS a shareable file, and re-emitting it
+//   through this path would only degrade it.
+void MainWindow::onExportCloud()
+{
+    if (!cloud_) return;
+
+    auto* ooc = dynamic_cast<OocCloud*>(cloud_.get());
+    if (!ooc) {
+        QMessageBox::information(this, "Export",
+            QString("%1 files are already in a standard, shareable format and "
+                    "are read in place — there is nothing to convert.")
+                .arg(cloud_->backendName()));
+        return;
+    }
+
+    const bool las = CloudWriter::canExportLas(*ooc);
+    const bool e57 = CloudWriter::canExportE57(*ooc);
+    if (!las && !e57) {
+        QMessageBox::warning(this, "Cannot export",
+                             CloudWriter::describeExportability(*ooc));
+        return;
+    }
+
+    // ── Options ──────────────────────────────────────────────────────────────
+    QDialog dlg(this);
+    dlg.setWindowTitle("Export cloud");
+
+    auto* what = new QLabel(CloudWriter::describeExportability(*ooc), &dlg);
+    what->setWordWrap(true);
+
+    auto* orderBox = new QCheckBox("Restore original record order", &dlg);
+    orderBox->setChecked(ooc->hasSourceIndex());
+    orderBox->setEnabled(ooc->hasSourceIndex());
+    if (!ooc->hasSourceIndex())
+        orderBox->setToolTip("Unavailable: this file was imported without a "
+                             "source index. Re-import with the option enabled "
+                             "to make record order reproducible.");
+
+    QStringList filters;
+    if (las) {
+        filters << "LAS point cloud (*.las)";
+#ifdef HAVE_COPC
+        filters << "LAZ compressed point cloud (*.laz)";
+#endif
+    }
+    if (e57) filters << "E57 point cloud (*.e57)";
+
+    auto* buttons = new QDialogButtonBox(
+        QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dlg);
+    QObject::connect(buttons, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+    QObject::connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+
+    auto* lay = new QVBoxLayout(&dlg);
+    lay->addWidget(what);
+    lay->addWidget(orderBox);
+    lay->addWidget(buttons);
+    if (dlg.exec() != QDialog::Accepted) return;
+
+    // ── Destination ──────────────────────────────────────────────────────────
+    const QString base = QFileInfo(ooc->sourcePath()).completeBaseName();
+    QString selected;
+    QString outPath = QFileDialog::getSaveFileName(
+        this, "Export cloud",
+        QFileInfo(ooc->sourcePath()).path() + "/" + base + "_export",
+        filters.join(";;"), &selected);
+    if (outPath.isEmpty()) return;
+
+    // Qt does not append the filter's extension on every platform, and the
+    // exporter dispatches on it — so it is enforced here rather than left to
+    // produce a confusing "unsupported export format" a moment later.
+    if (QFileInfo(outPath).suffix().isEmpty()) {
+        if (selected.contains(".laz"))      outPath += ".laz";
+        else if (selected.contains(".e57")) outPath += ".e57";
+        else                                outPath += ".las";
+    }
+
+    // ── Run ──────────────────────────────────────────────────────────────────
+    QProgressDialog prog("Exporting " + QFileInfo(outPath).fileName() + "…",
+                         QString(), 0, 100, this);
+    prog.setWindowModality(Qt::WindowModal);
+    prog.setMinimumDuration(0);
+    prog.setCancelButton(nullptr);   // a half-written export is worse than a slow one
+    prog.setValue(0);
+    QApplication::processEvents();
+
+    ExportOptions opts;
+    opts.preserveOrder = orderBox->isChecked();
+
+    std::atomic<int> pct{0};
+    opts.progress = [&pct](int p) { pct.store(p, std::memory_order_relaxed); };
+
+    QString err;
+    bool ok = false;
+    QFuture<void> fut = QtConcurrent::run([&] {
+        ok = CloudWriter::exportTo(*ooc, outPath, opts, &err);
+    });
+
+    while (fut.isRunning()) {
+        QApplication::processEvents(QEventLoop::AllEvents, 30);
+        prog.setValue(pct.load(std::memory_order_relaxed));
+    }
+    fut.waitForFinished();
+    prog.close();
+
+    if (!ok) {
+        QMessageBox::critical(this, "Export failed",
+                              err.isEmpty() ? "Unknown error" : err);
+        return;
+    }
+
+    const double mb = QFileInfo(outPath).size() / (1024.0 * 1024.0);
+    updateStatus(QString("  💾 Exported %1 (%2 MB)")
+                     .arg(QFileInfo(outPath).fileName())
+                     .arg(mb, 0, 'f', 1));
+    QMessageBox::information(this, "Export complete",
+        QString("Wrote %1\n%2 points, %3 MB.")
+            .arg(QFileInfo(outPath).fileName())
+            .arg(ooc->totalPoints())
+            .arg(mb, 0, 'f', 1));
+}
+
+// ── onShowStorageMetrics ─────────────────────────────────────────────────────
+//   Two views of what this file's storage format costs.
+//
+//   "This session" is the honest one: it counts the node payloads the viewer
+//   has genuinely fetched while the user was flying around, so it reflects a
+//   real access pattern rather than a synthetic loop. It costs nothing to
+//   collect — the counters are updated by every loadNodeData call.
+//
+//   "Run benchmark" then replays a fixed, reproducible traversal so two files
+//   can be compared like for like (see CloudBenchmark.h). It resets the
+//   counters, which is why the session figures are captured first.
+void MainWindow::onShowStorageMetrics()
+{
+    if (!cloud_) return;
+
+    const CloudMetrics::Snapshot live = cloud_->metrics().snapshot();
+
+    auto mb = [](uint64_t b) { return QString::number(b / (1024.0 * 1024.0), 'f', 2); };
+
+    QString text;
+    text += QString("Backend   %1\n").arg(cloud_->backendName());
+    text += QString("File      %1\n").arg(QFileInfo(cloud_->sourcePath()).fileName());
+    text += QString("Format    %1\n\n").arg(cloud_->formatDetails());
+
+    text += QString("Points    %1\nNodes     %2\nOn disk   %3 MB")
+                .arg(cloud_->totalPoints())
+                .arg(cloud_->nodeCount())
+                .arg(mb(cloud_->storageBytes()));
+    if (cloud_->totalPoints())
+        text += QString("  (%1 B/point)")
+                    .arg(double(cloud_->storageBytes()) / double(cloud_->totalPoints()),
+                         0, 'f', 2);
+    text += "\n\n";
+
+    text += "── This session ────────────────────────────────────────────\n";
+    if (live.nodeLoads == 0 && live.viewHits == 0) {
+        text += "   no node payloads fetched yet\n";
+    } else {
+        const double totalMs = (live.ioNanos + live.decodeNanos) / 1.0e6;
+        text += QString("   node loads        %1\n").arg(live.nodeLoads);
+        text += QString("   zero-copy views   %1%2\n")
+                    .arg(live.viewHits)
+                    .arg(cloud_->isMapped() ? "" : "  (not available on this backend)");
+        text += QString("   points served     %1\n").arg(live.pointsDelivered);
+        text += QString("   read from file    %1 MB\n").arg(mb(live.storageBytesRead));
+        text += QString("   delivered         %1 MB\n").arg(mb(live.pointBytesDelivered));
+        text += QString("   fetch time        %1 ms\n").arg(live.ioNanos / 1.0e6, 0, 'f', 1);
+        text += QString("   decode time       %1 ms\n").arg(live.decodeNanos / 1.0e6, 0, 'f', 1);
+        if (totalMs > 0.0 && live.pointsDelivered)
+            text += QString("   effective rate    %1 Mpt/s\n")
+                        .arg(double(live.pointsDelivered) / (totalMs * 1000.0), 0, 'f', 2);
+    }
+
+    QDialog dlg(this);
+    dlg.setWindowTitle("Storage metrics");
+    dlg.resize(680, 560);
+
+    auto* view = new QPlainTextEdit(&dlg);
+    view->setReadOnly(true);
+    view->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
+    view->setPlainText(text);
+
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Close, &dlg);
+    auto* runBtn  = buttons->addButton("Run benchmark",
+                                       QDialogButtonBox::ActionRole);
+    runBtn->setToolTip("Replay a fixed traversal of this file and time it");
+
+    auto* lay = new QVBoxLayout(&dlg);
+    lay->addWidget(view);
+    lay->addWidget(buttons);
+
+    connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+    connect(runBtn, &QPushButton::clicked, &dlg, [this, view, runBtn] {
+        runBtn->setEnabled(false);
+        view->appendPlainText("\n── Benchmark ───────────────────────────────"
+                              "────────────────\n   running…");
+        QApplication::processEvents();
+
+        BenchOptions opt;
+        // Bounded so the dialog cannot hang on a billion-point cloud; the CLI
+        // (--bench) is the place to run an unbounded, uncontended measurement.
+        opt.pointBudget = 10'000'000;
+        opt.repeats     = 2;
+
+        BenchResult r;
+        ICloudSource* src = cloud_.get();
+        QFuture<void> fut = QtConcurrent::run([src, opt, &r] {
+            runCloudBenchmark(*src, opt, r);
+        });
+        while (!fut.isFinished())
+            QApplication::processEvents(QEventLoop::AllEvents, 30);
+        fut.waitForFinished();
+
+        view->appendPlainText("\n" + formatBenchReport(r));
+        view->appendPlainText(
+            "   Note: measured inside a live viewer, so background node\n"
+            "   loading competes for I/O and CPU. Use --bench for clean runs.");
+        runBtn->setEnabled(true);
+    });
+
+    dlg.exec();
 }
 
 // ── onOpenFile ────────────────────────────────────────────────────────────────
 void MainWindow::onOpenFile()
 {
     QString filter =
-        "Point clouds (*.ooc *.las"
+        "Point clouds (*.ooc *.las *.laz"
 #ifdef HAVE_E57
         " *.e57"
 #endif
-#ifdef HAVE_PDAL
-        " *.laz"
+        " metadata.json cloud.js);;"
+        "OOC octree (*.ooc)"
+#ifdef HAVE_COPC
+        ";;COPC (*.laz *.copc.laz)"
 #endif
-        ");;"
-        "OOC octree (*.ooc);;"
-        "LAS (*.las)"
+        ";;LAS (*.las)"
 #ifdef HAVE_E57
         ";;E57 (*.e57)"
 #endif
 #ifdef HAVE_PDAL
         ";;LAZ compressed (*.laz)"
 #endif
+        ";;Potree 2.0 (metadata.json)"
+        ";;Potree 1.x (cloud.js)"
     ;
 
     QString chosen = QFileDialog::getOpenFileName(
@@ -1809,8 +2815,10 @@ void MainWindow::onOpenFile()
     QString ext = QFileInfo(chosen).suffix().toLower();
     QString oocPath;
 
-    if (ext == "ooc") {
-        // Native fast path: file is already indexed.
+    if (isDirectlyViewable(chosen)) {
+        // No import needed. Either a native .ooc octree, or a COPC file whose
+        // own hierarchy is used as the LOD structure — the whole reason to
+        // support COPC is that this branch costs nothing at all.
         oocPath = chosen;
     } else if (CloudReader::canRead(chosen)) {
         // Convert raw file to .ooc with a progress dialog
@@ -1825,16 +2833,33 @@ void MainWindow::onOpenFile()
         }
 
         if (oocPath.isEmpty()) {
+            // ── Octree shape: chosen here, recorded in the file ──────────────
+            //   These are properties of the file being built, not of this
+            //   binary, so they are asked once at import and then serialized.
+            //   Cancelling the dialog cancels the import: silently falling
+            //   back to defaults would produce a file the user did not ask for.
             // ── Peek at file header to decide read strategy ──────────────────
             BboxInfo bbox = CloudReader::peekBbox(chosen);
 
-            // Streaming threshold: use sector-based build when estimated RAM
-            // usage of a full in-memory load would exceed ~1.5 GB.
-            // Compares required RAM (estimatedPoints * sizeof(Point3f)) against
-            // currently available system memory (with a safety margin) to
-            // decide: in-memory is simpler/faster for datasets that fit,
-            // streaming caps peak RAM for datasets that don't.
-            bool useStreaming = CloudReader::shouldUseStreaming(bbox);
+            // ── What the source knows about itself ───────────────────────────
+            //   Probed BEFORE the dialog so it can report exactly what this
+            //   import will preserve, and reused unchanged by the reader and
+            //   the builder afterwards — one description, three consumers, so
+            //   the stride the reader emits and the stride the file declares
+            //   cannot disagree.
+            OocSourceInfo src = CloudReader::probeSource(chosen);
+
+            OocBuildParams params;
+            if (!askOocBuildParams(this, params, src, bbox.estimatedPoints)) return;
+
+            // Streaming threshold: use sector-based build when a full in-memory
+            // load would exceed what the system can spare. The per-point cost is
+            // now geometry PLUS attributes — passing only sizeof(Point3f) would
+            // underestimate a LAS import by 3× and choose the in-memory path for
+            // a file that cannot fit.
+            const uint32_t bytesPerPoint =
+                static_cast<uint32_t>(sizeof(Point3f)) + src.attrRecordStride();
+            bool useStreaming = CloudReader::shouldUseStreaming(bbox, bytesPerPoint);
 
             QProgressDialog dlg(
                 "Reading " + QFileInfo(chosen).fileName() + "…",
@@ -1853,35 +2878,38 @@ void MainWindow::onOpenFile()
 
                 if (useStreaming) {
                     // Single-pass streaming build: bins into sector temp files,
-                    // then builds each sector in-memory. Peak RAM ≈ N/8 × 16 B.
+                    // then builds each sector in-memory.
                     auto readerFn = [&](OocCloud::BatchCb cb, QString* e) {
-                        return CloudReader::read(chosen,
-                            [&](std::vector<Point3f>&& batch, int64_t total) {
+                        return CloudReader::read(chosen, src,
+                            [&](PointSet&& batch, int64_t total) {
                                 if (total > 0) totalPts.store(total);
                                 readPts.fetch_add(static_cast<int64_t>(batch.size()));
                                 cb(std::move(batch), total);
                             }, e);
                     };
                     ok = tmpCloud.buildStreaming(dest, bbox.bmin, bbox.bmax,
-                                                readerFn, &err);
+                                                readerFn, &err, params, src);
                 } else {
                     // In-memory build: accumulate all points, then sort octree.
-                    std::vector<Point3f> allPts;
+                    PointSet allPts;
+                    allPts.stride = src.attrRecordStride();
                     if (bbox.estimatedPoints > 0)
                         allPts.reserve(static_cast<size_t>(bbox.estimatedPoints));
 
-                    ok = CloudReader::read(chosen,
-                        [&](std::vector<Point3f>&& batch, int64_t total) {
+                    ok = CloudReader::read(chosen, src,
+                        [&](PointSet&& batch, int64_t total) {
                             if (total > 0) totalPts.store(total);
                             readPts.fetch_add(static_cast<int64_t>(batch.size()));
-                            allPts.insert(allPts.end(),
-                                std::make_move_iterator(batch.begin()),
-                                std::make_move_iterator(batch.end()));
+                            allPts.xyz.insert(allPts.xyz.end(),
+                                batch.xyz.begin(), batch.xyz.end());
+                            if (allPts.stride)
+                                allPts.attr.insert(allPts.attr.end(),
+                                    batch.attr.begin(), batch.attr.end());
                         }, &err);
 
                     if (ok && !allPts.empty()) {
                         inBuildPhase.store(true);
-                        ok = tmpCloud.build(dest, std::move(allPts));
+                        ok = tmpCloud.build(dest, std::move(allPts), params, src);
                         if (!ok) err = "OocCloud::build() failed";
                     }
                 }
@@ -1948,6 +2976,13 @@ void MainWindow::openCloud(const QString& oocPath)
     // Clear selection highlight if present
     clearHighlight();
 
+    // A saved camera state is only meaningful for the cloud it was captured
+    // against (fitCamera() below picks a new position from the new cloud's
+    // bounding box) — drop the undo trail rather than let "Previous view"
+    // jump back into the old cloud's coordinate space.
+    viewHistory_.clear();
+    if (prevViewBtn_) prevViewBtn_->setEnabled(false);
+
     // Stop all subsystems that hold raw cloud pointers.
     // Background lambdas may still be alive on the thread pool — drain them
     // BEFORE destroying cloud_ to avoid use-after-free.
@@ -1968,7 +3003,8 @@ void MainWindow::openCloud(const QString& oocPath)
     if (tressBtn_)  { tressBtn_->setChecked(false); tressBtn_->setEnabled(true); }
 #ifdef HAVE_ONNXRUNTIME
     kpconvClassifier_.reset();
-    kpconvPerClass_.clear();
+    kpconvRuns_.clear();
+    if (kpconvTree_) kpconvTree_->clear();
     kpconvPicking_ = false;
     if (kpconvBtn_) { kpconvBtn_->setChecked(false); kpconvBtn_->setEnabled(true); }
 #endif
@@ -1982,17 +3018,20 @@ void MainWindow::openCloud(const QString& oocPath)
     if (densityBtn_)  densityBtn_->setChecked(false);
     if (densityScale_) densityScale_->setVisible(false);
 
-    // Reload cloud metadata
+    // Reload cloud metadata — backend picked from the file's own content.
     cloudPath_ = oocPath;
-    cloud_ = std::make_unique<OocCloud>();
-    if (!cloud_->load(oocPath)) {
-        QMessageBox::critical(this, "Load error", "Cannot load: " + oocPath);
-        cloud_.reset();
+    QString openErr;
+    cloud_ = openCloudSource(oocPath, &openErr);
+    if (!cloud_) {
+        QMessageBox::critical(this, "Load error",
+            openErr.isEmpty() ? ("Cannot load: " + oocPath) : openErr);
         return;
     }
+    qInfo() << "Backend:" << cloud_->backendName() << "—" << cloud_->formatDetails();
 
     // Recreate all subsystems for the new cloud
     lodMgr_   = std::make_unique<LodManager>(cloud_.get(), renderer_, this);
+    refreshColorByMenu();   // enable the attribute fields THIS file carries
     // Il LodManager è nuovo: gli si ripropaga lo stato del toggle dell'overlay.
     if (octreeBoxBtn_ && octreeBoxBtn_->isChecked())
         lodMgr_->setShowNodeBoxes(true);
@@ -2029,8 +3068,11 @@ void MainWindow::openCloud(const QString& oocPath)
     // ── KPConv classifier ───────────────────────────────────────────────────
     {
         kpconvClassifier_ = std::make_unique<KPConvClassifier>(cloud_.get(), this);
+        kpconvClassifier_->setStatsPath(cloudPath_);
         connect(kpconvClassifier_.get(), &KPConvClassifier::classificationComplete,
                 this, &MainWindow::onKPConvClassificationComplete);
+        connect(kpconvClassifier_.get(), &KPConvClassifier::modelLoaded,
+                this, &MainWindow::onKPConvModelLoaded);
         connect(kpconvClassifier_.get(), &KPConvClassifier::classificationFailed,
                 this, [this](const QString& msg) {
                     if (kpconvBtn_) kpconvBtn_->setEnabled(true);
@@ -2048,7 +3090,7 @@ void MainWindow::openCloud(const QString& oocPath)
                     updateStatus(msg);
                 });
         if (kpconvBtn_) kpconvBtn_->setEnabled(true);
-    }
+        }
 #endif
 
     // Reset selection state

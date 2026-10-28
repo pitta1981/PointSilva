@@ -1,0 +1,34 @@
+diff --git a/PotreeConverter/CMakeLists.txt b/PotreeConverter/CMakeLists.txt
+index 9a4d0c0..d8d0a6e 100644
+--- a/PotreeConverter/CMakeLists.txt
++++ b/PotreeConverter/CMakeLists.txt
+@@ -37,9 +37,13 @@ add_executable(PotreeConverter ${files} ${lib_rapidjson_files} ${lib_argument_fi
+ 
+ target_link_libraries(PotreeConverter ${LASZIP_LIBRARY})
+ 
+-if(UNIX)
+-    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wall -std=c++14 -pthread -lstdc++ -lm")
++if(UNIX AND NOT APPLE)
++    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wall -pthread -lstdc++ -lm")
+     target_link_libraries(PotreeConverter -lstdc++fs)
++elseif(APPLE)
++    # libc++'s std::filesystem needs no separate archive, and -lstdc++ is a
++    # libstdc++ (Linux) flag that doesn't exist here.
++    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wall -pthread")
+ endif()
+ 
+ install(TARGETS PotreeConverter RUNTIME DESTINATION bin/ )
+diff --git a/PotreeConverter/src/PotreeWriter.cpp b/PotreeConverter/src/PotreeWriter.cpp
+index 7f2a122..1e42492 100644
+--- a/PotreeConverter/src/PotreeWriter.cpp
++++ b/PotreeConverter/src/PotreeWriter.cpp
+@@ -295,7 +295,8 @@ void PWNode::flush(){
+ 			if(fs::exists(temppath)){
+ 				PointReader *reader = createReader(temppath);
+ 				while(reader->readNextPoint()){
+-					writer->write(reader->getPoint());
++					Point tmpPoint = reader->getPoint();
++					writer->write(tmpPoint);
+ 				}
+ 				reader->close();
+ 				delete reader;

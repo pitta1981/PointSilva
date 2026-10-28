@@ -1,0 +1,216 @@
+diff --git a/Converter/include/PotreeConverter.h b/Converter/include/PotreeConverter.h
+index ba36107..097bf14 100644
+--- a/Converter/include/PotreeConverter.h
++++ b/Converter/include/PotreeConverter.h
+@@ -210,8 +210,14 @@ inline Attributes computeOutputAttributes(vector<Source>& sources, vector<string
+ 	// compute scale and offset from all sources
+ 	{
+ 		mutex mtx;
++#if defined(__APPLE__)
++		// libc++ on macOS has no <execution> parallel policies; run serially.
++#define PC_PAR
++#else
++#define PC_PAR parallel,
+ 		auto parallel = std::execution::par;
+-		for_each(parallel, sources.begin(), sources.end(), [&mtx, &sources, &scaleMin, &min, &max, requestedAttributes, &fullAttributeList, &acceptedAttributeNames](Source source) {
++#endif
++		for_each(PC_PAR sources.begin(), sources.end(), [&mtx, &sources, &scaleMin, &min, &max, requestedAttributes, &fullAttributeList, &acceptedAttributeNames](Source source) {
+ 
+ 			auto header = loadLasHeader(source.path);
+ 
+@@ -242,6 +248,7 @@ inline Attributes computeOutputAttributes(vector<Source>& sources, vector<string
+ 
+ 			mtx.unlock();
+ 			});
++#undef PC_PAR
+ 
+ 		auto scaleOffset = computeScaleOffset(min, max, scaleMin);
+ 		scale = scaleOffset.scale;
+diff --git a/Converter/include/sampler_poisson.h b/Converter/include/sampler_poisson.h
+index 244a3b6..d163f13 100644
+--- a/Converter/include/sampler_poisson.h
++++ b/Converter/include/sampler_poisson.h
+@@ -100,7 +100,7 @@ struct SamplerPoisson : public Sampler {
+ 					double y = (xyz[1] * scale.y) + offset.y;
+ 					double z = (xyz[2] * scale.z) + offset.z;
+ 
+-					Point point = { x, y, z, i, childIndex };
++					Point point = { x, y, z, static_cast<int32_t>(i), static_cast<int32_t>(childIndex) };
+ 
+ 					points.push_back(point);
+ 				}
+@@ -179,8 +179,14 @@ struct SamplerPoisson : public Sampler {
+ 
+ 			};
+ 
++#if defined(__APPLE__)
++			// libc++ on macOS has no <execution> parallel policies; run serially.
++#define PC_PAR
++#else
++#define PC_PAR parallel,
+ 			auto parallel = std::execution::par_unseq;
+-			std::sort(parallel, points.begin(), points.end(), [center](Point a, Point b) -> bool {
++#endif
++			std::sort(PC_PAR points.begin(), points.end(), [center](Point a, Point b) -> bool {
+ 
+ 				auto ax = a.x - center.x;
+ 				auto ay = a.y - center.y;
+@@ -201,6 +207,7 @@ struct SamplerPoisson : public Sampler {
+ 				// sort by z axis
+ 				//return a.z < b.z;
+ 			});
++#undef PC_PAR
+ 
+ 			for (Point point : points) {
+ 
+diff --git a/Converter/include/sampler_poisson_average.h b/Converter/include/sampler_poisson_average.h
+index 481da4b..d8576fc 100644
+--- a/Converter/include/sampler_poisson_average.h
++++ b/Converter/include/sampler_poisson_average.h
+@@ -280,8 +280,14 @@ struct SamplerPoissonAverage : public Sampler {
+ 
+ 			};
+ 
++#if defined(__APPLE__)
++			// libc++ on macOS has no <execution> parallel policies; run serially.
++#define PC_PAR
++#else
++#define PC_PAR parallel,
+ 			auto parallel = std::execution::par_unseq;
+-			std::sort(parallel, points.begin(), points.end(), [center](Point a, Point b) -> bool {
++#endif
++			std::sort(PC_PAR points.begin(), points.end(), [center](Point a, Point b) -> bool {
+ 
+ 				auto ax = a.x - center.x;
+ 				auto ay = a.y - center.y;
+@@ -302,6 +308,7 @@ struct SamplerPoissonAverage : public Sampler {
+ 				// sort by z axis
+ 				//return a.z < b.z;
+ 			});
++#undef PC_PAR
+ 			vector<int32_t> mainToSortMapping(points.size());
+ 			for (int i = 0; i < points.size(); i++) {
+ 				mainToSortMapping[points[i].mainIndex] = i;
+diff --git a/Converter/modules/unsuck/unsuck.hpp b/Converter/modules/unsuck/unsuck.hpp
+index f114426..e1f31cf 100644
+--- a/Converter/modules/unsuck/unsuck.hpp
++++ b/Converter/modules/unsuck/unsuck.hpp
+@@ -43,6 +43,9 @@ static double Infinity = std::numeric_limits<double>::infinity();
+ constexpr auto fseek_64_all_platforms = fseeko64;
+ #elif defined(WIN32)
+ constexpr auto fseek_64_all_platforms = _fseeki64;
++#elif defined(__APPLE__)
++// Darwin's off_t is already 64-bit, so plain fseeko is the 64-bit variant.
++constexpr auto fseek_64_all_platforms = fseeko;
+ #endif
+ 
+ 
+diff --git a/Converter/modules/unsuck/unsuck_platform_specific.cpp b/Converter/modules/unsuck/unsuck_platform_specific.cpp
+index 0fc6b14..a7aa29f 100644
+--- a/Converter/modules/unsuck/unsuck_platform_specific.cpp
++++ b/Converter/modules/unsuck/unsuck_platform_specific.cpp
+@@ -357,4 +357,75 @@ CpuData getCpuData() {
+ }
+ 
+ 
++#elif defined(__APPLE__)
++
++// macOS has neither /proc nor GlobalMemoryStatusEx; use mach/sysctl instead.
++// launchMemoryChecker doesn't actually enforce maxMB on Linux/Windows either
++// (see above) — it just polls getMemoryData() on an interval — so this stays
++// equally inert here, only real, rather than fabricated.
++
++#include <mach/mach.h>
++#include <sys/sysctl.h>
++
++MemoryData getMemoryData() {
++	MemoryData data;
++
++	int64_t physTotal = 0;
++	size_t  len = sizeof(physTotal);
++	sysctlbyname("hw.memsize", &physTotal, &len, nullptr, 0);
++	data.physical_total = static_cast<size_t>(physTotal);
++	data.virtual_total   = data.physical_total;   // no separate swap query here
++
++	mach_task_basic_info_data_t info;
++	mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
++	if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO,
++	             reinterpret_cast<task_info_t>(&info), &count) == KERN_SUCCESS) {
++		static size_t physicalUsedMax = 0;
++		static size_t virtualUsedMax  = 0;
++		physicalUsedMax = std::max(physicalUsedMax, static_cast<size_t>(info.resident_size));
++		virtualUsedMax  = std::max(virtualUsedMax,  static_cast<size_t>(info.virtual_size));
++
++		data.physical_usedByProcess     = static_cast<size_t>(info.resident_size);
++		data.physical_usedByProcess_max = physicalUsedMax;
++		data.virtual_usedByProcess      = static_cast<size_t>(info.virtual_size);
++		data.virtual_usedByProcess_max  = virtualUsedMax;
++	}
++
++	return data;
++}
++
++void printMemoryReport() {
++	auto memoryData = getMemoryData();
++	double vm = double(memoryData.virtual_usedByProcess)  / (1024.0 * 1024.0 * 1024.0);
++	double pm = double(memoryData.physical_usedByProcess) / (1024.0 * 1024.0 * 1024.0);
++
++	stringstream ss;
++	ss << "memory usage: "
++		<< "virtual: " << formatNumber(vm, 1) << " GB, "
++		<< "physical: " << formatNumber(pm, 1) << " GB"
++		<< endl;
++
++	cout << ss.str();
++}
++
++void launchMemoryChecker(int64_t maxMB, double checkInterval) {
++	auto interval = std::chrono::milliseconds(int64_t(checkInterval * 1000));
++
++	thread t([maxMB, interval]() {
++		while (true) {
++			auto memdata = getMemoryData();
++			using namespace std::chrono_literals;
++			std::this_thread::sleep_for(interval);
++		}
++	});
++	t.detach();
++}
++
++CpuData getCpuData() {
++	CpuData data;
++	data.numProcessors = std::thread::hardware_concurrency();
++	data.usage = 0;   // not queried on macOS; only numProcessors is used upstream
++	return data;
++}
++
+ #endif
+\ No newline at end of file
+diff --git a/Converter/src/main.cpp b/Converter/src/main.cpp
+index 9d14d49..be7407b 100644
+--- a/Converter/src/main.cpp
++++ b/Converter/src/main.cpp
+@@ -180,8 +180,14 @@ Curated curateSources(vector<string> paths) {
+ 	sources.reserve(paths.size());
+ 
+ 	mutex mtx;
++#if defined(__APPLE__)
++	// libc++ on macOS has no <execution> parallel policies; run serially.
++#define PC_PAR
++#else
++#define PC_PAR parallel,
+ 	auto parallel = std::execution::par;
+-	for_each(parallel, paths.begin(), paths.end(), [&mtx, &sources](string path) {
++#endif
++	for_each(PC_PAR paths.begin(), paths.end(), [&mtx, &sources](string path) {
+ 
+ 		auto header = loadLasHeader(path);
+ 		auto filesize = fs::file_size(path);
+@@ -199,6 +205,7 @@ Curated curateSources(vector<string> paths) {
+ 		lock_guard<mutex> lock(mtx);
+ 		sources.push_back(source);
+ 	});
++#undef PC_PAR
+ 
+ 	return {name, sources};
+ }

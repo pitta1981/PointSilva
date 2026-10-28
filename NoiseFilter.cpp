@@ -6,7 +6,7 @@
 #include <numeric>
 #include <functional>
 
-NoiseFilter::NoiseFilter(OocCloud* cloud, QObject* parent)
+NoiseFilter::NoiseFilter(ICloudSource* cloud, QObject* parent)
     : QObject(parent), cloud_(cloud) {}
 
 // ── startDetection ────────────────────────────────────────────────────────────
@@ -16,7 +16,7 @@ void NoiseFilter::startDetection(float densitySigma, float blobRatioMin)
     if (running_) return;
     running_ = true;
 
-    OocCloud*          cloud = cloud_;
+    ICloudSource*          cloud = cloud_;
     QPointer<NoiseFilter> self(this);
 
     using Result = SelectionResult;

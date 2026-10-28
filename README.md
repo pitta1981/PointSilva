@@ -1,16 +1,176 @@
 # OocViewer — Large Point Cloud Viewer
 
 Interactive desktop viewer for LiDAR/point cloud datasets of arbitrary size.
-Uses an out-of-core octree format (OOC1) with memory-mapped I/O and a greedy
-screen-space LOD system to render hundreds of millions of points in real time.
+Uses a greedy screen-space LOD system over an out-of-core octree to render
+hundreds of millions of points in real time.
 
-## Features
+## Storage backends
 
-| Format | Support |
-|--------|---------|
-| `.las` / `.laz` (uncompressed) | Always — no extra dependencies |
-| `.e57` | When libE57Format submodule is present (auto-built) |
-| `.laz` (compressed) | When PDAL is installed |
+The octree the renderer walks can come from either of two storage backends,
+chosen automatically from the file's content. Everything above them — LOD
+selection, lasso/plane selection, neighbour search, noise and tresse detection,
+AI classification — talks to the same `ICloudSource` interface and neither knows
+nor cares which one is in use.
+
+| | **OOC1** (native) | **COPC** (standard) |
+|---|---|---|
+| File | `.ooc`, produced by importing | `.copc.laz`, opened as delivered |
+| Import step | full read + octree build | **none** |
+| On disk | ~16 B/point + attributes | ~2–8 B/point (LAZ-compressed) |
+| Node access | memcpy from mmap, or zero-copy pointer | LASzip decode per node |
+| Interoperability | exports back to LAS/LAZ/E57 | reads/writes with PDAL, QGIS, untwine, … |
+
+Neither is strictly better: OOC1 buys read speed with disk space and a one-off
+conversion, COPC buys zero setup and a standard on-disk format with per-access
+decode cost. `--bench` measures the trade-off on your own data (see below).
+
+## OOC1 v3 — a container, not just a cache
+
+Up to v2 a `.ooc` was a rendering cache: 16-byte points and a bounding box, with
+georeferencing, per-point attributes and the source file's own header discarded
+at import. It could be drawn, but never handed to anyone.
+
+v3 keeps everything and stays exactly as fast to draw, by keeping the two
+concerns in physically separate regions of the file:
+
+* the **render payload** is unchanged — a flat `Point3f` array per node,
+  memory-mapped, zero-copy. `--bench` reports the same 16 B/point of file
+  traffic on a v3 file as on a v2 one, because the archive side is never touched
+  while rendering.
+* the **archive payload** is a parallel per-node attribute stream plus a
+  directory of source-metadata blobs, read only when something asks for them.
+
+What survives an import:
+
+| Source | Per point | Metadata |
+|---|---|---|
+| LAS / LAZ | the point record **verbatim** — every field, including extra bytes and vendor dimensions this code has never parsed | public header, VLRs and EVLRs byte for byte; CRS extracted to WKT |
+| E57 | a declared canonical field set (cartesian and/or spherical in the scanner-local frame, intensity, colour, row/column, returns, timestamps, normals, invalid flags, scan index) | the XML section verbatim, plus a JSON projection of every scan header, pose, limits, and the embedded Image2D photographs |
+
+The local origin the coordinates were shifted by is recorded too, so a v3 file
+knows where on Earth it is — a v1/v2 file does not.
+
+**Round-trip fidelity.** `--preserve-order` additionally stores each point's
+index in the source file (+8 B/point, off by default). With it, a LAS import
+followed by an export is **byte-identical to the original**; without it, every
+value is still preserved and only record order differs. E57 export rebuilds
+scans, poses, images and all stored point fields; it is faithful but not
+byte-identical, since E57 has no fixed record layout to copy and the physical
+encoding is libE57Format's to choose.
+
+## Formats
+
+| Format | Import | Export |
+|--------|--------|--------|
+| `.ooc` | Native — opened directly | — |
+| `.copc.laz` | When laz-perf is present (submodule, auto-built) — opened directly, no import | — |
+| `.las` | Always, lossless | Always |
+| `.laz` | With laz-perf, lossless; PDAL fallback is geometry-only | With laz-perf |
+| `.e57` | When libE57Format is present (submodule, auto-built), lossless | When libE57Format is present |
+
+## Command line
+
+```bash
+OocViewer <file>                       # open (imports first if needed)
+
+OocViewer --import <src> [<out.ooc>] [--preserve-order]
+                                       # headless conversion to .ooc
+
+OocViewer --export <in.ooc> [<out.las|.laz|.e57>] [--no-order]
+                                       # write it back out
+
+OocViewer --bench <file> [<file2>] \
+          [--repeat N] [--threads N] [--budget N|0] \
+          [--first-frame N] [--first-frame-warm N] [--first-frame-level N] \
+          [--file-order] [--priority-order] [--priority-spacing PX] \
+          [--random-hint] [--no-prefetch] [--sector-prefetch [BYTES]] [--csv]
+```
+
+A round trip, and the check that it was one:
+
+```bash
+OocViewer --import scan.las scan.ooc --preserve-order
+OocViewer --export scan.ooc roundtrip.las
+cmp scan.las roundtrip.las          # identical
+```
+
+In the GUI the same actions are **File → Open cloud…** and
+**File → Export cloud…** (Ctrl+E); the import dialog reports up front exactly
+what this build can preserve from the source you picked.
+
+## Colouring by attribute
+
+**View → Color by** switches what a point's colour means, live and without
+reimporting. Always available: **Original colour** (the stored RGB, or an
+elevation ramp baked in at import for a file with none), **Elevation**
+(recomputed live from height, independent of stored colour) and **Density**
+(local point density, same as the toolbar ◈ button — the two stay in sync).
+
+For a file imported with attributes (see above), the menu additionally lists
+every per-point field it actually carries — the entries for fields the loaded
+file *doesn't* have stay disabled rather than showing nothing useful:
+
+| Field | LAS/LAZ | E57 |
+|---|---|---|
+| Intensity | ✓ | ✓ |
+| Classification | ✓ | — |
+| Return number / number of returns | ✓ | ✓ |
+| Scan angle | ✓ | — |
+| GPS time / timestamp | ✓ (formats with GPS time) | ✓ |
+| User data | ✓ | — |
+| Point source ID | ✓ | — |
+| Near-infrared (NIR) | ✓ (formats 8/10) | — |
+| Scan index (which scan a point came from) | — | ✓ |
+
+Discrete fields (classification, return counts, scan index) get a fixed
+categorical palette; continuous fields (intensity, scan angle, GPS time, …)
+get a ramp normalised to whatever range is actually on screen, so it stays
+readable as you zoom in.
+
+`--bench` runs the viewer's own access pattern — breadth-first octree descent,
+loading node payloads with the same reader concurrency LodManager uses
+(32 readers by default on an 8-core machine: node loads are page-fault-wait
+bound, not CPU-bound, so oversubscribing the core count keeps more reads in
+flight — see `ICloudSource::ioThreadCount()`) — against a file and reports
+open time, first-frame latency, throughput, file traffic, decode time and
+per-thread CPU time (to tell a CPU-bound bottleneck from an I/O-bound one).
+Given two files it also prints a side-by-side comparison and verifies that
+both decoded the *same* cloud, so the timings are known to be measuring
+identical work:
+
+```bash
+OocViewer --import scan.las scan.ooc
+pdal pipeline copc.json                       # scan.las -> scan.copc.laz
+OocViewer --bench scan.ooc scan.copc.laz --repeat 3
+```
+
+Every run additionally measures a *level-capped* first frame — replaying
+`preloadTopLevels(2)` exactly, BFS by octree level rather than by point
+budget — next to the usual points-budget one, since the two answer different
+questions (backend comparison vs. the real preload latency the viewer pays
+on open).
+
+Two flags exist to measure the traversal against something other than plain
+BFS-to-budget, both diagnostic rather than defaults (the viewer's actual
+`LodManager::selectCut` cut and prefetch pattern don't generalise across
+backends the way BFS does, which is why BFS stays the default for
+comparing backends):
+
+- `--priority-order` replays `selectCut`'s camera-driven octree cut — same
+  priority queue, frustum culling and coverage criterion — against a
+  synthetic camera framing the whole cloud, and reports how far it diverges
+  from BFS at the same point budget.
+- `--sector-prefetch [BYTES]` merges the upcoming nodes' byte ranges into
+  contiguous `madvise` blocks (default 8 MB) instead of one call per node,
+  and reports how many prefetch calls each strategy issued. Whether it helps
+  is dataset-dependent — a clear win when traversal order happens to
+  correlate with on-disk layout, negligible when the octree is scattered
+  across a much larger file — so it stays opt-in rather than replacing
+  per-node prefetch.
+
+Storage metrics for the file currently open are also available in the GUI under
+**File → Storage metrics…**, including what the running session has actually
+fetched so far.
 
 ## Requirements
 
@@ -21,16 +181,17 @@ screen-space LOD system to render hundreds of millions of points in real time.
 | Qt | 6.x | Yes |
 | VTK | ≥ 9.0, built with Qt6 | Yes |
 | OpenMP | any | No (single-thread fallback) |
-| PDAL | any | No (enables `.laz`) |
+| PDAL | any | No (enables `.laz` import) |
+| laz-perf | ≥ 3 | No (enables the COPC backend) |
 
-libE57Format (`.e57` support) is included as a git submodule and built
-automatically — no manual installation needed.
+libE57Format (`.e57` support) and laz-perf (COPC support) are included as git
+submodules and built automatically — no manual installation needed.
 
 ---
 
 ## Getting the source
 
-Always clone with `--recurse-submodules` to pull libE57Format:
+Always clone with `--recurse-submodules` to pull libE57Format and laz-perf:
 
 ```bash
 git clone --recurse-submodules https://github.com/<user>/viewLargePointCloud.git
@@ -175,6 +336,7 @@ cmake --build build -j$(sysctl -n hw.logicalcpu)
 |--------|---------|-------------|
 | `OOC_ENABLE_OPENMP` | `ON` | Parallel acceleration for the OOC builder |
 | `E57Format_DIR` | — | Path to a system-installed libE57Format (overrides submodule) |
+| `LAZPERF_DIR` | — | Path to a system-installed laz-perf (overrides submodule) |
 
 ---
 
@@ -188,8 +350,10 @@ Pass `-DVTK_DIR=<path/to/vtk/lib/cmake/vtk-X.Y>` to cmake, or set the
 Pass `-DCMAKE_PREFIX_PATH=<Qt6 install dir>` (e.g. `C:\Qt\6.8.0\msvc2022_64`
 on Windows or `/opt/homebrew/opt/qt` on macOS).
 
-**E57 submodule missing**
+**E57 or laz-perf submodule missing**
 Run `git submodule update --init --recursive` from the repository root.
+Without laz-perf, COPC files are not recognised and `.laz` input falls back to
+the PDAL import path.
 
 **OpenMP not found on macOS**
 Install via `brew install libomp`; CMake will detect it automatically.

@@ -1,5 +1,5 @@
 #pragma once
-#include "OocCloud.h"
+#include "ICloudSource.h"
 #include <QString>
 #include <mutex>
 #include <unordered_map>
@@ -16,7 +16,7 @@
 class DensityMap {
 public:
     // Phase 1 — metadata only, O(N_nodes), no disk I/O.
-    void compute(const OocCloud& cloud);
+    void compute(const ICloudSource& cloud);
 
     // Phase 2 — per-point density for one leaf node.
     // Thread-safe; results stored in pointDens_[nodeIdx].

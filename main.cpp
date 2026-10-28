@@ -1,7 +1,11 @@
 #include "OocCloud.h"
+#include "ICloudSource.h"
+#include "CloudBenchmark.h"
 #include "CloudReader.h"
+#include "CloudWriter.h"
 #include "MainWindow.h"
 #include <QApplication>
+#include <QTextStream>
 #include <QSurfaceFormat>
 #include <QVTKOpenGLNativeWidget.h>
 #include <QFileDialog>
@@ -12,13 +16,17 @@
 #include <QFuture>
 #include <random>
 #include <cmath>
+#include <chrono>
+#include <limits>
 
 // ── Synthetic demo cloud ───────────────────────────────────────────────────
 //   Three recognisable shapes so lasso selection is easy to test.
 static void generateDemo(const QString& oocPath, int nPoints = 2'000'000)
 {
     qInfo() << "Generating synthetic demo:" << nPoints << "pts →" << oocPath;
-    std::vector<Point3f> pts;
+    // Geometry only: a synthetic cloud has no source file to be faithful to.
+    PointSet set;
+    std::vector<Point3f>& pts = set.xyz;
     pts.reserve(nPoints);
 
     std::mt19937 rng(42);
@@ -49,7 +57,7 @@ static void generateDemo(const QString& oocPath, int nPoints = 2'000'000)
     for (int i = 0; i < nBox; ++i)
         pts.push_back({10+U(rng)*5, -2.5f+U(rng)*5, -9+U(rng)*9, 80, 170, 220, 0});
 
-    OocCloud c; c.build(oocPath, std::move(pts));
+    OocCloud c; c.build(oocPath, std::move(set));
 }
 
 // ── Convert LAS/E57 → .ooc with progress dialog ────────────────────────────
@@ -57,7 +65,8 @@ static void generateDemo(const QString& oocPath, int nPoints = 2'000'000)
 //   Automatically uses streaming build for files whose estimated RAM usage
 //   exceeds STREAM_THRESHOLD_BYTES (~1.5 GB), so that multi-GB clouds are
 //   binned into sector temp files and never fully loaded into RAM.
-QString importWithProgress(const QString& srcPath, QWidget* parent)
+QString importWithProgress(const QString& srcPath, QWidget* parent,
+                           bool preserveSourceOrder)
 {
     // Il file .ooc di destinazione viene messo nella stessa cartella del
     // sorgente, con lo stesso nome ma estensione .ooc (es. scan.las -> scan.ooc).
@@ -79,13 +88,23 @@ QString importWithProgress(const QString& srcPath, QWidget* parent)
     // su file multi-GB. Serve a decidere la strategia di lettura sotto.
     BboxInfo bbox = CloudReader::peekBbox(srcPath);
 
+    // Header-only probe of everything the source knows about itself: origin,
+    // per-point attribute schema, and the metadata blobs (LAS header/VLRs,
+    // E57 XML and scan table) that make the resulting .ooc exportable. Cheap
+    // on any file size, and shared unchanged by the reader and the builder.
+    OocSourceInfo src = CloudReader::probeSource(srcPath, preserveSourceOrder);
+
     // Confronta la RAM necessaria per tenere tutti i punti in memoria
     // (nPunti * sizeof(Point3f), 16 byte a punto) con la memoria disponibile
     // sul sistema in questo momento (non il totale installato): se non basta
     // (con un margine di sicurezza), si passa alla modalità "streaming", che
     // smista i punti in settori su file temporanei invece di accumularli
     // tutti in un vettore.
-    bool useStreaming = CloudReader::shouldUseStreaming(bbox);
+    // Il costo per punto ora è geometria PIÙ attributi: passare solo
+    // sizeof(Point3f) sottostimerebbe di 3× un import LAS e sceglierebbe il
+    // ramo in-memory per un file che non ci sta.
+    bool useStreaming = CloudReader::shouldUseStreaming(
+        bbox, static_cast<uint32_t>(sizeof(Point3f)) + src.attrRecordStride());
 
     // Dialog di progresso modale (blocca l'interazione col resto della UI
     // finché l'import non finisce o l'utente preme Cancel).
@@ -116,8 +135,8 @@ QString importWithProgress(const QString& srcPath, QWidget* parent)
             // aggiorna i contatori di progresso e poi inoltra il batch al
             // callback "cb" che OocCloud usa per smistarlo nel settore giusto.
             auto readerFn = [&](OocCloud::BatchCb cb, QString* e) {
-                return CloudReader::read(srcPath,
-                    [&](std::vector<Point3f>&& batch, int64_t total) {
+                return CloudReader::read(srcPath, src,
+                    [&](PointSet&& batch, int64_t total) {
                         if (total > 0) totalPts.store(total);
                         readPts.fetch_add(static_cast<int64_t>(batch.size()));
                         cb(std::move(batch), total);
@@ -127,30 +146,33 @@ QString importWithProgress(const QString& srcPath, QWidget* parent)
             // i punti in RAM contemporaneamente: usa bbox.bmin/bmax (già noti
             // dal peek) per pre-partizionare lo spazio nei settori.
             ok = tmpCloud.buildStreaming(oocPath, bbox.bmin, bbox.bmax,
-                                        readerFn, &err);
+                                        readerFn, &err, OocBuildParams{}, src);
         } else {
             // Caso "piccolo": si accumulano tutti i punti in un unico
-            // vettore in RAM, poi si costruisce l'octree in un solo colpo.
-            std::vector<Point3f> allPts;
+            // PointSet in RAM, poi si costruisce l'octree in un solo colpo.
+            PointSet allPts;
+            allPts.stride = src.attrRecordStride();
             if (bbox.estimatedPoints > 0)
                 allPts.reserve(static_cast<size_t>(bbox.estimatedPoints));  // evita riallocazioni
 
-            // Fase 1: lettura. Ogni batch ricevuto dal reader viene spostato
-            // (move, non copiato) in coda ad allPts.
-            ok = CloudReader::read(srcPath,
-                [&](std::vector<Point3f>&& batch, int64_t total) {
+            // Fase 1: lettura. Ogni batch ricevuto dal reader viene accodato
+            // ad allPts, punti e attributi insieme.
+            ok = CloudReader::read(srcPath, src,
+                [&](PointSet&& batch, int64_t total) {
                     if (total > 0) totalPts.store(total);
                     readPts.fetch_add(static_cast<int64_t>(batch.size()));
-                    allPts.insert(allPts.end(),
-                                  std::make_move_iterator(batch.begin()),
-                                  std::make_move_iterator(batch.end()));
+                    allPts.xyz.insert(allPts.xyz.end(),
+                                      batch.xyz.begin(), batch.xyz.end());
+                    if (allPts.stride)
+                        allPts.attr.insert(allPts.attr.end(),
+                                           batch.attr.begin(), batch.attr.end());
                 }, &err);
 
             // Fase 2: costruzione dell'octree .ooc a partire dai punti letti
             // (solo se la lettura è andata a buon fine e ci sono punti).
             if (ok && !allPts.empty()) {
                 inBuildPhase.store(true);   // segnala alla UI di mostrare "Building octree…"
-                ok = tmpCloud.build(oocPath, std::move(allPts));
+                ok = tmpCloud.build(oocPath, std::move(allPts), OocBuildParams{}, src);
                 if (!ok) err = "OocCloud::build() failed";
             }
         }
@@ -194,6 +216,180 @@ QString importWithProgress(const QString& srcPath, QWidget* parent)
     return oocPath;   // percorso del .ooc pronto per essere aperto/caricato
 }
 
+// ── Benchmark mode ────────────────────────────────────────────────────────
+//   OocViewer --bench <file> [<file2> ...] [--repeat N] [--threads N]
+//             [--budget N|0 per tutto] [--csv]
+//
+//   Opens each file with whichever backend its content calls for and runs the
+//   same traversal against it. Passing two or more files — typically the
+//   .ooc, .copc.laz, cloud.js and metadata.json built from one source —
+//   additionally prints a side-by-side comparison of every file against the
+//   first, which is the number that actually settles "is this storage
+//   strategy worth its trade-offs on this data".
+//
+//   Runs headless (no window is created) so it can be scripted over a corpus.
+static int runBenchMode(const QStringList& files, const BenchOptions& opt, bool csv)
+{
+    QTextStream out(stdout), err(stderr);
+    std::vector<BenchResult> results;
+
+    if (csv) out << benchCsvHeader() << "\n";
+
+    for (const QString& f : files) {
+        BenchResult r;
+        QString e;
+        if (!runCloudBenchmark(f, opt, r, &e)) {
+            err << "bench: " << f << ": " << e << "\n";
+            return 1;
+        }
+        results.push_back(r);
+        out << (csv ? benchCsvRow(r) : formatBenchReport(r)) << "\n";
+        out.flush();
+    }
+
+    // With more than one file, compare every subsequent result against the
+    // first (baseline) rather than only handling the exactly-2-files case:
+    // `--bench a.ooc b.copc.laz c.cloud.js d.metadata.json` prints 3
+    // pairwise comparisons instead of silently dropping the extra two.
+    if (!csv && results.size() >= 2) {
+        for (int i = 1; i < results.size(); ++i)
+            out << "\n" << formatBenchComparison(results[0], results[i]);
+    }
+
+    return 0;
+}
+
+// ── Import mode ───────────────────────────────────────────────────────────
+//   OocViewer --import <source> [<out.ooc>]
+//             [--internal-max N] [--leaf-max N] [--max-level N]
+//
+//   The GUI import path is driven by a progress dialog, which makes it useless
+//   from a script. This is the same conversion with no UI attached, so a corpus
+//   can be prepared — and the import cost itself timed — in a shell loop.
+//   That cost is the half of the OOC1-vs-COPC trade-off the traversal benchmark
+//   cannot see: COPC skips this step entirely.
+//
+//   The three octree parameters are exposed here as well as in the GUI
+//   precisely so their effect can be SWEPT from a script and measured with
+//   --bench, which is the only way to replace the empirical leafMax default
+//   with a derived one. See OocBuildParams in OocCloud.h.
+static int runImportMode(const QString& srcPath, QString dest,
+                         const OocBuildParams& params, bool forceStreaming,
+                         bool preserveSourceOrder)
+{
+    const QString& src = srcPath;   // keep the existing body's naming
+    QTextStream out(stdout), err(stderr);
+
+    if (dest.isEmpty())
+        dest = QFileInfo(src).path() + "/" +
+               QFileInfo(src).completeBaseName() + ".ooc";
+
+    if (!CloudReader::canRead(src)) {
+        err << "import: unsupported source format: " << src << "\n";
+        return 1;
+    }
+
+    QString why;
+    if (!OocCloud::validateBuildParams(params, &why)) {
+        err << "import: " << why << "\n";
+        return 2;
+    }
+
+    const OocSourceInfo srcInfo = CloudReader::probeSource(src, preserveSourceOrder);
+
+    const auto t0 = std::chrono::steady_clock::now();
+    QString e;
+    bool ok = false;
+
+    if (forceStreaming) {
+        // Same call shape the GUI uses for files too large to hold in RAM.
+        // Reachable from here regardless of file size so the sector-based
+        // path — which has its own header write and its own parameter
+        // handling — can be exercised on a small fixture instead of only on
+        // multi-gigabyte inputs.
+        const BboxInfo bbox = CloudReader::peekBbox(src);
+        OocCloud cloud;
+        auto readerFn = [&](OocCloud::BatchCb cb, QString* rerr) {
+            return CloudReader::read(src, srcInfo,
+                [&](PointSet&& batch, int64_t total) {
+                    cb(std::move(batch), total);
+                }, rerr);
+        };
+        ok = cloud.buildStreaming(dest, bbox.bmin, bbox.bmax, readerFn, &e,
+                                  params, srcInfo);
+    } else {
+        ok = CloudReader::buildOoc(src, dest, &e, params, srcInfo);
+    }
+
+    const double ms = std::chrono::duration<double, std::milli>(
+                          std::chrono::steady_clock::now() - t0).count();
+
+    if (!ok) {
+        err << "import: " << (e.isEmpty() ? "failed" : e) << "\n";
+        return 1;
+    }
+    out << QString("imported %1 → %2 in %3 ms (%4 MB) "
+                   "[%5, internalMax=%6 leafMax=%7 maxLevel=%8]\n")
+               .arg(QFileInfo(src).fileName(), QFileInfo(dest).fileName())
+               .arg(ms, 0, 'f', 1)
+               .arg(QFileInfo(dest).size() / (1024.0 * 1024.0), 0, 'f', 1)
+               .arg(forceStreaming ? "streaming" : "in-memory")
+               .arg(params.internalMax).arg(params.leafMax).arg(params.maxLevel);
+    return 0;
+}
+
+// ── runExportMode ─────────────────────────────────────────────────────────────
+//
+//   The counterpart to --import, and the only way to check the claim that OOC1
+//   v3 is lossless: import a file, export it, compare the two. A round trip
+//   that has to be driven through a GUI is a round trip nobody runs, so it
+//   lives here as well as in the File menu.
+static int runExportMode(const QString& oocPath, QString dest,
+                         bool preserveOrder, bool quiet)
+{
+    QTextStream out(stdout), err(stderr);
+
+    OocCloud cloud;
+    if (!cloud.load(oocPath)) {
+        err << "export: cannot open " << oocPath << "\n";
+        return 1;
+    }
+
+    if (dest.isEmpty()) {
+        // Default to the format the file came from — the only choice that can
+        // be right without asking.
+        const char* ext = "las";
+        switch (cloud.sourceFormat()) {
+            case OocSourceFormat::Laz: ext = "laz"; break;
+            case OocSourceFormat::E57: ext = "e57"; break;
+            default: break;
+        }
+        dest = QFileInfo(oocPath).path() + "/" +
+               QFileInfo(oocPath).completeBaseName() + "_export." + ext;
+    }
+
+    if (!quiet)
+        out << "export: " << CloudWriter::describeExportability(cloud) << "\n";
+
+    ExportOptions opts;
+    opts.preserveOrder = preserveOrder;
+
+    const auto t0 = std::chrono::steady_clock::now();
+    QString e;
+    if (!CloudWriter::exportTo(cloud, dest, opts, &e)) {
+        err << "export: " << (e.isEmpty() ? "failed" : e) << "\n";
+        return 1;
+    }
+    const double ms = std::chrono::duration<double, std::milli>(
+                          std::chrono::steady_clock::now() - t0).count();
+
+    out << QString("exported %1 → %2 in %3 ms (%4 MB)\n")
+               .arg(QFileInfo(oocPath).fileName(), QFileInfo(dest).fileName())
+               .arg(ms, 0, 'f', 1)
+               .arg(QFileInfo(dest).size() / (1024.0 * 1024.0), 0, 'f', 1);
+    return 0;
+}
+
 // ── main ──────────────────────────────────────────────────────────────────
 int main(int argc, char* argv[])
 {
@@ -206,25 +402,196 @@ int main(int argc, char* argv[])
     QApplication app(argc, argv);
     app.setApplicationName("OocViewer");
 
+    // ── Modalità import (headless) ────────────────────────────────────────
+    {
+        const QStringList args = app.arguments();
+        const int at = args.indexOf("--import");
+        if (at >= 0) {
+            OocBuildParams params;      // defaults from OocBuildParams
+            QStringList    positional;  // <source> [<out.ooc>]
+            bool           badFlag = false;
+            bool           streaming = false;
+            bool           preserveOrder = false;
+
+            for (int i = at + 1; i < args.size(); ++i) {
+                const QString& a = args[i];
+                auto nextUInt = [&](uint32_t& dst) {
+                    bool okNum = false;
+                    const uint32_t v = (i + 1 < args.size())
+                        ? args[++i].toUInt(&okNum) : 0u;
+                    if (okNum) dst = v; else badFlag = true;
+                };
+                if      (a == "--internal-max") nextUInt(params.internalMax);
+                else if (a == "--leaf-max")     nextUInt(params.leafMax);
+                else if (a == "--max-level")    nextUInt(params.maxLevel);
+                else if (a == "--streaming")    streaming = true;
+                else if (a == "--preserve-order") preserveOrder = true;
+                else if (a.startsWith("--"))    { /* not ours: ignore */ }
+                else positional << a;
+            }
+
+            if (badFlag || positional.isEmpty()) {
+                QTextStream(stderr)
+                    << "usage: OocViewer --import <source> [<out.ooc>]\n"
+                       "                 [--internal-max N] [--leaf-max N] [--max-level N]\n"
+                       "                 [--streaming] [--preserve-order]\n"
+                       "\n"
+                       "  --internal-max  points kept as the coarse sample at each internal\n"
+                       "                  node (default " << params.internalMax << "). Lower values inflate the\n"
+                       "                  builder's pre-allocated node table; higher ones make\n"
+                       "                  the startup preload heavier.\n"
+                       "  --leaf-max      point ceiling above which a node is split (default "
+                       << params.leafMax << ").\n"
+                       "                  Must be greater than --internal-max.\n"
+                       "  --max-level     depth cap (default " << params.maxLevel << ", hard limit 24).\n"
+                       "  --streaming     force the sector-based out-of-core builder, which the\n"
+                       "                  GUI picks automatically for files too large for RAM.\n"
+                       "  --preserve-order  store each point's index in the source file\n"
+                       "                  (+8 bytes/point) so an export can reproduce the\n"
+                       "                  original record order exactly. Off by default.\n"
+                       "\n"
+                       "  Per-point attributes and the source file's own header/CRS metadata\n"
+                       "  are always preserved when the format allows it; --preserve-order only\n"
+                       "  controls whether record ORDER is reproducible as well.\n";
+                return 2;
+            }
+            return runImportMode(positional[0],
+                                 positional.size() > 1 ? positional[1] : QString(),
+                                 params, streaming, preserveOrder);
+        }
+    }
+
+    // ── Modalità export (headless) ────────────────────────────────────────
+    {
+        const QStringList args = app.arguments();
+        const int at = args.indexOf("--export");
+        if (at >= 0) {
+            QStringList positional;      // <in.ooc> [<out.las|.laz|.e57>]
+            bool keepOrder = true;
+            bool quiet     = false;
+
+            for (int i = at + 1; i < args.size(); ++i) {
+                const QString& a = args[i];
+                if      (a == "--no-order") keepOrder = false;
+                else if (a == "--quiet")    quiet = true;
+                else if (a.startsWith("--")) { /* not ours: ignore */ }
+                else positional << a;
+            }
+
+            if (positional.isEmpty()) {
+                QTextStream(stderr)
+                    << "usage: OocViewer --export <in.ooc> [<out.las|.laz|.e57>]\n"
+                       "                 [--no-order] [--quiet]\n"
+                       "\n"
+                       "  The output format is taken from the extension; with no output\n"
+                       "  path it defaults to the format the .ooc was imported from.\n"
+                       "\n"
+                       "  --no-order      ignore the stored source index and write in octree\n"
+                       "                  order. Faster (sequential instead of scattered\n"
+                       "                  writes) and produces the same values in a different\n"
+                       "                  record order.\n"
+                       "  --quiet         omit the fidelity summary line.\n";
+                return 2;
+            }
+            return runExportMode(positional[0],
+                                 positional.size() > 1 ? positional[1] : QString(),
+                                 keepOrder, quiet);
+        }
+    }
+
+    // ── Modalità benchmark (headless) ─────────────────────────────────────
+    // Intercettata prima di qualunque UI: misura i backend di storage sugli
+    // stessi file e stampa il report, senza aprire finestre.
+    {
+        const QStringList args = app.arguments();
+        const int benchAt = args.indexOf("--bench");
+        if (benchAt >= 0) {
+            BenchOptions opt;
+            QStringList  files;
+            bool         csv = false;
+
+            for (int i = benchAt + 1; i < args.size(); ++i) {
+                const QString& a = args[i];
+                auto next = [&]() -> QString {
+                    return (i + 1 < args.size()) ? args[++i] : QString();
+                };
+                if      (a == "--csv")     csv = true;
+                else if (a == "--repeat")  opt.repeats     = std::max(1, next().toInt());
+                else if (a == "--threads") opt.threads     = std::max(1, next().toInt());
+                else if (a == "--budget")  opt.pointBudget = next().toLongLong();
+                else if (a == "--first-frame") opt.firstFramePoints = next().toLongLong();
+                else if (a == "--first-frame-warm")
+                    opt.firstFrameWarmRepeats = std::max(1, next().toInt());
+                else if (a == "--first-frame-level")
+                    opt.firstFrameMaxLevel = std::max(0, next().toInt());
+                else if (a == "--file-order") opt.order = BenchOptions::Order::FileOrder;
+                else if (a == "--priority-order") opt.order = BenchOptions::Order::Priority;
+                else if (a == "--priority-spacing")
+                    opt.prioritySpacingPx = std::max(0.1f, next().toFloat());
+                else if (a == "--random-hint") opt.madviseRandom = true;
+                else if (a == "--no-prefetch") opt.prefetch = false;
+                else if (a == "--sector-prefetch") {
+                    opt.prefetchMode = BenchOptions::Prefetch::Sector;
+                    // Optional trailing byte count; if the next token doesn't
+                    // parse as one, put it back (it's the next flag/file).
+                    if (i + 1 < args.size()) {
+                        bool ok = false;
+                        const qint64 mb = args[i + 1].toLongLong(&ok);
+                        if (ok && mb > 0) { opt.sectorBlockBytes = mb; ++i; }
+                    }
+                }
+                else if (a.startsWith("--")) { /* ignora flag sconosciuti */ }
+                else files << a;
+            }
+
+            if (files.isEmpty()) {
+                QTextStream(stderr)
+                    << "usage: OocViewer --bench <file> [<file2>] "
+                       "[--repeat N] [--threads N] [--budget N|0] [--first-frame N]\n"
+                       "                 [--first-frame-warm N] [--first-frame-level N]\n"
+                       "                 [--file-order] [--priority-order] "
+                       "[--priority-spacing PX]\n"
+                       "                 [--random-hint] [--no-prefetch] "
+                       "[--sector-prefetch [BYTES]] [--csv]\n"
+                       "  defaults reproduce the viewer: readers = its thread pool size,\n"
+                       "  read-ahead on; --threads N / --no-prefetch exist for A/B runs.\n"
+                       "  --priority-order replays LodManager::selectCut against a synthetic\n"
+                       "  camera instead of plain BFS; --sector-prefetch batches node prefetch\n"
+                       "  into merged madvise ranges (default 8 MB blocks) instead of per-node.\n";
+                return 2;
+            }
+            // --budget 0 = no ceiling: traverse the whole cloud. That is what
+            // a content check needs, since a truncated descent lands on a
+            // different subset in each backend.
+            if (opt.pointBudget <= 0)
+                opt.pointBudget = std::numeric_limits<int64_t>::max();
+            return runBenchMode(files, opt, csv);
+        }
+    }
+
     // oocPath è l'obiettivo di tutto il blocco che segue: alla fine deve
-    // contenere il percorso di un file .ooc valido e pronto da aprire.
+    // contenere il percorso di un file apribile direttamente (un .ooc oppure
+    // un COPC/LAZ, che porta con sé la propria gerarchia).
     QString oocPath;
 
     if (argc > 1) {
         // ── Percorso passato da riga di comando ──────────────────────────
         QString arg = argv[1];
-        if (QFileInfo(arg).suffix().toLower() == "ooc") {
-            // Già un .ooc: nessun import necessario, si usa direttamente.
+        if (isDirectlyViewable(arg)) {
+            // Già indicizzato (.ooc) o COPC: nessun import necessario.
             oocPath = arg;
         } else if (CloudReader::canRead(arg)) {
             // Formato sorgente supportato (LAS/E57/LAZ): lo importa mostrando
             // il dialog di progresso e ottiene il .ooc risultante.
-            oocPath = importWithProgress(arg, nullptr);
+            oocPath = importWithProgress(arg, nullptr, false);
         } else {
             // Estensione non riconosciuta (o supporto non compilato, es. E57
             // senza HAVE_E57): avvisa e termina.
             QMessageBox::critical(nullptr, "Unsupported format",
                 "Supported: .ooc  .las"
+#ifdef HAVE_COPC
+                "  .laz (COPC, opened in place)"
+#endif
 #ifdef HAVE_E57
                 "  .e57"
 #endif
@@ -239,16 +606,16 @@ int main(int argc, char* argv[])
         // Il filtro elenca solo i formati realmente disponibili in questa
         // build (E57/LAZ compaiono solo se le relative librerie sono attive).
         QString filter =
-            "Point clouds (*.ooc *.las"
+            "Point clouds (*.ooc *.las *.laz"
 #ifdef HAVE_E57
             " *.e57"
 #endif
-#ifdef HAVE_PDAL
-            " *.laz"
-#endif
             ");;"
-            "OOC octree (*.ooc);;"
-            "LAS (*.las)"
+            "OOC octree (*.ooc)"
+#ifdef HAVE_COPC
+            ";;COPC (*.laz *.copc.laz)"
+#endif
+            ";;LAS (*.las)"
 #ifdef HAVE_E57
             ";;E57 (*.e57)"
 #endif
@@ -266,10 +633,12 @@ int main(int argc, char* argv[])
             oocPath = "demo.ooc";
             if (!QFileInfo::exists(oocPath)) generateDemo(oocPath);
         } else {
-            // File scelto: se è già .ooc lo si usa com'è, altrimenti va
-            // importato (lettura sorgente + costruzione octree) prima.
-            QString ext = QFileInfo(chosen).suffix().toLower();
-            oocPath = (ext == "ooc") ? chosen : importWithProgress(chosen, nullptr);
+            // File scelto: se è già apribile così com'è (.ooc oppure COPC, che
+            // ha la propria gerarchia a bordo) lo si usa direttamente,
+            // altrimenti va importato (lettura sorgente + costruzione octree).
+            oocPath = isDirectlyViewable(chosen)
+                        ? chosen
+                        : importWithProgress(chosen, nullptr, false);
         }
     }
 

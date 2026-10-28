@@ -7,7 +7,7 @@
 #include <functional>
 #include <unordered_set>
 
-PlaneSelector::PlaneSelector(OocCloud* cloud, QObject* parent)
+PlaneSelector::PlaneSelector(ICloudSource* cloud, QObject* parent)
     : QObject(parent), cloud_(cloud) {}
 
 // ── startSelection ─────────────────────────────────────────────────────────────
@@ -15,7 +15,8 @@ PlaneSelector::PlaneSelector(OocCloud* cloud, QObject* parent)
 //   Region-growing in three phases (all on a worker thread):
 //
 //   Phase 1 — Robust plane fit
-//     RANSAC on the seed node's points (up to LEAF_MAX = 50 000 pts, 100 iterations),
+//     RANSAC on the seed node's points (up to the file's leafMax, 50 000 by
+//     default — see OocBuildParams; 100 iterations),
 //     then PCA-refine on the RANSAC inliers → (normal, d).
 //
 //   Phase 2 — Seed node inliers
@@ -39,7 +40,7 @@ void PlaneSelector::startSelection(float sx, float sy, float sz,
     running_ = true;
 
     int seedNode = findLeaf(sx, sy, sz);
-    OocCloud* cloud = cloud_;
+    ICloudSource* cloud = cloud_;
     QPointer<PlaneSelector> self(this);
 
     using Result = SelectionResult;

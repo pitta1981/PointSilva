@@ -1,5 +1,5 @@
 #pragma once
-#include "OocCloud.h"
+#include "ICloudSource.h"
 #include <QObject>
 #include <QPointer>
 #include <vector>
@@ -31,7 +31,7 @@ class NeighborSearch : public QObject
 {
     Q_OBJECT
 public:
-    explicit NeighborSearch(OocCloud* cloud, QObject* parent = nullptr);
+    explicit NeighborSearch(ICloudSource* cloud, QObject* parent = nullptr);
 
     // Async: K nearest points to (x,y,z), best-first branch-and-bound search.
     void findKNearest(float x, float y, float z, int k);
@@ -45,6 +45,6 @@ signals:
     void queryComplete(NeighborResult result);
 
 private:
-    OocCloud* cloud_;
+    ICloudSource* cloud_;
     bool      running_ = false;
 };

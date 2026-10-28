@@ -8,7 +8,7 @@ static constexpr uint32_t kMaskVersion = 1;
 
 // ── init ──────────────────────────────────────────────────────────────────────
 
-void PointMask::init(const OocCloud& cloud)
+void PointMask::init(const ICloudSource& cloud)
 {
     int n = cloud.nodeCount();
     ptCount_.resize(static_cast<size_t>(n));
@@ -37,6 +37,12 @@ uint8_t PointMask::getFlag(int nodeIdx, uint32_t ptIdx) const
 {
     auto it = data_.find(nodeIdx);
     return (it != data_.end()) ? it->second[ptIdx] : 0u;
+}
+
+const uint8_t* PointMask::nodeFlags(int nodeIdx) const
+{
+    auto it = data_.find(nodeIdx);
+    return (it != data_.end() && !it->second.empty()) ? it->second.data() : nullptr;
 }
 
 // ── bulk operations ───────────────────────────────────────────────────────────

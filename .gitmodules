@@ -1,3 +1,6 @@
 [submodule "external/libE57Format"]
 	path = external/libE57Format
 	url = https://github.com/asmaloney/libE57Format.git
+[submodule "external/laz-perf"]
+	path = external/laz-perf
+	url = https://github.com/hobu/laz-perf.git

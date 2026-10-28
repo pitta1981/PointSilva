@@ -6,7 +6,7 @@
 #include <cmath>
 #include <algorithm>
 
-NeighborSearch::NeighborSearch(OocCloud* cloud, QObject* parent)
+NeighborSearch::NeighborSearch(ICloudSource* cloud, QObject* parent)
     : QObject(parent), cloud_(cloud) {}
 
 // ── aabbMinDistSq ─────────────────────────────────────────────────────────────
@@ -29,7 +29,7 @@ static float aabbMinDistSq(const float* bmin, const float* bmax,
 // Zero-copy view when the file is mmap'd, else loads into `fallback` and
 // returns its data pointer. Mirrors the pattern used by LassoSelector.
 
-static const Point3f* nodeOwnPoints(const OocCloud* cloud, int nodeIdx,
+static const Point3f* nodeOwnPoints(const ICloudSource* cloud, int nodeIdx,
                                     std::vector<Point3f>& fallback)
 {
     const Point3f* raw = cloud->nodeDataView(nodeIdx);
@@ -59,7 +59,7 @@ void NeighborSearch::findKNearest(float x, float y, float z, int k)
     if (running_ || k <= 0 || !cloud_ || cloud_->nodeCount() == 0) return;
     running_ = true;
 
-    OocCloud* cloud = cloud_;
+    ICloudSource* cloud = cloud_;
     QPointer<NeighborSearch> self(this);
 
     auto* watcher = new QFutureWatcher<NeighborResult>(this);
@@ -157,7 +157,7 @@ namespace {
 struct RadiusHit { Point3f pt; float dist; };
 }
 
-static void collectInRadius(const OocCloud* cloud, int nodeIdx,
+static void collectInRadius(const ICloudSource* cloud, int nodeIdx,
                             float x, float y, float z, float r2,
                             std::vector<RadiusHit>& hits)
 {
@@ -186,7 +186,7 @@ void NeighborSearch::findInRadius(float x, float y, float z, float radius)
     if (running_ || radius <= 0.f || !cloud_ || cloud_->nodeCount() == 0) return;
     running_ = true;
 
-    OocCloud* cloud = cloud_;
+    ICloudSource* cloud = cloud_;
     QPointer<NeighborSearch> self(this);
 
     auto* watcher = new QFutureWatcher<NeighborResult>(this);

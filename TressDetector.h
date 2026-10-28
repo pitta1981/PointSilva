@@ -1,5 +1,5 @@
 #pragma once
-#include "OocCloud.h"
+#include "ICloudSource.h"
 #include "LassoSelector.h"   // SelectionResult
 #include <QObject>
 #include <QPointer>
@@ -91,7 +91,7 @@ class TressDetector : public QObject
 {
     Q_OBJECT
 public:
-    explicit TressDetector(OocCloud* cloud, QObject* parent = nullptr);
+    explicit TressDetector(ICloudSource* cloud, QObject* parent = nullptr);
 
     // Detection thresholds. Distances are in world units (metres).
     // Defaults are deliberately permissive: a false positive costs one glance,
@@ -129,6 +129,6 @@ signals:
     void detectionComplete(SelectionResult result, TressStats stats);
 
 private:
-    OocCloud* cloud_;
+    ICloudSource* cloud_;
     bool      running_ = false;
 };
