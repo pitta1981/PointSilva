@@ -954,7 +954,9 @@ bool OocCloud::buildNode(PointSet& pts,
         std::atomic<bool> ok{true};
         const int childLevel = level + 1;
 
-        auto spawnChildren = [&] {
+        // Parameters are ordinary variables in OpenMP clauses, including on
+        // MSVC, where captured variables are treated as closure members.
+        auto spawnChildren = [&](int taskLevel, std::atomic<bool>* taskOk) {
             for (auto& childRef : children) {
                 ChildWork* cw = &childRef;
                 // Sotto leafMax il figlio sarà una foglia: scrive i suoi punti
@@ -965,14 +967,14 @@ bool OocCloud::buildNode(PointSet& pts,
                         ok.store(false, std::memory_order_relaxed);
                     continue;
                 }
-#pragma omp task firstprivate(cw, childLevel) shared(ok)
+#pragma omp task firstprivate(cw, taskLevel, taskOk)
                 {
                     // "children" resta vivo fino al taskwait sotto, quindi il
                     // puntatore cw è valido per tutta la durata del task.
-                    if (!ok.load(std::memory_order_relaxed)
+                    if (!taskOk->load(std::memory_order_relaxed)
                         || !buildNode(cw->pts, cw->bmin.data(), cw->bmax.data(),
-                                      childLevel, cw->idx))
-                        ok.store(false, std::memory_order_relaxed);
+                                      taskLevel, cw->idx))
+                        taskOk->store(false, std::memory_order_relaxed);
                 }
             }
 #pragma omp taskwait
@@ -981,7 +983,7 @@ bool OocCloud::buildNode(PointSet& pts,
         if (omp_in_parallel()) {
             // Un team esiste già (altro sotto-albero, o il ciclo sui settori di
             // buildStreaming): ci si limita a generare task al suo interno.
-            spawnChildren();
+            spawnChildren(childLevel, &ok);
         } else {
             // Radice della build: il team va creato qui e non attorno alla
             // chiamata radice, così il counting sort qui sopra — il più grosso
@@ -989,7 +991,7 @@ bool OocCloud::buildNode(PointSet& pts,
 #pragma omp parallel num_threads(builderThreadCount())
             {
 #pragma omp single
-                spawnChildren();
+                spawnChildren(childLevel, &ok);
             }
         }
         return ok.load(std::memory_order_relaxed);

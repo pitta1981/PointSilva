@@ -335,10 +335,39 @@ cmake --build build -j$(sysctl -n hw.logicalcpu)
 | Option | Default | Description |
 |--------|---------|-------------|
 | `OOC_ENABLE_OPENMP` | `ON` | Parallel acceleration for the OOC builder |
+| `Qt6_DIR` | Auto-detected | Directory containing `Qt6Config.cmake`, e.g. `C:/Qt/6.10.1/msvc2022_64/lib/cmake/Qt6` |
+| `VTK_DIR` | Auto-detected | Directory containing `vtk-config.cmake` or `VTKConfig.cmake`, e.g. `C:/Libraries/vtk/build/lib/cmake/vtk-9.6` |
+| `CMAKE_PREFIX_PATH` | System search paths | Installation prefixes to search for dependencies, separated by `;`, e.g. `C:/Qt/6.10.1/msvc2022_64;C:/vcpkg/installed/x64-windows` |
+| `XercesC_INCLUDE_DIR` | Auto-detected | Include directory containing `xercesc/`, e.g. `C:/Libraries/xerces/include` |
+| `XercesC_LIBRARY_RELEASE` | Auto-detected | Full path to the Xerces release library (`.lib`, `.so` or `.dylib`) |
+| `XercesC_LIBRARY_DEBUG` | Auto-detected | Full path to the Xerces debug library, if available |
 | `E57Format_DIR` | — | Path to a system-installed libE57Format (overrides submodule) |
 | `LAZPERF_DIR` | — | Path to a system-installed laz-perf (overrides submodule) |
 
 ---
+
+To use existing installations on Windows (PowerShell):
+
+```powershell
+cmake -S . -B build `
+    -DQt6_DIR="C:/Qt/6.10.1/msvc2022_64/lib/cmake/Qt6" `
+    -DVTK_DIR="C:/Libraries/vtk/build/lib/cmake/vtk-9.6" `
+    -DCMAKE_PREFIX_PATH="C:/vcpkg/installed/x64-windows"
+```
+
+For Xerces, normally point `CMAKE_PREFIX_PATH` at its installation prefix.
+The project uses CMake's `FindXercesC` module, so `XercesC_DIR` is not used.
+If automatic discovery fails, specify its headers and libraries explicitly:
+
+```powershell
+cmake -S . -B build `
+    -DXercesC_INCLUDE_DIR="C:/vcpkg/installed/x64-windows/include" `
+    -DXercesC_LIBRARY_RELEASE="C:/vcpkg/installed/x64-windows/lib/xerces-c_3.lib" `
+    -DXercesC_LIBRARY_DEBUG="C:/vcpkg/installed/x64-windows/debug/lib/xerces-c_3D.lib"
+```
+
+Adjust library filenames to your installation and omit `XercesC_LIBRARY_DEBUG`
+if no debug library is installed.
 
 ## Troubleshooting
 
