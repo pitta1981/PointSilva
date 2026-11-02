@@ -26,6 +26,10 @@ if(APPLE)
 endif()
 
 # ── Qt 6 ────────────────────────────────────────────────────────────────────
+include(cmake/Dependencies.cmake)
+if(OOC_USING_SUPERBUILD)
+    return()
+endif()
 find_package(Qt6 REQUIRED COMPONENTS Core Widgets Concurrent)
 
 # ── VTK 9.6 ─────────────────────────────────────────────────────────────────

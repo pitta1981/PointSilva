@@ -330,11 +330,53 @@ cmake --build build -j$(sysctl -n hw.logicalcpu)
 
 ---
 
+## Automatic dependency builds
+
+CMake first looks for installed Qt 6, VTK (with Qt support), and Xerces-C++
+(when the bundled E57 library needs it). Existing `Qt6_DIR`, `VTK_DIR`,
+`XercesC_*`, and `CMAKE_PREFIX_PATH` settings take precedence. Missing libraries
+are downloaded from their upstream Git repositories and built automatically:
+
+```powershell
+cmake -S . -B build
+cmake --build build --config Release
+```
+
+The defaults are QtBase 6.10.1, VTK 9.6.0 and Xerces-C++ 3.3.0. Only required
+VTK modules are enabled. Downloads, build trees and installations are kept
+under `build/_deps`; the application sub-build is under `build/app`. The
+executable remains `build/Release/OocViewer.exe` with Visual Studio, including
+its runtime DLLs and Qt plugins. Single-configuration generators put it directly
+in `build`.
+
+The first build can take a long time and needs internet access and Git. Building
+Qt additionally requires Python 3, Ninja and the platform's native development
+libraries (for example OpenGL/X11 development packages on Linux). On MSVC with
+the Visual Studio generator, CMake finds VS's bundled Ninja and initializes the
+VS compiler environment automatically. With other MSVC generators, use a VS
+Developer Command Prompt. Dependency compilation uses two jobs by default;
+change `OOC_DEPS_JOBS` to adjust memory usage and build speed.
+
+Qt is built separately before VTK because [Qt does not support direct
+FetchContent integration](https://doc.qt.io/qt-6/cmake-making-qt-available.html).
+Cross-compilation continues to require externally supplied dependencies.
+
+To require installed libraries and prohibit automatic downloads, configure with
+`-DOOC_FETCH_DEPENDENCIES=OFF`. For an offline source build, provide
+`OOC_QT_SOURCE_DIR`, `OOC_VTK_SOURCE_DIR`, and/or `OOC_XERCES_SOURCE_DIR` pointing
+to complete upstream source trees for the missing libraries.
+
 ## CMake options
 
 | Option | Default | Description |
 |--------|---------|-------------|
 | `OOC_ENABLE_OPENMP` | `ON` | Parallel acceleration for the OOC builder |
+| `OOC_FETCH_DEPENDENCIES` | `ON` | Download/build missing Qt, VTK and Xerces |
+| `OOC_DEPS_ROOT` | `build/_deps` | Dependency sources, build trees and installations |
+| `OOC_DEPS_JOBS` | `2` | Parallel compilation jobs per dependency |
+| `OOC_QT_VERSION` | `6.10.1` | QtBase version when Qt is missing |
+| `OOC_VTK_VERSION` | `9.6.0` | VTK version when VTK is missing |
+| `OOC_XERCES_VERSION` | `3.3.0` | Xerces-C++ version when Xerces is missing |
 | `Qt6_DIR` | Auto-detected | Directory containing `Qt6Config.cmake`, e.g. `C:/Qt/6.10.1/msvc2022_64/lib/cmake/Qt6` |
 | `VTK_DIR` | Auto-detected | Directory containing `vtk-config.cmake` or `VTKConfig.cmake`, e.g. `C:/Libraries/vtk/build/lib/cmake/vtk-9.6` |
 | `CMAKE_PREFIX_PATH` | System search paths | Installation prefixes to search for dependencies, separated by `;`, e.g. `C:/Qt/6.10.1/msvc2022_64;C:/vcpkg/installed/x64-windows` |
@@ -367,7 +409,8 @@ cmake -S . -B build `
 ```
 
 Adjust library filenames to your installation and omit `XercesC_LIBRARY_DEBUG`
-if no debug library is installed.
+if no debug library is installed. Add `-DOOC_FETCH_DEPENDENCIES=OFF` to require
+installed dependencies and report an error instead of downloading missing ones.
 
 ## Troubleshooting
 
