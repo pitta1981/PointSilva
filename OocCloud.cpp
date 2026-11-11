@@ -1040,7 +1040,6 @@ bool OocCloud::buildRange(const PtsView& src, const PtsView& dst,
     // rami di dimensioni molto diverse, che è il caso di una nuvola reale.
     if (nChildren > 1) {
         std::atomic<bool> ok{true};
-        const int childLevel = level + 1;
 
         // Parameters are ordinary variables in OpenMP clauses, including on
         // MSVC, where captured variables are treated as closure members.
@@ -1050,8 +1049,9 @@ bool OocCloud::buildRange(const PtsView& src, const PtsView& dst,
                 // Sotto leafMax il figlio sarà una foglia: scrive i suoi punti
                 // e basta, lavoro troppo breve perché valga il costo di
                 // schedulare un task. Si ricorre inline.
-                if (cw->pts.size() <= static_cast<size_t>(params_.leafMax)) {
-                    if (!buildNode(cw->pts, cw->bmin.data(), cw->bmax.data(), childLevel, cw->idx))
+                if (cw->count <= static_cast<size_t>(params_.leafMax)) {
+                    if (!buildRange(dst, src, cw->begin, cw->count, cw->bmin, cw->bmax,
+                                    taskLevel, cw->idx))
                         ok.store(false, std::memory_order_relaxed);
                     continue;
                 }
@@ -1060,8 +1060,8 @@ bool OocCloud::buildRange(const PtsView& src, const PtsView& dst,
                     // "children" resta vivo fino al taskwait sotto, quindi il
                     // puntatore cw è valido per tutta la durata del task.
                     if (!taskOk->load(std::memory_order_relaxed)
-                        || !buildNode(cw->pts, cw->bmin.data(), cw->bmax.data(),
-                                      taskLevel, cw->idx))
+                        || !buildRange(dst, src, cw->begin, cw->count, cw->bmin, cw->bmax,
+                                       taskLevel, cw->idx))
                         taskOk->store(false, std::memory_order_relaxed);
                 }
             }
