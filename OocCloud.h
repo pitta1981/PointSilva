@@ -10,6 +10,10 @@
 #include <fstream>
 #include <atomic>
 
+class BuildMetrics;   // BuildMetrics.h — optional per-phase timing/memory
+struct PtsView;       // OocCloud.cpp — build-time point buffers
+struct RawPts;
+
 // Point3f and NodeDesc now live in ICloudSource.h, so that the COPC backend can
 // share them; this header still pulls them in for every existing includer.
 // The on-disk header, blob directory and attribute descriptors live in
@@ -261,19 +265,52 @@ public:
     // readerFn streams all points through a BatchCb; it is called exactly once.
     // bmin/bmax must be the world-space bounding box of the streamed coordinates
     // (use CloudReader::peekBbox to obtain them cheaply from file headers).
-    // Points are binned into 64 temporary sector files on the same filesystem as
-    // outPath, each sector is then built in-memory, and the sectors are merged.
+    // The top of the tree is planned from point counts; points are binned into
+    // temporary piece files (on the same filesystem as outPath) that each fit
+    // the memory budget, and every piece is then built in memory. The nodes
+    // above the pieces take their samples from them — see the comment above
+    // buildStreaming in OocCloud.cpp.
     //
     // The batches handed to BatchCb must carry a stride equal to
     // src.attrRecordStride(); a mismatch aborts the build rather than writing a
     // file whose attribute records are silently misaligned.
+    //
+    // `decode`, when given, must rebuild the Point3f of `n` attribute records
+    // (`stride` bytes apart) bit-exactly as the reader emitted it — see
+    // CloudReader::pointDecoder. The piece files then hold only the attribute
+    // record, not the point as well: on a LAS with 26-byte records that is 38%
+    // fewer bytes written in pass 1 and read back in pass 2, and once the
+    // build is I/O-bound those bytes ARE its running time. The builder checks
+    // the decoder against the reader's own points and refuses to use one that
+    // disagrees.
     using BatchCb = std::function<void(PointSet&&, int64_t)>;
+    using PointDecoder = std::function<void(const uint8_t* recs, uint32_t stride,
+                                            size_t n, Point3f* out)>;
+    //
+    // `prescan`, when given, streams every point's POSITION once before pass
+    // 1, at the cost of a read and nothing else (see CloudReader::prescan;
+    // offered only where re-reading the source is cheap, i.e. uncompressed
+    // LAS). The builder counts the points of each region from it and bins
+    // pass 1 straight into pieces that already fit the memory budget, so no
+    // sector ever has to be split on disk — on a skewed 1.28 B-point survey
+    // that split rewrote 35 GB, the single largest write after the output.
+    // Without it, pass 1 bins into 64 fixed sectors and only the ones that do
+    // not fit are counted and split, once each.
+    using PointsCb  = std::function<void(const Point3f* pts, size_t n)>;
+    using PrescanFn = std::function<bool(const PointsCb&)>;
     bool buildStreaming(const QString& outPath,
                         const float bmin[3], const float bmax[3],
                         std::function<bool(BatchCb, QString*)> readerFn,
                         QString* error = nullptr,
                         const OocBuildParams& params = {},
-                        const OocSourceInfo& src = {});
+                        const OocSourceInfo& src = {},
+                        PointDecoder decode = {},
+                        PrescanFn prescan = {});
+
+    // Optional: when set, build()/buildStreaming() mark the start of each of
+    // their phases on it (see BuildMetrics). Not owned; must outlive the build.
+    // The builder only marks phases — the caller calls finish() when it is done.
+    void setMetrics(BuildMetrics* m) { buildMetrics_ = m; }
 
     // Load only the node metadata (cheap, called at startup).
     bool load(const QString& path);
@@ -374,23 +411,34 @@ private:
     // Recursive builder: writes node data to the output file immediately, frees
     // RAM. Safe to call concurrently on disjoint subtrees. Returns false on
     // I/O error.
+    // Both overloads consume `pts` (released on return).
     bool buildNode(PointSet& pts,
                    const float bmin[3], const float bmax[3],
                    int level, int selfIdx);
+    bool buildNode(RawPts& pts,
+                   const float bmin[3], const float bmax[3],
+                   int level, int selfIdx);
 
-    // buildNode for a streaming-build cell too large to load: splits its spill
-    // file on disk, one level at a time, until each piece fits `memBudget`.
-    // `skim` optionally receives `skimCount` points drawn before the node's own
-    // sample (the octant quota buildSector takes). Consumes the spill file.
-    bool buildNodeFromSpill(const QString& spillPath, int64_t count,
-                            const float bmin[3], const float bmax[3],
-                            int level, int selfIdx, int64_t memBudget,
-                            PointSet* skim, int64_t skimCount);
+    // Shared body of the two buildNode overloads: makes sure an OpenMP team
+    // exists, then runs buildRange over the whole of `pts`.
+    bool buildTree(const PtsView& pts, const PtsView& scratch, size_t count,
+                   const float bmin[3], const float bmax[3],
+                   int level, int selfIdx);
+
+    // The recursion proper. The node's points are src[begin, begin+count);
+    // survivors are partitioned into dst[begin, ...) and the children recurse
+    // with the two buffers swapped, so a whole subtree runs in two
+    // preallocated arrays without allocating or copying per level.
+    bool buildRange(const PtsView& src, const PtsView& dst,
+                    size_t begin, size_t count,
+                    const float bmin[3], const float bmax[3],
+                    int level, int selfIdx);
 
     // Emits one node's payload: Point3f block into the point region, attribute
     // block into the attribute region, and records both locations. Shared by
     // buildNode and the streaming skeleton assembly so the two cannot drift.
-    bool writeNodePayload(int selfIdx, PointSet& data);
+    bool writeNodePayload(int selfIdx, PointSet& data);   // also clears `data`
+    bool writeNodePayload(int selfIdx, const Point3f* xyz, const uint8_t* attr, size_t n);
 
     // Common tail of build()/buildStreaming(): appends the blob payload and its
     // directory, then rewrites the header, node table and attribute table over
@@ -435,6 +483,10 @@ private:
     // already re-entered concurrently by sibling subtrees — it is written once
     // before any builder thread starts and only read thereafter.
     OocBuildParams         params_{};
+    BuildMetrics*          buildMetrics_ = nullptr;   // see setMetrics(); null = off
+    // buildStreaming only: set when the piece files hold the attribute record
+    // alone, and the point is rebuilt from it on reload (see PointDecoder).
+    PointDecoder           spillDecode_;
 
     // ── Build-time output state (valid only during build()/buildStreaming()) ──
     // The payload is written through a raw positional handle rather than a

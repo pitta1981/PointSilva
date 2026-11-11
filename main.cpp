@@ -1,5 +1,6 @@
 #include "OocCloud.h"
 #include "ICloudSource.h"
+#include "BuildMetrics.h"
 #include "CloudBenchmark.h"
 #include "CloudReader.h"
 #include "CloudWriter.h"
@@ -83,6 +84,13 @@ QString importWithProgress(const QString& srcPath, QWidget* parent,
         if (btn == QMessageBox::Yes) return oocPath;
     }
 
+    // Tempo e picco di RSS di ogni fase dell'import, stampati a stdout alla
+    // fine (stesso report di `--import`). Creato dopo la domanda "Re-import?"
+    // così l'attesa dell'utente non finisce nei tempi; vive fino al termine del
+    // thread di lavoro, che ne marca le fasi.
+    BuildMetrics metrics;
+    BuildMetrics::mark(&metrics, "probe source");
+
     // Legge solo l'header del file (bounding box + conteggio punti stimato),
     // senza caricare i punti veri e propri: operazione quasi istantanea anche
     // su file multi-GB. Serve a decidere la strategia di lettura sotto.
@@ -128,6 +136,7 @@ QString importWithProgress(const QString& srcPath, QWidget* parent,
     // e permettere al dialog di progresso di restare reattivo.
     QFuture<void> fut = QtConcurrent::run([&] {
         OocCloud tmpCloud;
+        tmpCloud.setMetrics(&metrics);   // il builder marca le sue fasi da solo
 
         if (useStreaming) {
             // readerFn adatta CloudReader::read (che notifica batch letti)
@@ -146,7 +155,9 @@ QString importWithProgress(const QString& srcPath, QWidget* parent,
             // i punti in RAM contemporaneamente: usa bbox.bmin/bmax (già noti
             // dal peek) per pre-partizionare lo spazio nei settori.
             ok = tmpCloud.buildStreaming(oocPath, bbox.bmin, bbox.bmax,
-                                        readerFn, &err, OocBuildParams{}, src);
+                                        readerFn, &err, OocBuildParams{}, src,
+                                        CloudReader::pointDecoder(srcPath, src),
+                                        CloudReader::prescan(srcPath, src));
         } else {
             // Caso "piccolo": si accumulano tutti i punti in un unico
             // PointSet in RAM, poi si costruisce l'octree in un solo colpo.
@@ -157,6 +168,7 @@ QString importWithProgress(const QString& srcPath, QWidget* parent,
 
             // Fase 1: lettura. Ogni batch ricevuto dal reader viene accodato
             // ad allPts, punti e attributi insieme.
+            BuildMetrics::mark(&metrics, "read");
             ok = CloudReader::read(srcPath, src,
                 [&](PointSet&& batch, int64_t total) {
                     if (total > 0) totalPts.store(total);
@@ -203,6 +215,7 @@ QString importWithProgress(const QString& srcPath, QWidget* parent,
         }
     }
     fut.waitForFinished();   // per sicurezza: assicura la join del thread
+    metrics.finish();
 
     if (!ok) {
         // Import fallito (errore di lettura o di build): mostra il motivo
@@ -213,6 +226,9 @@ QString importWithProgress(const QString& srcPath, QWidget* parent,
     }
 
     dlg.setValue(100);
+    QTextStream(stdout) << "imported " << QFileInfo(srcPath).fileName() << " ["
+                        << (useStreaming ? "streaming" : "in-memory") << "]\n\n"
+                        << metrics.report() << Qt::flush;
     return oocPath;   // percorso del .ooc pronto per essere aperto/caricato
 }
 
@@ -295,6 +311,11 @@ static int runImportMode(const QString& srcPath, QString dest,
         return 2;
     }
 
+    // Per-phase time and peak RSS of the whole conversion, printed at the end.
+    // Started before the header probe so that cost is accounted for too; the
+    // "imported … in N ms" figure below still starts after it, as it always has.
+    BuildMetrics metrics;
+    BuildMetrics::mark(&metrics, "probe source");
     const OocSourceInfo srcInfo = CloudReader::probeSource(src, preserveSourceOrder);
 
     const auto t0 = std::chrono::steady_clock::now();
@@ -307,8 +328,10 @@ static int runImportMode(const QString& srcPath, QString dest,
         // path — which has its own header write and its own parameter
         // handling — can be exercised on a small fixture instead of only on
         // multi-gigabyte inputs.
+        BuildMetrics::mark(&metrics, "peek bbox");
         const BboxInfo bbox = CloudReader::peekBbox(src);
         OocCloud cloud;
+        cloud.setMetrics(&metrics);
         auto readerFn = [&](OocCloud::BatchCb cb, QString* rerr) {
             return CloudReader::read(src, srcInfo,
                 [&](PointSet&& batch, int64_t total) {
@@ -316,10 +339,12 @@ static int runImportMode(const QString& srcPath, QString dest,
                 }, rerr);
         };
         ok = cloud.buildStreaming(dest, bbox.bmin, bbox.bmax, readerFn, &e,
-                                  params, srcInfo);
+                                  params, srcInfo, CloudReader::pointDecoder(src, srcInfo),
+                                  CloudReader::prescan(src, srcInfo));
     } else {
-        ok = CloudReader::buildOoc(src, dest, &e, params, srcInfo);
+        ok = CloudReader::buildOoc(src, dest, &e, params, srcInfo, &metrics);
     }
+    metrics.finish();
 
     const double ms = std::chrono::duration<double, std::milli>(
                           std::chrono::steady_clock::now() - t0).count();
@@ -335,6 +360,7 @@ static int runImportMode(const QString& srcPath, QString dest,
                .arg(QFileInfo(dest).size() / (1024.0 * 1024.0), 0, 'f', 1)
                .arg(forceStreaming ? "streaming" : "in-memory")
                .arg(params.internalMax).arg(params.leafMax).arg(params.maxLevel);
+    out << "\n" << metrics.report();
     return 0;
 }
 
@@ -624,8 +650,14 @@ int main(int argc, char* argv[])
 #endif
             ";;Synthetic demo (open to generate)";
 
+        // Dialog di Qt, non quello nativo: a questo punto l'app non ha ancora
+        // nessuna finestra, e lanciata da terminale (es. quello di VS Code)
+        // il pannello nativo di macOS non compare mai — runModal resta in
+        // attesa del servizio di sistema che lo disegna e l'app sembra
+        // avviata senza GUI. Quello di Qt è una finestra normale dell'app.
         QString chosen = QFileDialog::getOpenFileName(
-            nullptr, "Open point cloud", {}, filter);
+            nullptr, "Open point cloud", {}, filter, nullptr,
+            QFileDialog::DontUseNativeDialog);
 
         if (chosen.isEmpty()) {
             // Utente ha annullato il dialog: invece di uscire, genera (se non

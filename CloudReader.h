@@ -5,6 +5,8 @@
 #include <functional>
 #include <vector>
 
+class BuildMetrics;
+
 // ── BatchCb ────────────────────────────────────────────────────────────────
 //   Callback fired by the reader for each batch of decoded points.
 //   Arguments: (batch moved in, totalPointsInFile).
@@ -98,6 +100,16 @@ public:
     // Returns -1 if the platform query fails.
     static int64_t availableSystemMemoryBytes();
 
+    // Like availableSystemMemoryBytes(), but also counting the file cache the
+    // kernel can drop on demand. On macOS the conservative figure leaves out
+    // ACTIVE file pages, and right after the streaming build has written tens
+    // of GB of sector files those are most of the RAM: the pass-2 budget came
+    // out at 2.2 GB on an idle 16 GB machine, which split three times more
+    // data on disk than necessary. Elsewhere the two are the same figure
+    // (Linux MemAvailable and Windows ullAvailPhys already count the cache).
+    // Used for budgets that already carry their own 2× peak accounting.
+    static int64_t reclaimableSystemMemoryBytes();
+
     // Stream all points from a raw file through the callback.
     // `src` must come from probeSource() for the same path; a default-
     // constructed one yields geometry-only batches (stride 0), which is the
@@ -117,10 +129,26 @@ public:
     // OocBuildParams in OocCloud.h for what each field costs.
     // `src` carries the source metadata; pass probeSource(srcPath, …) to get a
     // lossless file, or {} for a geometry-only one.
+    // `metrics`, when given, receives the "read" phase and — through
+    // OocCloud::setMetrics — every phase of the build; the caller finish()es it.
+    // Rebuilds a point from its stored attribute record exactly as read()
+    // emits it, for OocCloud::buildStreaming's compact spill. Empty when the
+    // source's records do not carry the whole point (anything but LAS/LAZ
+    // with raw records): the builder then keeps the point in the spill too.
+    static OocCloud::PointDecoder pointDecoder(const QString& path, const OocSourceInfo& src);
+
+    // A cheap second read of the source's point positions, for
+    // OocCloud::buildStreaming's planning pass: the same points read()
+    // emits, without attributes. Only for uncompressed LAS, where it runs at
+    // disk speed; empty elsewhere (decompressing LAZ or E57 twice would cost
+    // more than the on-disk split it saves).
+    static OocCloud::PrescanFn prescan(const QString& path, const OocSourceInfo& src);
+
     static bool buildOoc(const QString& srcPath, const QString& oocPath,
                          QString* error = nullptr,
                          const OocBuildParams& params = {},
-                         const OocSourceInfo& src = {});
+                         const OocSourceInfo& src = {},
+                         BuildMetrics* metrics = nullptr);
 
     // ── Shared point-decoding helpers ────────────────────────────────────────
     //   Also used by CopcCloud, which decodes LAS records directly out of LAZ

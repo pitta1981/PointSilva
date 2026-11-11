@@ -1,9 +1,12 @@
 #include "OocCloud.h"
-#include "CloudReader.h"      // availableSystemMemoryBytes() — sizes the pass-2 waves
+#include "CloudReader.h"      // reclaimableSystemMemoryBytes() — sizes the pass-2 waves
 #include "FileMapping.h"      // FileMapping::willNeed() — node read-ahead
+#include "BuildMetrics.h"      // per-phase timing/memory, only when setMetrics() was called
+#include "SpillWriter.h"       // pass-1 / split sector files, written from a background thread
 #include <QDebug>
 #include <QTemporaryDir>
 #include <QFileInfo>
+#include <QFile>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -12,7 +15,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <future>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <numeric>
 #include <random>
@@ -23,6 +28,7 @@
 #else
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/resource.h>
 #include <fcntl.h>
 #include <unistd.h>
 #endif
@@ -465,25 +471,31 @@ void OocCloud::reserveRegions(uint64_t dataBase, uint64_t totalPoints)
 //   pwrite. Holding a mutex across the write — as an ofstream would require —
 //   would serialize every builder thread on disk I/O.
 
-bool OocCloud::writeNodePayload(int selfIdx, PointSet& data)
+bool OocCloud::writeNodePayload(int selfIdx, const Point3f* xyz, const uint8_t* attr, size_t count)
 {
-    const uint64_t n       = static_cast<uint64_t>(data.size());
+    const uint64_t n       = static_cast<uint64_t>(count);
     const uint64_t ptBytes = n * sizeof(Point3f);
     const uint64_t ptOff   = buildWriteOffset_.fetch_add(ptBytes, std::memory_order_relaxed);
 
     nodes_[selfIdx].dataOffset = ptOff;
     nodes_[selfIdx].pointCount = static_cast<uint32_t>(n);
 
-    bool ok = writeAt(ptOff, data.xyz.data(), static_cast<size_t>(ptBytes));
+    bool ok = writeAt(ptOff, xyz, static_cast<size_t>(ptBytes));
 
     if (ok && attrStride_) {
         const uint64_t aBytes = n * attrStride_;
         const uint64_t aOff   = attrWriteOffset_.fetch_add(aBytes, std::memory_order_relaxed);
         attrNodes_[selfIdx].attrOffset = aOff;
         attrNodes_[selfIdx].attrCount  = static_cast<uint32_t>(n);
-        ok = writeAt(aOff, data.attr.data(), static_cast<size_t>(aBytes));
+        ok = writeAt(aOff, attr, static_cast<size_t>(aBytes));
     }
+    return ok;
+}
 
+bool OocCloud::writeNodePayload(int selfIdx, PointSet& data)
+{
+    const bool ok = writeNodePayload(selfIdx, data.xyz.data(),
+                                     data.stride ? data.attr.data() : nullptr, data.size());
     data.clear();   // libera subito la RAM del payload appena scritto su disco
     return ok;
 }
@@ -595,413 +607,470 @@ static inline uint64_t mixBits64(uint64_t x)
     return x ^ (x >> 31);
 }
 
-static std::mt19937_64 nodeSampleRng(const float bmin[3], const float bmax[3], int level)
+// `salt` separates two draws taken from the same cell — the octant quota a
+// sector gives up and the sector root's own sample. Seeded identically, the
+// two would pick nearly the same positions in file order (scan order, hence
+// nearly the same places in space) instead of independent ones.
+static std::mt19937_64 nodeSampleRng(const float bmin[3], const float bmax[3], int level,
+                                     uint32_t salt = 0)
 {
-    uint32_t words[7];
+    uint32_t words[8];
     std::memcpy(words,     bmin, 12);
     std::memcpy(words + 3, bmax, 12);
     words[6] = static_cast<uint32_t>(level);
+    words[7] = salt;
 
     uint64_t seed = 0x9E3779B97F4A7C15ULL;
     for (uint32_t w : words)
         seed = mixBits64(seed ^ w);
     return std::mt19937_64(seed);
 }
+static constexpr uint32_t kSaltOctantQuota = 1;
 
-// ── Selection sampling (Knuth's Algorithm S, TAOCP Vol.2 §3.4.2) ────────────
-//   Visits a population of `left` not-yet-seen items left-to-right; for each
-//   one, select() decides "keep it in the sample" with probability
-//   need/left, then advances both counters. Over a full pass this yields
-//   exactly `need` picks, drawn uniformly from all C(left,need) subsets, in a
-//   single O(left) scan with O(1) extra memory — no auxiliary index array,
-//   and indices come out in ascending order for free (useful where a caller
-//   compacts survivors in place, see buildNode below). uniform_int_distribution
-//   is used instead of rng() % left to avoid modulo bias.
-struct SelectionSampler {
-    int64_t need;
-    int64_t left;
-    std::mt19937_64& rng;
-
-    bool select()
-    {
-        bool take = false;
-        if (need > 0) {
-            std::uniform_int_distribution<int64_t> d(0, left - 1);
-            take = d(rng) < need;
-        }
-        --left;
-        if (take) --need;
-        return take;
+// ── drawSortedSample ─────────────────────────────────────────────────────────
+//   `k` distinct indices drawn uniformly from [0, n), returned ascending.
+//
+//   Costs O(k log k) random draws and sorting, independent of n. The selection
+//   sampling it replaces (Knuth's Algorithm S) drew one random number per
+//   point of the node, at every level of the tree: on a 1e8-point build that
+//   was the single largest CPU cost of the whole conversion.
+//
+//   Method: draw the missing count iid, sort, drop duplicates, repeat until k
+//   distinct values are held. Each round draws only as many as are missing,
+//   so the k-th distinct value is always the last draw: the result is the set
+//   of distinct values of an iid sequence stopped when it first holds k of
+//   them, which by symmetry is uniform over all C(n, k) subsets. Above n/2 the
+//   complement is drawn instead, so the rounds stay few.
+static void drawSortedSample(int64_t k, int64_t n, std::mt19937_64& rng,
+                             std::vector<int64_t>& out)
+{
+    out.clear();
+    if (k <= 0 || n <= 0) return;
+    if (k >= n) {
+        out.resize(static_cast<size_t>(n));
+        std::iota(out.begin(), out.end(), int64_t{0});
+        return;
     }
+    const bool    complement = k > n / 2;
+    const int64_t m          = complement ? n - k : k;
+
+    std::uniform_int_distribution<int64_t> d(0, n - 1);
+    std::vector<int64_t> pick;
+    pick.reserve(static_cast<size_t>(m));
+    while (static_cast<int64_t>(pick.size()) < m) {
+        for (int64_t missing = m - static_cast<int64_t>(pick.size()); missing > 0; --missing)
+            pick.push_back(d(rng));
+        std::sort(pick.begin(), pick.end());
+        pick.erase(std::unique(pick.begin(), pick.end()), pick.end());
+    }
+    if (!complement) { out.swap(pick); return; }
+
+    out.reserve(static_cast<size_t>(k));
+    size_t j = 0;
+    for (int64_t i = 0; i < n; ++i) {
+        if (j < pick.size() && pick[j] == i) { ++j; continue; }
+        out.push_back(i);
+    }
+}
+
+// ── Build-time point buffers ─────────────────────────────────────────────────
+//   PtsView addresses points and their attribute records by index without
+//   owning them, so the recursion can run over a PointSet or a RawPts alike.
+//   RawPts is an owning pair of arrays that is NOT zero-filled on allocation:
+//   every slot is written before it is read, and a vector's resize() would
+//   spend a full extra pass over a sector's memory setting it to zero first.
+struct PtsView {
+    Point3f* xyz    = nullptr;
+    uint8_t* attr   = nullptr;
+    uint32_t stride = 0;
+    uint8_t* attrAt(size_t i) const { return attr + i * stride; }
 };
+
+struct RawPts {
+    std::unique_ptr<Point3f[]> xyz;
+    std::unique_ptr<uint8_t[]> attr;
+    size_t   n      = 0;
+    uint32_t stride = 0;
+
+    void allocate(size_t count, uint32_t s) {
+        xyz.reset(new Point3f[count]);                 // default-init: no zero fill
+        attr.reset(s ? new uint8_t[count * s] : nullptr);
+        n = count;
+        stride = s;
+    }
+    void release() { xyz.reset(); attr.reset(); n = 0; }
+    PtsView view() const { return {xyz.get(), attr.get(), stride}; }
+};
+
+// Hands the whole pages inside [p, p+bytes) back to the OS. Called on a
+// leaf's slice of both ping-pong buffers once the leaf is on disk: nothing
+// reads that range again, and returning it keeps a subtree's memory shrinking
+// as it completes — as the per-level buffers of the old recursion did when
+// they were freed — instead of holding 2× M until the last leaf. Pages shared
+// with a neighbouring slice are left alone; the contents of released pages
+// are simply forgotten.
+static void releasePages(void* p, size_t bytes)
+{
+#if defined(__APPLE__) || defined(__linux__)
+    static const uintptr_t page = static_cast<uintptr_t>(::sysconf(_SC_PAGESIZE));
+    const uintptr_t lo = (reinterpret_cast<uintptr_t>(p) + page - 1) & ~(page - 1);
+    const uintptr_t hi = (reinterpret_cast<uintptr_t>(p) + bytes) & ~(page - 1);
+    if (p && hi > lo) {
+#if defined(__APPLE__)
+        ::madvise(reinterpret_cast<void*>(lo), hi - lo, MADV_FREE_REUSABLE);
+#else
+        ::madvise(reinterpret_cast<void*>(lo), hi - lo, MADV_DONTNEED);
+#endif
+    }
+#else
+    (void)p; (void)bytes;
+#endif
+}
+
+static void releaseRange(const PtsView& v, size_t begin, size_t count)
+{
+    if (!v.xyz) return;
+    releasePages(v.xyz + begin, count * sizeof(Point3f));
+    if (v.stride && v.attr) releasePages(v.attrAt(begin), count * v.stride);
+}
+
+static PtsView viewOf(PointSet& p)
+{
+    return {p.xyz.data(), p.stride ? p.attr.data() : nullptr, p.stride};
+}
+
+// Moves the points at `idx` (ascending, relative to v[0]) out of the first `n`
+// of `v` into `taken`, in index order, and closes the gaps by moving whole
+// runs, so the survivors keep their order. Returns the survivor count.
+static size_t extractSorted(const PtsView& v, size_t n, const std::vector<int64_t>& idx,
+                            PointSet& taken)
+{
+    const uint32_t s = v.stride;
+    taken.reserve(taken.size() + idx.size());
+    size_t w = 0, r = 0;
+    auto moveRun = [&](size_t end) {
+        const size_t run = end - r;
+        if (run && w != r) {
+            std::memmove(v.xyz + w, v.xyz + r, run * sizeof(Point3f));
+            if (s) std::memmove(v.attrAt(w), v.attrAt(r), run * s);
+        }
+        w += run;
+    };
+    for (int64_t i64 : idx) {
+        const size_t i = static_cast<size_t>(i64);
+        moveRun(i);
+        taken.xyz.push_back(v.xyz[i]);
+        if (s) taken.attr.insert(taken.attr.end(), v.attrAt(i), v.attrAt(i) + s);
+        r = i + 1;
+    }
+    moveRun(n);
+    return w;
+}
+
+// Runs fn(0..nb-1). Inside a parallel region the blocks become tasks, so the
+// threads of the team that are idle — waiting at a barrier, or done with their
+// own sector — take part in one large node's partition instead of watching a
+// single thread do it. The result never depends on which thread ran a block.
+template <class F>
+static void runBlocks(size_t nb, F&& fn)
+{
+#if defined(_OPENMP)
+    if (nb > 1 && omp_in_parallel()) {
+        auto* f = &fn;
+#pragma omp taskloop grainsize(1) firstprivate(f)
+        for (int64_t b = 0; b < static_cast<int64_t>(nb); ++b)
+            (*f)(static_cast<size_t>(b));
+        return;
+    }
+#endif
+    for (size_t b = 0; b < nb; ++b) fn(b);
+}
 
 // ── OocCloud::buildNode ──────────────────────────────────────────────────────
 //   Recursive DFS octree builder.
 //
 //   Memory strategy (a node processing M points determines peak RAM):
-//   1. The internal-node subsample is extracted by compacting pts IN PLACE
-//      (survivors moved to the front, then pts.resize) — no second M-sized
-//      "remaining" buffer is allocated.
-//   2. The octant partition is a counting sort: pts (M) is scattered once into
-//      a single "sorted" buffer (M). Transient peak here is 2× M.
-//   3. pts is freed (swap-with-empty) right after the scatter, and "sorted" is
-//      freed right after the child slices are cut — so neither survives into the
-//      recursion. Without these explicit frees, clear() would keep the capacity
-//      alive and drive the root-level peak to ~3× M.
-//   4. Node point data is written to outFile_ immediately (writePoints), so the
-//      payload never accumulates across nodes.
+//   1. The subtree runs in TWO arrays of M points, allocated once at its root
+//      and alternated level by level (ping-pong): a node reads its points from
+//      one array and partitions the survivors into the same index range of the
+//      other, where its children find them as contiguous slices. Peak 2× M —
+//      the same as the counting sort it replaces, which also held pts and
+//      "sorted" together at the root — but nothing is allocated, zero-filled
+//      or copied per level any more: before, every level allocated a "sorted"
+//      buffer AND copied each child slice into a vector of its own, so each
+//      point crossed memory twice more per level than it does now.
+//   2. The internal-node subsample is gathered into a small k-point buffer and
+//      written at once; its points are simply skipped by the partition.
+//   3. Node point data is written to the output immediately (writeNodePayload),
+//      so the payload never accumulates across nodes.
 
 bool OocCloud::buildNode(PointSet& pts,
+                         const float bmin[3], const float bmax[3],
+                         int level, int selfIdx)
+{
+    const size_t n = pts.size();
+    const bool leaf = (n <= params_.leafMax || level >= static_cast<int>(params_.maxLevel));
+    RawPts scratch;
+    // Only the survivors are partitioned, so the second array needs n − k.
+    if (!leaf) scratch.allocate(n - std::min<size_t>(params_.internalMax, n), pts.stride);
+    const bool ok = buildTree(viewOf(pts), scratch.view(), n, bmin, bmax, level, selfIdx);
+    pts.release();
+    return ok;
+}
+
+bool OocCloud::buildNode(RawPts& pts,
+                         const float bmin[3], const float bmax[3],
+                         int level, int selfIdx)
+{
+    const size_t n = pts.n;
+    const bool leaf = (n <= params_.leafMax || level >= static_cast<int>(params_.maxLevel));
+    RawPts scratch;
+    if (!leaf) scratch.allocate(n - std::min<size_t>(params_.internalMax, n), pts.stride);
+    const bool ok = buildTree(pts.view(), scratch.view(), n, bmin, bmax, level, selfIdx);
+    pts.release();
+    return ok;
+}
+
+bool OocCloud::buildTree(const PtsView& pts, const PtsView& scratch, size_t count,
+                         const float bmin[3], const float bmax[3],
+                         int level, int selfIdx)
+{
+#if defined(_OPENMP)
+    // Radice di una build in memoria (o figlio caricabile di un settore diviso
+    // su disco): il team va creato qui, così sia i task dei sotto-alberi sia i
+    // blocchi della partizione hanno thread su cui girare. Dentro le ondate di
+    // buildStreaming il team esiste già e ci si limita a generare task.
+    if (!omp_in_parallel()) {
+        bool ok = false;
+#pragma omp parallel num_threads(builderThreadCount())
+        {
+#pragma omp single
+            ok = buildRange(pts, scratch, 0, count, bmin, bmax, level, selfIdx);
+        }
+        return ok;
+    }
+#endif
+    return buildRange(pts, scratch, 0, count, bmin, bmax, level, selfIdx);
+}
+
+bool OocCloud::buildRange(const PtsView& src, const PtsView& dst,
+                          size_t begin, size_t count,
                           const float bmin[3], const float bmax[3],
                           int level, int selfIdx)
 {
-    // Each recursive invocation owns a spatial cell (bmin/bmax) and the points
-    // currently assigned to that cell. The function materializes exactly one
-    // octree node and then optionally recurses into children.
+    // Each invocation owns a spatial cell (bmin/bmax) and the points assigned
+    // to it, src[begin, begin+count). It materializes exactly one octree node
+    // and then optionally recurses into children.
     //
-    // Important invariants:
-    // - pts contains only points in this node's bbox.
-    // - selfIdx already exists in nodes_ and is the destination descriptor.
-    // - node point payload is written to disk immediately, not retained.
+    // Invariants:
+    // - src[begin, begin+count) holds exactly this node's points;
+    // - dst[begin, begin+count) is free: nothing else reads or writes it, so
+    //   the partition may scatter into it and sibling subtrees never collide;
+    // - selfIdx already exists in nodes_ and is the destination descriptor;
+    // - the node's payload is written to disk immediately, not retained.
     //
     // Come funziona in breve: la funzione riceve TUTTI i punti già assegnati
     // a una cella di spazio (bmin/bmax) e decide se questa cella è una foglia
     // (scrive tutti i punti e basta) oppure un nodo interno (tiene un
     // sottocampione, smista il resto negli 8 sotto-ottanti e richiama se
-    // stessa ricorsivamente su ciascuno, level+1). "pts" viene consumato:
-    // alla fine della funzione è vuoto, indipendentemente dal ramo preso.
+    // stessa ricorsivamente su ciascuno, level+1, a buffer scambiati).
     std::memcpy(nodes_[selfIdx].bmin, bmin, 12);
     std::memcpy(nodes_[selfIdx].bmax, bmax, 12);
     nodes_[selfIdx].level = level;
 
-    const int64_t count = static_cast<int64_t>(pts.size());
+    const uint32_t stride = src.stride;
+
     // Foglia se i punti stanno sotto la soglia leafMax oppure se si è già
     // arrivati alla profondità massima maxLevel (cap di sicurezza, evita
     // ricorsione infinita nel caso patologico di punti quasi coincidenti che
     // non si separerebbero mai per bisezione dello spazio).
     // params_ è scritto una sola volta prima che parta qualunque thread di
     // build e da lì in poi è di sola lettura: nessuna sincronizzazione serve.
-    bool isLeaf = (count <= static_cast<int64_t>(params_.leafMax) ||
-                   level >= static_cast<int>(params_.maxLevel));
-
+    const bool isLeaf = (count <= static_cast<size_t>(params_.leafMax) ||
+                         level >= static_cast<int>(params_.maxLevel));
     if (isLeaf) {
-        // Leaf policy: store every point assigned to this cell as-is.
-        // No further subdivision is done either because the node is small
-        // enough (count <= leafMax) or max depth has been reached.
-        // Caso semplice: nessuno smistamento, nessuna ricorsione, si scrive
-        // "pts" così com'è e si esce.
-        return writeNodePayload(selfIdx, pts);
+        // Leaf policy: store every point assigned to this cell as-is, straight
+        // out of the buffer it already sits in.
+        const bool ok = writeNodePayload(selfIdx, src.xyz + begin,
+                                         stride ? src.attrAt(begin) : nullptr, count);
+        releaseRange(src, begin, count);
+        releaseRange(dst, begin, count);
+        return ok;
     }
 
-    // ── Extract subsample (uniform random selection), compacting in place ────
+    // ── Subsample (uniform random selection) ─────────────────────────────────
     // Nodo interno: NON tiene tutti i punti, solo un sottocampione fino a
     // internalMax (es. per il LOD "da lontano" — vedi LodManager).
-    // Il campione è scelto con selection sampling uniforme (Algorithm S di
-    // Knuth) invece che a stride fisso: i file LiDAR sono ordinati
-    // spazialmente (ordine di scansione/traiettoria), quindi "1 punto ogni
-    // stride" nell'ordine dell'array campiona regolarmente lungo la
-    // traiettoria — artefatti a griglia/moiré nei LOD grossolani, e possibile
-    // risonanza con la periodicità del sensore. Il campionamento casuale
-    // uniforme rompe questa correlazione restando a passata singola e a
-    // memoria costante come lo stride che sostituisce, ma NON è gratis: ogni
-    // punto costa un'estrazione da uniform_int_distribution (necessaria per
-    // restare unbiased) invece di un semplice confronto, quindi la build è
-    // misurabilmente più lenta dello stride puro (vedi benchmark nel commit).
-    const int64_t k = std::min<int64_t>(params_.internalMax, count);
-
-    PointSet myPts;
-    myPts.stride = pts.stride;
-    myPts.reserve(static_cast<size_t>(k));
-
-    // Ottimizzazione RAM: invece di allocare un secondo vettore "remaining"
-    // grande quanto pts per i punti non campionati (picco 2× pts, che alla
-    // radice sono gigabyte), si COMPATTA pts in place. I punti campionati
-    // vanno in myPts; i sopravvissuti vengono spostati in testa a pts stesso
-    // (writePos <= i sempre, quindi non si sovrascrive mai un punto non ancora
-    // letto). Point3f è POD (trivially copyable): l'assegnazione basta, niente
-    // move espliciti. Alla fine pts contiene i soli sopravvissuti in [0,writePos).
-    // Algorithm S garantisce che gli indici selezionati escano in ordine
-    // crescente in un'unica scansione left-to-right, quindi si intreccia
-    // naturalmente con la compattazione in place: ad ogni i, sampler.select()
-    // decide se il punto i entra nel campione (myPts) o sopravvive (pts).
-    // Il seed della RNG dipende solo da bmin/bmax/level (identità spaziale
-    // della cella, NON selfIdx — vedi il commento su nodeSampleRng: lo slot
-    // in nodes_[] è conteso fra sotto-alberi concorrenti e può variare da
-    // run a run). bbox/level sono invece bit-identici ad ogni run, quindi lo
-    // stesso input produce sempre lo stesso campione, indipendentemente da
-    // thread count/scheduling.
-    std::mt19937_64  rng = nodeSampleRng(bmin, bmax, level);
-    SelectionSampler sampler{k, count, rng};
-
-    int64_t writePos = 0;
-    for (int64_t i = 0; i < count; ++i) {
-        if (sampler.select()) {
-            myPts.append(pts, static_cast<size_t>(i));
-        } else {
-            pts.moveWithin(static_cast<size_t>(writePos++), static_cast<size_t>(i));
-        }
+    // Il campione è casuale uniforme e non a stride fisso: i file LiDAR sono
+    // ordinati spazialmente (ordine di scansione/traiettoria), quindi "1 punto
+    // ogni stride" nell'ordine dell'array campionerebbe regolarmente lungo la
+    // traiettoria — artefatti a griglia/moiré nei LOD grossolani.
+    // Il seed dipende solo da bmin/bmax/level (identità spaziale della cella,
+    // NON selfIdx — vedi nodeSampleRng): lo stesso input produce sempre lo
+    // stesso campione, indipendentemente da thread count/scheduling.
+    const size_t k = std::min<size_t>(params_.internalMax, count);
+    std::vector<int64_t> sel;   // indici relativi a begin, crescenti
+    {
+        std::mt19937_64 rng = nodeSampleRng(bmin, bmax, level);
+        drawSortedSample(static_cast<int64_t>(k), static_cast<int64_t>(count), rng, sel);
     }
-    pts.resize(static_cast<size_t>(writePos));
-    // pts è ora il nostro unico buffer di lavoro con i punti da ripartire.
-    // La sua capacity resta pari a count finché non viene liberato dopo lo
-    // scatter in "sorted" più sotto — nessun secondo array grande quanto pts.
+    {
+        // Il campione del nodo va su disco SUBITO (non aspetta i figli): è ciò
+        // che permette a loadNodeData() di mostrare questo livello dell'octree
+        // indipendentemente da quanto dei figli è caricato.
+        PointSet myPts;
+        myPts.stride = stride;
+        myPts.reserve(k);
+        for (int64_t r : sel) {
+            const size_t i = begin + static_cast<size_t>(r);
+            myPts.xyz.push_back(src.xyz[i]);
+            if (stride) myPts.attr.insert(myPts.attr.end(), src.attrAt(i), src.attrAt(i) + stride);
+        }
+        if (!writeNodePayload(selfIdx, myPts)) return false;
+    }
 
-    // Write this internal node's representative subsample now; the remainder
-    // is what gets spatially repartitioned among children.
-    // Il campione del nodo va su disco SUBITO (non aspetta che i figli siano
-    // pronti): questo è ciò che permette a loadNodeData() di mostrare questo
-    // livello dell'octree indipendentemente da quanto dei figli è caricato.
-    if (!writeNodePayload(selfIdx, myPts)) return false;
-
-    // ── Partition surviving points by octant using counting sort (O(N)) ──────
-    // Stessa identica idea di binning geometrico vista in buildStreaming
-    // (centro della cella corrente -> 3 confronti -> chiave a 3 bit 0..7),
-    // qui applicata ricorsivamente ad ogni livello dell'octree: cx/cy/cz sono
-    // il centro di QUESTA cella (bmin/bmax), non della bbox globale.
-    float cx = (bmin[0] + bmax[0]) * 0.5f;
-    float cy = (bmin[1] + bmax[1]) * 0.5f;
-    float cz = (bmin[2] + bmax[2]) * 0.5f;
-
+    // ── Partition the survivors by octant: counting sort, src → dst ──────────
+    // Stessa idea di binning geometrico vista in buildStreaming (centro della
+    // cella corrente -> 3 confronti -> chiave a 3 bit 0..7). I punti del
+    // campione vengono saltati, così compattazione e smistamento sono una
+    // passata sola.
+    const float cx = (bmin[0] + bmax[0]) * 0.5f;
+    const float cy = (bmin[1] + bmax[1]) * 0.5f;
+    const float cz = (bmin[2] + bmax[2]) * 0.5f;
     auto octKey = [cx, cy, cz](const Point3f& p) -> int {
         return ((p.x >= cx) ? 1 : 0)
              | ((p.y >= cy) ? 2 : 0)
              | ((p.z >= cz) ? 4 : 0);
     };
 
-    const int64_t remCount = writePos;   // punti sopravvissuti da ripartire
+    // The node is cut into fixed blocks of its own index range. Blocks are
+    // counted, then scattered, each into a private interval of every octant
+    // (block b's points follow block b-1's). The output is therefore the
+    // stable partition a serial loop would produce, whatever ran each block,
+    // and no atomics are needed. Every count and offset is 64-bit: one node
+    // can hold billions of points.
+    constexpr size_t PART_BLOCK = size_t{1} << 16;
+    const size_t nb = (count + PART_BLOCK - 1) / PART_BLOCK;
+    std::vector<std::array<int64_t, 8>> blk(nb);
 
-    // Invece di 8 vector separati (un push_back loop per ottante, con 8
-    // riallocazioni indipendenti), si usa un counting sort: prima si contano
-    // quanti punti cadono in ciascun ottante (counts[0..7])...
-    // Count points per octant. Parallel path keeps per-thread histograms and
-    // merges them deterministically.
-    // All point counts / offsets / split indices are int64_t: a node can hold
-    // billions of points, and the work-split term (n * tid) would overflow a
-    // 32-bit int once n × threadCount exceeds 2^31 (e.g. 67M pts × 32 threads).
-    int64_t counts[8] = {};
-#if defined(_OPENMP)
-    const bool useParallelPartition = (!omp_in_parallel() && remCount >= 100000);
-    int threadCount = 1;
-    std::vector<std::array<int64_t, 8>> localCounts;
-    if (remCount > 0 && useParallelPartition) {
-        const int maxThreads = std::max(1, omp_get_max_threads());
-        localCounts.assign(static_cast<size_t>(maxThreads), std::array<int64_t, 8>{});
-
-#pragma omp parallel
-        {
-            const int tid = omp_get_thread_num();
-
-#pragma omp single
-            threadCount = omp_get_num_threads();
-
-            auto& local = localCounts[static_cast<size_t>(tid)];
-            local.fill(0);
-
-            const int64_t n     = remCount;
-            const int64_t start = (n * tid) / threadCount;
-            const int64_t end   = (n * (tid + 1)) / threadCount;
-            for (int64_t idx = start; idx < end; ++idx)
-                ++local[octKey(pts.xyz[static_cast<size_t>(idx)])];
+    // fn(i) for every i in [lo, hi) that is not in the sample.
+    auto forSurvivors = [&sel](size_t lo, size_t hi, auto&& fn) {
+        auto it = std::lower_bound(sel.begin(), sel.end(), static_cast<int64_t>(lo));
+        size_t i = lo;
+        while (i < hi) {
+            const size_t stop = (it != sel.end() && static_cast<size_t>(*it) < hi)
+                                ? static_cast<size_t>(*it) : hi;
+            for (; i < stop; ++i) fn(i);
+            if (stop < hi) { ++i; ++it; }   // salta il punto campionato
         }
-
-        for (int t = 0; t < threadCount; ++t)
-            for (int i = 0; i < 8; ++i)
-                counts[i] += localCounts[static_cast<size_t>(t)][i];
-    } else {
-        for (const auto& p : pts.xyz) ++counts[octKey(p)];
-    }
-#else
-    for (const auto& p : pts.xyz) ++counts[octKey(p)];
-#endif
-
-    // Prefix-sum → starting offsets.
-    // offsets[i] is the first index in sorted[] dedicated to octant i.
-    // Together, counts[] and offsets[] are the metadata for counting sort.
-    // ...poi, sommando i conteggi in ordine (prefix-sum), si sa già ESATTAMENTE
-    // dove inizia il blocco di ogni ottante nell'array finale "sorted" — senza
-    // bisogno di riallocare mentre si smista. Es. counts=[3,5,0,2,...] dà
-    // offsets=[0,3,8,8,10,...]: l'ottante 2 (vuoto) e l'ottante 3 iniziano
-    // allo stesso indice 8.
-    int64_t offsets[8]; offsets[0] = 0;
-    for (int i = 1; i < 8; ++i) offsets[i] = offsets[i-1] + counts[i-1];
-
-    // Scatter into sorted array
-    // Una singola allocazione della dimensione esatta (remCount), poi ogni
-    // punto viene scritto direttamente nella sua posizione finale
-    // (pos[octKey(p)]++, che avanza dentro il blocco del suo ottante): alla
-    // fine "sorted" contiene tutti i punti raggruppati per ottante, pronti
-    // per essere tagliati a fette con offsets[i]/counts[i] più sotto.
-    // "sorted" mirrors pts' stride, so the scatter below moves each point's
-    // attribute bytes to the same destination slot as the point itself.
-    PointSet sorted;
-    sorted.stride = pts.stride;
-    sorted.resize(static_cast<size_t>(remCount));
-#if defined(_OPENMP)
-    if (remCount > 0) {
-        if (useParallelPartition && threadCount > 1) {
-            // threadOffsets[t][oct] gives thread t a private contiguous write
-            // interval inside octant oct. This removes the need for atomics.
-            std::vector<std::array<int64_t, 8>> threadOffsets(static_cast<size_t>(threadCount), std::array<int64_t, 8>{});
-            for (int oct = 0; oct < 8; ++oct) {
-                int64_t acc = offsets[oct];
-                for (int t = 0; t < threadCount; ++t) {
-                    threadOffsets[static_cast<size_t>(t)][oct] = acc;
-                    acc += localCounts[static_cast<size_t>(t)][oct];
-                }
-            }
-
-#pragma omp parallel num_threads(threadCount)
-            {
-                const int tid = omp_get_thread_num();
-                auto pos = threadOffsets[static_cast<size_t>(tid)];
-                const int64_t n     = remCount;
-                const int64_t start = (n * tid) / threadCount;
-                const int64_t end   = (n * (tid + 1)) / threadCount;
-                for (int64_t idx = start; idx < end; ++idx) {
-                    const int key = octKey(pts.xyz[static_cast<size_t>(idx)]);
-                    // Point order inside one octant is not semantically
-                    // relevant, only the partition boundaries are.
-                    sorted.copyFrom(static_cast<size_t>(pos[key]++),
-                                    pts, static_cast<size_t>(idx));
-                }
-            }
-        } else {
-            int64_t pos[8]; std::copy(offsets, offsets + 8, pos);
-            for (size_t i = 0; i < pts.size(); ++i)
-                sorted.copyFrom(static_cast<size_t>(pos[octKey(pts.xyz[i])]++), pts, i);
-        }
-    }
-#else
-    {
-        int64_t pos[8]; std::copy(offsets, offsets + 8, pos);
-        for (size_t i = 0; i < pts.size(); ++i)
-            sorted.copyFrom(static_cast<size_t>(pos[octKey(pts.xyz[i])]++), pts, i);
-    }
-#endif
-    // pts svuotato in "sorted": libera subito la sua capacity (era grande
-    // quanto il conteggio del nodo) invece di trascinarla per tutta la fase
-    // figli + ricorsione. release() swappa con vettori vuoti, l'unico modo per
-    // restituire davvero la memoria (clear() manterrebbe la capacity).
-    pts.release();
-
-    // ── Recurse into non-empty octants ───────────────────────────────────────
-    // Struttura di appoggio: raccoglie tutto il necessario per la chiamata
-    // ricorsiva di un figlio (indice nodo già allocato, sua bbox, suoi punti)
-    // PRIMA di richiamare buildNode, in modo che il ramo parallelo sotto possa
-    // lanciare le ricorsioni senza dover rifare questa preparazione.
-    struct ChildWork {
-        int idx = -1;
-        std::array<float, 3> bmin{};
-        std::array<float, 3> bmax{};
-        PointSet             pts;
     };
 
-    std::vector<ChildWork> children;
-    children.reserve(8);
+    runBlocks(nb, [&](size_t b) {
+        std::array<int64_t, 8> c{};
+        const size_t lo = b * PART_BLOCK, hi = std::min(count, lo + PART_BLOCK);
+        forSurvivors(lo, hi, [&](size_t i) { ++c[octKey(src.xyz[begin + i])]; });
+        blk[b] = c;
+    });
+
+    // Prefix sums: counts[i] totals, offsets[i] first index of octant i (relative
+    // to begin), and blk[b][i] rewritten to block b's first slot in octant i.
+    int64_t counts[8] = {};
+    for (const auto& c : blk)
+        for (int i = 0; i < 8; ++i) counts[i] += c[i];
+    int64_t offsets[8];
+    offsets[0] = 0;
+    for (int i = 1; i < 8; ++i) offsets[i] = offsets[i-1] + counts[i-1];
+    {
+        int64_t acc[8];
+        std::copy(offsets, offsets + 8, acc);
+        for (auto& c : blk)
+            for (int i = 0; i < 8; ++i) { const int64_t n = c[i]; c[i] = acc[i]; acc[i] += n; }
+    }
+
+    runBlocks(nb, [&](size_t b) {
+        std::array<int64_t, 8> pos = blk[b];
+        const size_t lo = b * PART_BLOCK, hi = std::min(count, lo + PART_BLOCK);
+        forSurvivors(lo, hi, [&](size_t i) {
+            const size_t s = begin + i;
+            const size_t d = begin + static_cast<size_t>(pos[octKey(src.xyz[s])]++);
+            dst.xyz[d] = src.xyz[s];
+            if (stride) std::memcpy(dst.attrAt(d), src.attrAt(s), stride);
+        });
+    });
+    blk.clear();
+    blk.shrink_to_fit();
+    sel.clear();
+    sel.shrink_to_fit();
+
+    // ── Recurse into non-empty octants ───────────────────────────────────────
+    // Ogni figlio è una fetta contigua di dst; il suo buffer di smistamento è
+    // la stessa fetta di src, che a questo punto è stata interamente letta.
+    struct ChildWork {
+        int    idx = -1;
+        float  bmin[3], bmax[3];
+        size_t begin = 0, count = 0;
+    };
+    ChildWork children[8];
+    int nChildren = 0;
 
     for (int i = 0; i < 8; ++i) {
         if (counts[i] == 0) continue;   // ottante vuoto: nessun figlio da creare
-
-        ChildWork child;
-        // Bbox del figlio i: stessa bisezione a metà vista ovunque, applicata
-        // qui alla cella corrente (bmin/bmax, centro cx/cy/cz).
+        ChildWork& child = children[nChildren++];
         child.bmin[0] = (i & 1) ? cx : bmin[0];  child.bmax[0] = (i & 1) ? bmax[0] : cx;
         child.bmin[1] = (i & 2) ? cy : bmin[1];  child.bmax[1] = (i & 2) ? bmax[1] : cy;
         child.bmin[2] = (i & 4) ? cz : bmin[2];  child.bmax[2] = (i & 4) ? bmax[2] : cz;
+        child.begin = begin + static_cast<size_t>(offsets[i]);
+        child.count = static_cast<size_t>(counts[i]);
 
-        // I punti del figlio i sono esattamente la fetta [offsets[i], offsets[i]+counts[i])
-        // di "sorted" preparata dal counting sort sopra: si copiano in un
-        // PointSet indipendente per il figlio, punti e attributi insieme.
-        child.pts = sorted.slice(static_cast<size_t>(offsets[i]),
-                                 static_cast<size_t>(counts[i]));
-
-        // Child index is allocated before recursion so the parent can store a
-        // complete child table (childIdx + childMask) immediately.
-        // Si alloca subito l'indice del nodo figlio (childIdx/childMask) così
-        // che, anche se la ricorsione qui sotto girasse in parallelo su più
-        // thread, il nodo padre "selfIdx" abbia già la sua tabella dei figli
-        // completa e coerente prima ancora che i figli vengano popolati.
-        // L'allocazione è un solo fetch_add su nodeCursor_: nessun lock, perché
-        // nodes_ è già dimensionato al limite superiore e non può riallocare.
-        child.idx = newNode(level + 1, child.bmin.data(), child.bmax.data());
+        // Indice del figlio allocato prima della ricorsione, così il padre ha
+        // subito la sua tabella dei figli completa (childIdx/childMask), anche
+        // se i figli girano in parallelo. Un solo fetch_add su nodeCursor_.
+        child.idx = newNode(level + 1, child.bmin, child.bmax);
         if (child.idx < 0) return false;   // superato il bound sui nodi
         nodes_[selfIdx].childIdx[i] = child.idx;
         nodes_[selfIdx].childMask  |= static_cast<uint8_t>(1 << i);
-
-        children.push_back(std::move(child));
     }
 
-    // I punti sono ora tutti nelle slice dei figli (children[*].pts): "sorted"
-    // non serve più. Liberarne subito la capacity (grande quanto il nodo) evita
-    // che resti allocata in parallelo alla ricorsione sottostante, che a sua
-    // volta rialloca i propri buffer — senza questo swap il picco al livello
-    // radice sarebbe sorted(N) + children(N) durante tutta la ricorsione.
-    sorted.release();
-
+    const int childLevel = level + 1;
 #if defined(_OPENMP)
-    // Ogni figlio è un sotto-albero completamente autonomo (punti propri, bbox
-    // propria, nodi propri): l'unico stato condiviso sono i due bump-allocator
-    // atomici (nodeCursor_, buildWriteOffset_). Si può quindi emetterlo come
-    // task OpenMP a QUALSIASI livello, non solo alla radice.
-    //
-    // La versione precedente parallelizzava solo con level==0, cioè un unico
-    // livello da al massimo 8 rami molto sbilanciati fra loro — e nel percorso
-    // streaming quella condizione non era mai vera, perché buildNode vi entra
-    // già a SPLIT_DEPTH: di fatto l'intera ricorsione girava su un thread solo.
-    // Con i task il work-stealing di OpenMP bilancia da sé rami di dimensioni
-    // molto diverse, che è esattamente il caso di una nuvola reale.
-    if (children.size() > 1) {
+    // Ogni figlio è un sotto-albero autonomo (fetta propria in entrambi i
+    // buffer, bbox propria, nodi propri): l'unico stato condiviso sono i due
+    // bump-allocator atomici (nodeCursor_, buildWriteOffset_). Lo si emette
+    // quindi come task OpenMP a qualsiasi livello; il work-stealing bilancia
+    // rami di dimensioni molto diverse, che è il caso di una nuvola reale.
+    if (nChildren > 1) {
         std::atomic<bool> ok{true};
-        const int childLevel = level + 1;
-
-        auto spawnChildren = [&] {
-            for (auto& childRef : children) {
-                ChildWork* cw = &childRef;
-                // Sotto leafMax il figlio sarà una foglia: scrive i suoi punti
-                // e basta, lavoro troppo breve perché valga il costo di
-                // schedulare un task. Si ricorre inline.
-                if (cw->pts.size() <= static_cast<size_t>(params_.leafMax)) {
-                    if (!buildNode(cw->pts, cw->bmin.data(), cw->bmax.data(), childLevel, cw->idx))
-                        ok.store(false, std::memory_order_relaxed);
-                    continue;
-                }
-#pragma omp task firstprivate(cw, childLevel) shared(ok)
-                {
-                    // "children" resta vivo fino al taskwait sotto, quindi il
-                    // puntatore cw è valido per tutta la durata del task.
-                    if (!ok.load(std::memory_order_relaxed)
-                        || !buildNode(cw->pts, cw->bmin.data(), cw->bmax.data(),
-                                      childLevel, cw->idx))
-                        ok.store(false, std::memory_order_relaxed);
-                }
+        const PtsView s = src, d = dst;
+        for (int c = 0; c < nChildren; ++c) {
+            ChildWork* cw = &children[c];
+            // Sotto leafMax il figlio sarà una foglia: scrive i suoi punti e
+            // basta, lavoro troppo breve per valere il costo di un task.
+            if (cw->count <= static_cast<size_t>(params_.leafMax)) {
+                if (!buildRange(d, s, cw->begin, cw->count, cw->bmin, cw->bmax, childLevel, cw->idx))
+                    ok.store(false, std::memory_order_relaxed);
+                continue;
             }
-#pragma omp taskwait
-        };
-
-        if (omp_in_parallel()) {
-            // Un team esiste già (altro sotto-albero, o il ciclo sui settori di
-            // buildStreaming): ci si limita a generare task al suo interno.
-            spawnChildren();
-        } else {
-            // Radice della build: il team va creato qui e non attorno alla
-            // chiamata radice, così il counting sort qui sopra — il più grosso
-            // dell'intero albero — resta data-parallelo su tutti i core.
-#pragma omp parallel num_threads(builderThreadCount())
+#pragma omp task firstprivate(cw, s, d, childLevel) shared(ok)
             {
-#pragma omp single
-                spawnChildren();
+                // "children" resta vivo fino al taskwait sotto, quindi il
+                // puntatore cw è valido per tutta la durata del task.
+                if (!ok.load(std::memory_order_relaxed)
+                    || !buildRange(d, s, cw->begin, cw->count, cw->bmin, cw->bmax,
+                                   childLevel, cw->idx))
+                    ok.store(false, std::memory_order_relaxed);
             }
         }
+#pragma omp taskwait
         return ok.load(std::memory_order_relaxed);
     }
 #endif
 
-    // Caso sequenziale (figlio unico, o build senza OpenMP): ricorsione DFS
-    // classica, un figlio alla volta, stesso identico corpo della funzione.
-    for (auto& child : children)
-        if (!buildNode(child.pts, child.bmin.data(), child.bmax.data(), level + 1, child.idx))
+    // Caso sequenziale (figlio unico, o build senza OpenMP).
+    for (int c = 0; c < nChildren; ++c) {
+        const ChildWork& cw = children[c];
+        if (!buildRange(dst, src, cw.begin, cw.count, cw.bmin, cw.bmax, childLevel, cw.idx))
             return false;
-
+    }
     return true;
 }
 
@@ -1043,6 +1112,7 @@ bool OocCloud::build(const QString& outPath, PointSet pts,
     }
 
     // ── Compute global AABB ──────────────────────────────────────────────────
+    BuildMetrics::mark(buildMetrics_, "bbox");
     float bmin[3] = {pts.xyz[0].x, pts.xyz[0].y, pts.xyz[0].z};
     float bmax[3] = {pts.xyz[0].x, pts.xyz[0].y, pts.xyz[0].z};
 
@@ -1104,6 +1174,7 @@ bool OocCloud::build(const QString& outPath, PointSet pts,
 #endif
     for (int k = 0; k < 3; ++k) { bmin[k] -= 0.001f; bmax[k] += 0.001f; }
 
+    BuildMetrics::mark(buildMetrics_, "output setup");
     beginOutput(src, pts.size(), bmin, bmax);
 
     qInfo() << "Building octree for" << pts.size() << "points"
@@ -1144,6 +1215,7 @@ bool OocCloud::build(const QString& outPath, PointSet pts,
 
     reserveRegions(dataBase, totalPts);
 
+    BuildMetrics::mark(buildMetrics_, "octree build");
     const int rootIdx = newNode(0, bmin, bmax);
     // Root call owns the full point set and recursively emits the complete
     // octree payload to disk.
@@ -1168,49 +1240,97 @@ bool OocCloud::build(const QString& outPath, PointSet pts,
     qInfo() << "  Nodes:" << realNodeCount
             << "  Written:" << attrRegionEnd_ / (1024*1024) << "MB";
 
+    BuildMetrics::mark(buildMetrics_, "finalize");
     QString finErr;
     if (!finalizeOutput(outPath, &finErr)) { qWarning() << finErr; return false; }
     return true;
 }
 
 // ── Spill files ──────────────────────────────────────────────────────────────
-//   buildStreaming's temporary files: each Point3f followed by its attribute
-//   record, interleaved, in the order the points arrived.
+//   buildStreaming's temporary files, records in the order the points
+//   arrived: each Point3f followed by its attribute record, or — when the
+//   build has a PointDecoder — the attribute record alone.
 
 // Reads a spill back into memory and deletes it. Dropping each spill as soon
 // as it is consumed keeps spill and output from both being full-size on disk.
-static bool loadSpill(const QString& path, uint32_t attrStride, PointSet& out)
+//   With a decoder the spill holds the attribute record alone: it is read
+//   straight into the attribute array and the points are rebuilt from it.
+static bool loadSpill(const QString& path, uint32_t attrStride, RawPts& out,
+                      const OocCloud::PointDecoder& decode)
 {
-    const size_t recLen = sizeof(Point3f) + attrStride;
-    out.stride = attrStride;
+    const bool   compact = attrStride && decode;
+    const size_t recLen  = (compact ? 0 : sizeof(Point3f)) + attrStride;
 
-    std::ifstream sf(path.toStdString(), std::ios::binary);
+    const QByteArray name = QFile::encodeName(path);
+    std::FILE* sf = std::fopen(name.constData(), "rb");
     if (!sf) return false;
-    sf.seekg(0, std::ios::end);
-    const size_t nRec = static_cast<size_t>(sf.tellg()) / recLen;
-    sf.seekg(0);
-    out.resize(nRec);
+    const size_t nRec = static_cast<size_t>(QFileInfo(path).size()) / recLen;
+    // Not zero-filled: every slot is overwritten by the read below.
+    out.allocate(nRec, attrStride);
 
-    // In blocks: a whole-file raw buffer would be a second copy of the cell,
-    // the very peak the streaming build exists to avoid.
-    constexpr size_t READ_RECS = 1u << 16;
-    std::vector<uint8_t> raw(READ_RECS * recLen);
-    for (size_t done = 0; done < nRec; ) {
-        const size_t chunk = std::min(READ_RECS, nRec - done);
-        sf.read(reinterpret_cast<char*>(raw.data()),
-                static_cast<std::streamsize>(chunk * recLen));
-        if (static_cast<size_t>(sf.gcount()) != chunk * recLen) return false;
-        for (size_t i = 0; i < chunk; ++i) {
-            const uint8_t* rec = raw.data() + i * recLen;
-            std::memcpy(&out.xyz[done + i], rec, sizeof(Point3f));
-            if (attrStride)
-                std::memcpy(out.attrAt(done + i), rec + sizeof(Point3f), attrStride);
+    bool ok = true;
+    if (compact) {
+        ok = std::fread(out.attr.get(), attrStride, nRec, sf) == nRec;
+        if (ok) {
+            constexpr size_t DECODE_BLOCK = size_t{1} << 16;
+            runBlocks((nRec + DECODE_BLOCK - 1) / DECODE_BLOCK, [&](size_t b) {
+                const size_t lo = b * DECODE_BLOCK, hi = std::min(nRec, lo + DECODE_BLOCK);
+                decode(out.attr.get() + lo * attrStride, attrStride, hi - lo, out.xyz.get() + lo);
+            });
         }
-        done += chunk;
+    } else if (attrStride == 0) {
+        // Geometry only: the spill IS the point array, read straight into it.
+        ok = std::fread(out.xyz.get(), sizeof(Point3f), nRec, sf) == nRec;
+    } else {
+        // In blocks: a whole-file raw buffer would be a second copy of the
+        // cell, the very peak the streaming build exists to avoid.
+        constexpr size_t READ_RECS = 1u << 16;
+        std::vector<uint8_t> raw(READ_RECS * recLen);
+        for (size_t done = 0; ok && done < nRec; ) {
+            const size_t chunk = std::min(READ_RECS, nRec - done);
+            if (std::fread(raw.data(), recLen, chunk, sf) != chunk) { ok = false; break; }
+            for (size_t i = 0; i < chunk; ++i) {
+                const uint8_t* rec = raw.data() + i * recLen;
+                std::memcpy(&out.xyz[done + i], rec, sizeof(Point3f));
+                std::memcpy(out.attr.get() + (done + i) * attrStride,
+                            rec + sizeof(Point3f), attrStride);
+            }
+            done += chunk;
+        }
     }
-    sf.close();
-    std::remove(path.toStdString().c_str());
+    std::fclose(sf);
+    if (!ok) return false;
+    std::remove(name.constData());
     return true;
+}
+
+// Asks the OS to start reading `path` into its page cache now and returns
+// at once. buildStreaming uses it to fetch the next wave's sector files while
+// the current wave is still building and writing, so the disk does not sit
+// idle between the two. Costs no process memory; a no-op where unsupported.
+static void readAhead(const QString& path)
+{
+#if defined(__APPLE__) || defined(__linux__)
+    const int fd = ::open(QFile::encodeName(path).constData(), O_RDONLY);
+    if (fd < 0) return;
+#if defined(__APPLE__)
+    struct stat sb;
+    if (::fstat(fd, &sb) == 0) {
+        for (off_t off = 0; off < sb.st_size; ) {
+            radvisory ra{};
+            ra.ra_offset = off;
+            ra.ra_count  = static_cast<int>(std::min<off_t>(sb.st_size - off, off_t{1} << 30));
+            if (::fcntl(fd, F_RDADVISE, &ra) == -1) break;
+            off += ra.ra_count;
+        }
+    }
+#else
+    ::posix_fadvise(fd, 0, 0, POSIX_FADV_WILLNEED);
+#endif
+    ::close(fd);
+#else
+    (void)path;
+#endif
 }
 
 // Whether a cell can be built by loading it whole: its buildNode peak (2× its
@@ -1225,176 +1345,340 @@ static bool loadableCell(int64_t count, int level, int64_t memBudget,
         || level >= static_cast<int>(p.maxLevel);
 }
 
-// ── OocCloud::buildNodeFromSpill ─────────────────────────────────────────────
-//   buildNode for a cell whose points stay in a spill file.
+// ── Streaming build: plan, route, build ──────────────────────────────────────
 //
-//   buildStreaming's fixed 64-sector split bounds a sector only on evenly
-//   spread data. Real scans are not: on a 1.28 B-point survey one sector held
-//   27.5% of the cloud — 14.8 GB to load, twice that in the counting sort, on
-//   a 16 GB machine. A cell over the budget is therefore split on disk, one
-//   level at a time, until every piece fits.
+//   For files whose point data does not fit in RAM. The octree is built in
+//   two parts:
 //
-//   One sequential pass does what buildNode does in memory, in the same order:
-//   Algorithm S with the same seed picks the node's sample, and the survivors
-//   are appended to 8 child spills in read order, which is the same stable
-//   octant partition the counting sort produces. The subtree written is the
-//   one an in-memory build would write; only the peak RAM differs.
-bool OocCloud::buildNodeFromSpill(const QString& spillPath, int64_t count,
-                                  const float bmin[3], const float bmax[3],
-                                  int level, int selfIdx, int64_t memBudget,
-                                  PointSet* skim, int64_t skimCount)
+//   - the PLAN: the top of the tree, decided before anything is built. Each
+//     plan cell is either a PIECE — a cell small enough to load whole, whose
+//     points are routed to one temporary file and later built in memory by
+//     the same buildNode() as the in-memory path — or a VIRTUAL node, split
+//     into its 8 octants. A virtual node's sample is not drawn when its
+//     points stream past (its children are not known yet) but assembled at
+//     the end from a quota every piece below it gives up when it is loaded,
+//     proportional to the piece's size: the same uniform draw over the
+//     subtree that buildNode makes, taken in parts.
+//
+//   - the PIECES, built in waves of as many as fit the memory budget.
+//
+//   The plan comes from point counts per region. With a prescan (uncompressed
+//   LAS: a second read is cheap) they are known before pass 1, which then
+//   bins every point straight into its final piece. Without one, pass 1 bins
+//   into 64 fixed cells, and only those that turn out too large are counted
+//   from their own file and split into pieces, in one pass each. Either way
+//   no point is written to a temporary file more than twice, where the
+//   previous level-by-level split rewrote a skewed survey's largest regions
+//   up to three times.
+
+namespace {
+
+struct PlanCell {
+    float   bmin[3], bmax[3], c[3];
+    int     level    = 0;
+    int     child[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
+    bool    piece    = true;
+    int64_t count    = 0;    // pieces: points routed to it; virtual: subtree total
+    int     nodeIdx  = -1;
+    QString path;            // pieces only
+};
+using Plan = std::vector<PlanCell>;
+
+PlanCell makeCell(const float bmin[3], const float bmax[3], int level)
 {
-    const uint32_t stride = attrStride_;
-    const size_t   recLen = sizeof(Point3f) + stride;
-    if (!skim) skimCount = 0;
-
-    // Both samplers are seeded from the cell, as buildSector's quota draw and
-    // buildNode's own draw are: two generators, same seed, same sequence.
-    const int64_t    n = count - skimCount;
-    const int64_t    k = std::min<int64_t>(params_.internalMax, n);
-    std::mt19937_64  skimRng = nodeSampleRng(bmin, bmax, level);
-    SelectionSampler skimSampler{skimCount, count, skimRng};
-    std::mt19937_64  rng = nodeSampleRng(bmin, bmax, level);
-    SelectionSampler sampler{k, n, rng};
-
-    const float cx = (bmin[0] + bmax[0]) * 0.5f;
-    const float cy = (bmin[1] + bmax[1]) * 0.5f;
-    const float cz = (bmin[2] + bmax[2]) * 0.5f;
-
-    PointSet myPts;
-    myPts.stride = stride;
-    myPts.reserve(static_cast<size_t>(k));
-
-    auto childPath = [&](int i) { return spillPath + QString(".%1").arg(i); };
-    std::array<std::ofstream, 8>        childFiles;
-    std::array<std::vector<uint8_t>, 8> childBufs;
-    std::array<int64_t, 8>              childCounts{};
-    constexpr size_t FLUSH_BYTES = 1u << 20;
-
-    auto flushChild = [&](int i) -> bool {
-        auto& b = childBufs[static_cast<size_t>(i)];
-        if (b.empty()) return true;
-        auto& f = childFiles[static_cast<size_t>(i)];
-        if (!f.is_open())
-            f.open(childPath(i).toStdString(), std::ios::binary | std::ios::trunc);
-        f.write(reinterpret_cast<const char*>(b.data()), static_cast<std::streamsize>(b.size()));
-        b.clear();
-        return static_cast<bool>(f);
-    };
-
-    {
-        std::ifstream in(spillPath.toStdString(), std::ios::binary);
-        if (!in) return false;
-
-        constexpr size_t READ_RECS = 1u << 16;
-        std::vector<uint8_t> raw(READ_RECS * recLen);
-        for (int64_t done = 0; done < count; ) {
-            const size_t chunk = static_cast<size_t>(
-                std::min<int64_t>(static_cast<int64_t>(READ_RECS), count - done));
-            in.read(reinterpret_cast<char*>(raw.data()),
-                    static_cast<std::streamsize>(chunk * recLen));
-            if (static_cast<size_t>(in.gcount()) != chunk * recLen) return false;
-
-            for (size_t r = 0; r < chunk; ++r) {
-                const uint8_t* rec = raw.data() + r * recLen;
-                Point3f p;
-                std::memcpy(&p, rec, sizeof(Point3f));
-
-                PointSet* taken = nullptr;
-                if (skim && skimSampler.select()) taken = skim;
-                else if (sampler.select())        taken = &myPts;
-                if (taken) {
-                    taken->xyz.push_back(p);
-                    if (stride)
-                        taken->attr.insert(taken->attr.end(), rec + sizeof(Point3f), rec + recLen);
-                    continue;
-                }
-
-                const int oct = ((p.x >= cx) ? 1 : 0)
-                              | ((p.y >= cy) ? 2 : 0)
-                              | ((p.z >= cz) ? 4 : 0);
-                auto& b = childBufs[static_cast<size_t>(oct)];
-                b.insert(b.end(), rec, rec + recLen);
-                ++childCounts[static_cast<size_t>(oct)];
-                if (b.size() >= FLUSH_BYTES && !flushChild(oct)) return false;
-            }
-            done += static_cast<int64_t>(chunk);
-        }
+    PlanCell c;
+    for (int k = 0; k < 3; ++k) {
+        c.bmin[k] = bmin[k];
+        c.bmax[k] = bmax[k];
+        c.c[k]    = (bmin[k] + bmax[k]) * 0.5f;   // the split plane buildNode uses
     }
-    for (int i = 0; i < 8; ++i) {
-        if (!flushChild(i)) return false;
-        auto& f = childFiles[static_cast<size_t>(i)];
-        if (f.is_open()) {
-            f.close();
-            if (!f) return false;
-        }
-    }
-    std::remove(spillPath.toStdString().c_str());
-
-    qInfo() << "    split on disk: level" << level << count << "pts ->"
-            << childCounts[0] << childCounts[1] << childCounts[2] << childCounts[3]
-            << childCounts[4] << childCounts[5] << childCounts[6] << childCounts[7];
-
-    if (!writeNodePayload(selfIdx, myPts)) return false;
-
-    // Children are allocated before any is built, as in buildNode, so the
-    // child table is complete whatever happens below.
-    int childIdx[8];
-    float childMin[8][3], childMax[8][3];
-    for (int i = 0; i < 8; ++i) {
-        childIdx[i] = -1;
-        if (childCounts[static_cast<size_t>(i)] == 0) continue;
-        childMin[i][0] = (i & 1) ? cx : bmin[0];  childMax[i][0] = (i & 1) ? bmax[0] : cx;
-        childMin[i][1] = (i & 2) ? cy : bmin[1];  childMax[i][1] = (i & 2) ? bmax[1] : cy;
-        childMin[i][2] = (i & 4) ? cz : bmin[2];  childMax[i][2] = (i & 4) ? bmax[2] : cz;
-        childIdx[i] = newNode(level + 1, childMin[i], childMax[i]);
-        if (childIdx[i] < 0) return false;
-        nodes_[selfIdx].childIdx[i] = childIdx[i];
-        nodes_[selfIdx].childMask  |= static_cast<uint8_t>(1 << i);
-    }
-
-    for (int i = 0; i < 8; ++i) {
-        if (childIdx[i] < 0) continue;
-        const int64_t c = childCounts[static_cast<size_t>(i)];
-        if (loadableCell(c, level + 1, memBudget, stride, params_)) {
-            PointSet pts;
-            if (!loadSpill(childPath(i), stride, pts)) return false;
-            if (!buildNode(pts, childMin[i], childMax[i], level + 1, childIdx[i])) return false;
-        } else if (!buildNodeFromSpill(childPath(i), c, childMin[i], childMax[i],
-                                       level + 1, childIdx[i], memBudget, nullptr, 0)) {
-            return false;
-        }
-    }
-    return true;
+    c.level = level;
+    return c;
 }
 
-// ── OocCloud::buildStreaming ─────────────────────────────────────────────────
-//
-//   For files whose point data does not fit in RAM.
-//
-//   Algorithm (single file read):
-//   1. Stream all points through readerFn, binning them into 8 temporary
-//      sector files (one per top-level octant of the world-space bbox).
-//      Each bin is buffered to keep I/O large.
-//   2. Load each sector file sequentially into RAM, build its sub-octree via
-//      the existing buildNode(), and collect a subsample for the root node.
-//   3. Write the root node sample, then seek back to finalise the header.
-//
-//   Peak RAM ≈ largest_sector_size × 16 bytes.
-//   For a 30 GB cloud on 8 GB RAM: each of the 8 sectors is ~3.75 GB.
-//   If that is still too large, increase SPLIT_DEPTH to 2 (64 sectors, ~470 MB
-//   each for 30 GB), which needs at most ~470 MB of working RAM per sector.
+// Same comparison as buildNode's octKey, so a point routed into a piece lies
+// in the box buildNode will give that piece.
+inline int octantOf(const PlanCell& c, const Point3f& p)
+{
+    return ((p.x >= c.c[0]) ? 1 : 0) | ((p.y >= c.c[1]) ? 2 : 0) | ((p.z >= c.c[2]) ? 4 : 0);
+}
+
+inline int routeOf(const Plan& plan, int from, const Point3f& p)
+{
+    int i = from;
+    while (!plan[static_cast<size_t>(i)].piece)
+        i = plan[static_cast<size_t>(i)].child[octantOf(plan[static_cast<size_t>(i)], p)];
+    return i;
+}
+
+// Turns cell i into a virtual node with 8 piece children; the boxes are the
+// bisection buildNode computes, bit for bit.
+void splitCell(Plan& plan, int i, const QString& dir, int& fileSeq)
+{
+    PlanCell parent = plan[static_cast<size_t>(i)];
+    parent.piece = false;
+    parent.path.clear();
+    for (int o = 0; o < 8; ++o) {
+        float mn[3], mx[3];
+        for (int k = 0; k < 3; ++k) {
+            const bool hi = (o >> k) & 1;
+            mn[k] = hi ? parent.c[k] : parent.bmin[k];
+            mx[k] = hi ? parent.bmax[k] : parent.c[k];
+        }
+        PlanCell ch = makeCell(mn, mx, parent.level + 1);
+        ch.path = dir + QString("/%1.bin").arg(fileSeq++);
+        parent.child[o] = static_cast<int>(plan.size());
+        plan.push_back(std::move(ch));
+    }
+    plan[static_cast<size_t>(i)] = std::move(parent);
+}
+
+// Point counts over a cell's box, 8^depth bins in Morton order (octant digit
+// order x|y<<1|z<<2, as octantOf), so every sub-cell down to `depth` levels
+// is one contiguous range of bins. Bins are found by quantizing, not by
+// bisecting: a point on a split plane may be counted one bin off, which only
+// makes a plan estimate slightly wrong — the routing that follows is exact.
+struct Histogram {
+    static constexpr int DEPTH = 6;               // 262 144 bins, 2 MB
+    float base[3], inv[3];
+    std::vector<uint64_t> prefix;                 // prefix[i] = Σ bins[0, i)
+
+    void init(const PlanCell& cell)
+    {
+        const float n = static_cast<float>(1 << DEPTH);
+        for (int k = 0; k < 3; ++k) {
+            base[k] = cell.bmin[k];
+            const float ext = cell.bmax[k] - cell.bmin[k];
+            inv[k] = ext > 0 ? n / ext : 0.0f;
+        }
+    }
+    size_t binOf(const Point3f& p) const
+    {
+        constexpr int top = (1 << DEPTH) - 1;
+        const float v[3] = {p.x, p.y, p.z};
+        int q[3];
+        for (int k = 0; k < 3; ++k)
+            q[k] = std::clamp(static_cast<int>((v[k] - base[k]) * inv[k]), 0, top);
+        size_t m = 0;
+        for (int b = DEPTH - 1; b >= 0; --b)
+            m = (m << 3) | static_cast<size_t>(((q[0] >> b) & 1) | (((q[1] >> b) & 1) << 1)
+                                               | (((q[2] >> b) & 1) << 2));
+        return m;
+    }
+    void finish(const std::vector<std::vector<uint64_t>>& perThread)
+    {
+        const size_t nb = size_t{1} << (3 * DEPTH);
+        prefix.assign(nb + 1, 0);
+        for (size_t b = 0; b < nb; ++b) {
+            uint64_t s = 0;
+            for (const auto& t : perThread) s += t[b];
+            prefix[b + 1] = prefix[b] + s;
+        }
+    }
+    // Points in the sub-cell whose octant digits (from the histogram's cell
+    // down) are `morton`, `rel` levels below it.
+    uint64_t count(uint64_t morton, int rel) const
+    {
+        const int sh = 3 * (DEPTH - rel);
+        return prefix[(morton + 1) << sh] - prefix[morton << sh];
+    }
+};
+
+// Bins a stream of positions into a histogram, one private bin array per
+// thread (summed once, at the end: counts do not depend on the threads).
+struct HistogramBuilder {
+    Histogram&                         h;
+    std::vector<std::vector<uint64_t>> perThread;
+    int                                threads;
+
+    HistogramBuilder(Histogram& hist, int nThreads) : h(hist), threads(std::max(1, nThreads))
+    {
+        perThread.assign(static_cast<size_t>(threads),
+                         std::vector<uint64_t>(size_t{1} << (3 * Histogram::DEPTH), 0));
+    }
+    void add(const Point3f* pts, size_t n)
+    {
+#if defined(_OPENMP)
+#pragma omp parallel num_threads(threads) if(n >= 65536)
+        {
+            auto& bins = perThread[static_cast<size_t>(omp_get_thread_num())];
+#pragma omp for schedule(static)
+            for (int64_t i = 0; i < static_cast<int64_t>(n); ++i)
+                ++bins[h.binOf(pts[i])];
+        }
+#else
+        auto& bins = perThread[0];
+        for (size_t i = 0; i < n; ++i) ++bins[h.binOf(pts[i])];
+#endif
+    }
+    void finish() { h.finish(perThread); perThread.clear(); }
+};
+
+// Streams a spill file in chunks: the next chunk is read on another thread
+// while fn(records, points, n) runs on this one; points are decoded in
+// parallel when the records do not carry them.
+bool forEachSpillChunk(const QString& path, int64_t count, uint32_t stride, size_t recLen,
+                       const OocCloud::PointDecoder& decode, int threads,
+                       const std::function<void(const uint8_t*, const Point3f*, size_t)>& fn)
+{
+    const bool   compact = stride && decode;
+    const QByteArray name = QFile::encodeName(path);
+    std::FILE* in = std::fopen(name.constData(), "rb");
+    if (!in) return count == 0;
+
+    constexpr size_t CHUNK = size_t{1} << 18;
+    constexpr size_t BLOCK = size_t{1} << 15;
+    std::vector<uint8_t> rawA(CHUNK * recLen), rawB(CHUNK * recLen);
+    std::vector<uint8_t>* cur = &rawA;
+    std::vector<uint8_t>* nxt = &rawB;
+    std::vector<Point3f> pts(CHUNK);
+    auto readChunk = [in, recLen](std::vector<uint8_t>* b, size_t want) {
+        return std::fread(b->data(), recLen, want, in);
+    };
+
+    bool    ok   = true;
+    int64_t done = 0;
+    size_t  got  = readChunk(cur, static_cast<size_t>(std::min<int64_t>(CHUNK, count)));
+    while (got > 0) {
+        if (static_cast<int64_t>(got) != std::min<int64_t>(CHUNK, count - done)) { ok = false; break; }
+        const int64_t after = count - done - static_cast<int64_t>(got);
+        std::future<size_t> next;
+        if (after > 0)
+            next = std::async(std::launch::async, readChunk, nxt,
+                              static_cast<size_t>(std::min<int64_t>(CHUNK, after)));
+        const uint8_t* raw = cur->data();
+        const int64_t  nb  = static_cast<int64_t>((got + BLOCK - 1) / BLOCK);
+#pragma omp parallel for schedule(static) num_threads(threads) if(nb > 1)
+        for (int64_t b = 0; b < nb; ++b) {
+            const size_t lo = static_cast<size_t>(b) * BLOCK, hi = std::min(got, lo + BLOCK);
+            if (compact) decode(raw + lo * recLen, stride, hi - lo, pts.data() + lo);
+            else for (size_t i = lo; i < hi; ++i) std::memcpy(&pts[i], raw + i * recLen, sizeof(Point3f));
+        }
+        fn(raw, pts.data(), got);
+        done += static_cast<int64_t>(got);
+        got = next.valid() ? next.get() : 0;
+        std::swap(cur, nxt);
+    }
+    std::fclose(in);
+    return ok && done == count;
+}
+
+// fn(b) for b in [0, nb), split across `threads`. A plain function rather
+// than a pragma inside each caller: the callers are templates taking lambdas,
+// and keeping the parallel region out of them keeps OpenMP's outlining away
+// from captured-by-reference template arguments.
+void parallelBlocks(int64_t nb, int threads, const std::function<void(int64_t)>& fn)
+{
+#pragma omp parallel for schedule(static) num_threads(threads) if(nb > 1)
+    for (int64_t b = 0; b < nb; ++b) fn(b);
+}
+
+// Sorts a chunk of records by destination and hands it to a SpillWriter:
+// a counting sort in fixed blocks, so each destination receives its records
+// in input order whatever ran each block. keyOf(i) gives record i's slot in
+// the writer, or -1 to drop it.
+class RecordRouter {
+public:
+    // (Not "slots": that is a Qt keyword macro and expands to nothing.)
+    explicit RecordRouter(size_t nSlots, int threads) : slots_(nSlots), threads_(threads) {}
+
+    template <class KeyOf, class CopyRec>
+    void route(size_t n, size_t recLen, SpillWriter& out, KeyOf keyOf, CopyRec copyRec,
+               std::vector<int64_t>& slotCounts)
+    {
+        constexpr size_t BLOCK = size_t{1} << 15;
+        const int64_t nb = static_cast<int64_t>((n + BLOCK - 1) / BLOCK);
+        keys_.resize(n);
+        blk_.assign(static_cast<size_t>(nb) * slots_, 0);
+
+        parallelBlocks(nb, threads_, [&](int64_t b) {
+            int64_t* c = blk_.data() + static_cast<size_t>(b) * slots_;
+            const size_t lo = static_cast<size_t>(b) * BLOCK, hi = std::min(n, lo + BLOCK);
+            for (size_t i = lo; i < hi; ++i) {
+                const int32_t k = keyOf(i);
+                keys_[i] = k;
+                if (k >= 0) ++c[k];
+            }
+        });
+
+        start_.assign(slots_ + 1, 0);
+        int64_t acc = 0;
+        for (size_t s = 0; s < slots_; ++s) {
+            start_[s] = acc;
+            int64_t cnt = 0;
+            for (int64_t b = 0; b < nb; ++b) {
+                int64_t& v = blk_[static_cast<size_t>(b) * slots_ + s];
+                const int64_t c = v;
+                v = acc + cnt;
+                cnt += c;
+            }
+            slotCounts[s] += cnt;
+            acc += cnt;
+        }
+        start_[slots_] = acc;
+        buf_.ensure(static_cast<size_t>(acc) * recLen);
+        uint8_t* dst = buf_.data.get();
+
+        parallelBlocks(nb, threads_, [&](int64_t b) {
+            int64_t* pos = blk_.data() + static_cast<size_t>(b) * slots_;
+            const size_t lo = static_cast<size_t>(b) * BLOCK, hi = std::min(n, lo + BLOCK);
+            for (size_t i = lo; i < hi; ++i)
+                if (keys_[i] >= 0)
+                    copyRec(dst + static_cast<size_t>(pos[keys_[i]]++) * recLen, i);
+        });
+
+        for (size_t s = 0; s < slots_; ++s)
+            if (start_[s + 1] > start_[s])
+                runs_.push_back({static_cast<uint32_t>(s),
+                                 static_cast<uint64_t>(start_[s]) * recLen,
+                                 static_cast<uint64_t>(start_[s + 1] - start_[s]) * recLen});
+        out.submit(buf_, runs_);
+    }
+
+private:
+    size_t                        slots_;
+    int                           threads_;
+    std::vector<int32_t>          keys_;
+    std::vector<int64_t>          blk_, start_;
+    SpillWriter::Buffer           buf_;
+    std::vector<SpillWriter::Run> runs_;
+};
+
+// Raises the open-file limit so pass 1 can keep one file per piece open.
+// Returns how many files may be open at once for pieces.
+int pieceFileLimit()
+{
+#if defined(_WIN32)
+    return 500;   // CRT stdio default is 512 streams
+#else
+    struct rlimit rl{};
+    if (getrlimit(RLIMIT_NOFILE, &rl) == 0) {
+        rlim_t want = 10240;
+        if (rl.rlim_max != RLIM_INFINITY) want = std::min<rlim_t>(want, rl.rlim_max);
+        if (rl.rlim_cur < want) {
+            rl.rlim_cur = want;
+            setrlimit(RLIMIT_NOFILE, &rl);
+            getrlimit(RLIMIT_NOFILE, &rl);
+        }
+        return static_cast<int>(std::max<rlim_t>(64, rl.rlim_cur > 256 ? rl.rlim_cur - 128 : rl.rlim_cur / 2));
+    }
+    return 128;
+#endif
+}
+
+} // namespace
 
 bool OocCloud::buildStreaming(const QString& outPath,
                               const float rawBmin[3], const float rawBmax[3],
                               std::function<bool(BatchCb, QString*)> readerFn,
                               QString* error,
                               const OocBuildParams& params,
-                              const OocSourceInfo& src)
+                              const OocSourceInfo& src,
+                              PointDecoder decode,
+                              PrescanFn prescan)
 {
-    // Validated up front: the streaming path writes 64 sector temp files before
-    // it would otherwise discover a bad parameter pair, and that work would all
-    // have to be thrown away.
+    // Validated up front: the streaming path writes its temporary files before
+    // it would otherwise discover a bad parameter pair.
     QString paramErr;
     if (!validateBuildParams(params, &paramErr)) {
         if (error) *error = "Invalid build parameters: " + paramErr;
@@ -1402,552 +1686,505 @@ bool OocCloud::buildStreaming(const QString& outPath,
     }
     params_ = params;
 
-    // Streaming build avoids storing the full cloud in RAM:
-    // - pass 1 bins streamed batches into temporary sector files,
-    // - pass 2 processes each sector independently via buildNode.
-
-    // ── Bbox with safety margin ──────────────────────────────────────────────
     // bmin/bmax arrivano da CloudReader::peekBbox (letti dall'header del file,
     // senza aprire i punti): il margine di 0.001 evita che un punto esattamente
     // sul bordo della bbox finisca fuori per un errore di arrotondamento float.
     float bmin[3] = { rawBmin[0]-0.001f, rawBmin[1]-0.001f, rawBmin[2]-0.001f };
     float bmax[3] = { rawBmax[0]+0.001f, rawBmax[1]+0.001f, rawBmax[2]+0.001f };
-    // Centro geometrico della bbox: è il piano di taglio che divide lo spazio
-    // nei primi 8 ottanti (livello 0 dell'octree, oct0).
-    const float cx0 = (bmin[0]+bmax[0])*0.5f;
-    const float cy0 = (bmin[1]+bmax[1])*0.5f;
-    const float cz0 = (bmin[2]+bmax[2])*0.5f;
 
-    // 2-level split → 64 sectors.
-    // For a 1.28 B-point cloud: each sector ≈ 20 M pts = 320 MB.
-    // Peak RAM per sector ≈ 2× sector size (pts + sorted transient in buildNode) ≈ 640 MB.
-    // This is ~8× less than the original 8-sector approach (2.56 GB per sector).
-    // In pratica: invece di dividere lo spazio una volta sola in 8 parti (8^1),
-    // lo si divide due volte (8^2 = 64): ogni ottante di livello 0 viene a sua
-    // volta tagliato in 8 sotto-ottanti. Più sono i settori, più piccolo (e
-    // quindi più economico in RAM) è ciascun pezzo da costruire nel pass 2.
-    constexpr int SPLIT_DEPTH = 2;    // buildNode partirà da questo livello dell'octree
-    constexpr int SECT_COUNT  = 64;   // 8^2 settori totali
-    constexpr int WRITE_BUF   = 8192; // punti accumulati in RAM prima di scrivere su disco
-
-    // ── Sector record layout ─────────────────────────────────────────────────
-    //   A sector file stores points and attributes INTERLEAVED — 16 bytes of
-    //   Point3f followed by attrStride bytes of attributes, per point — rather
-    //   than as two parallel files. The spill exists only to survive until pass
-    //   2, and pass 2 reads a sector back in full; interleaving keeps it to one
-    //   file handle, one write path and one sequential read per sector, and
-    //   makes it structurally impossible for a sector's two streams to end up
-    //   with different lengths after a partial write.
+    // ── Spill record layout ──────────────────────────────────────────────────
+    //   A piece file stores points and attributes INTERLEAVED — 16 bytes of
+    //   Point3f followed by attrStride bytes of attributes — or, with a decoder
+    //   (see PointDecoder), the attribute record ALONE, the point being rebuilt
+    //   from it when the file is read back. The choice is made on the first
+    //   batch, once the decoder has been checked against the reader's own
+    //   points; recLen is fixed from then on.
     const uint32_t attrStride = src.attrRecordStride();
-    const size_t   sectRecLen = sizeof(Point3f) + attrStride;
+    spillDecode_ = attrStride ? std::move(decode) : PointDecoder{};
+    size_t recLen        = sizeof(Point3f) + attrStride;
+    bool   layoutFixed   = false;
+    bool   decodeMismatch = false;
 
-    // ── Precompute level-1 sub-centers for each of the 8 level-0 octants ────
-    // Used to bin each point to the correct level-1 sub-octant (oct1) given
-    // that it already belongs to a level-0 octant (oct0).
-    // Per ognuno degli 8 ottanti di livello 0 si calcola qui il SUO centro
-    // (cx1/cy1/cz1), cioè il piano di taglio che lo suddivide ulteriormente
-    // negli 8 sotto-ottanti di livello 1. Calcolarli una volta sola fuori dal
-    // ciclo sui punti evita di rifare questa geometria per ogni punto letto.
-    float cx1[8], cy1[8], cz1[8];
-    for (int oct0 = 0; oct0 < 8; ++oct0) {
-        float xlo = (oct0&1) ? cx0 : bmin[0],  xhi = (oct0&1) ? bmax[0] : cx0;
-        float ylo = (oct0&2) ? cy0 : bmin[1],  yhi = (oct0&2) ? bmax[1] : cy0;
-        float zlo = (oct0&4) ? cz0 : bmin[2],  zhi = (oct0&4) ? bmax[2] : cz0;
-        cx1[oct0] = (xlo+xhi)*0.5f;
-        cy1[oct0] = (ylo+yhi)*0.5f;
-        cz1[oct0] = (zlo+zhi)*0.5f;
-    }
-
-    // ── Temp directory on the same filesystem as outPath ────────────────────
-    // Cartella temporanea accanto al .ooc finale (stesso filesystem, per
-    // evitare copie cross-device quando più avanti si leggono/scrivono i
-    // settori). Viene ripulita automaticamente alla distruzione di tmpDir.
-    QString tmpTemplate = QFileInfo(outPath).absolutePath() + "/.ooc_tmp_XXXXXX";
-    QTemporaryDir tmpDir(tmpTemplate);
+    // Cartella temporanea accanto al .ooc finale (stesso filesystem). Viene
+    // ripulita automaticamente alla distruzione di tmpDir.
+    QTemporaryDir tmpDir(QFileInfo(outPath).absolutePath() + "/.ooc_tmp_XXXXXX");
     if (!tmpDir.isValid()) {
         if (error) *error = "Cannot create temp directory next to " + outPath;
         return false;
     }
+    const QString dir = tmpDir.path();
+    int fileSeq = 0;
 
-    // ── Open 64 sector temp files ────────────────────────────────────────────
-    // Un file temporaneo per settore (sect.bin, sect in 0..63): qui i punti
-    // verranno smistati per zona geografica durante il pass 1, prima ancora
-    // di sapere quanti punti finiranno in ciascun settore.
-    std::vector<std::ofstream> sectFiles(SECT_COUNT);
-    for (int i = 0; i < SECT_COUNT; ++i) {
-        sectFiles[i].open(
-            (tmpDir.path() + QString("/%1.bin").arg(i)).toStdString(),
-            std::ios::binary | std::ios::trunc);
-        if (!sectFiles[i]) {
-            if (error) *error = "Cannot create sector temp file";
+    // ── Memory budget ────────────────────────────────────────────────────────
+    // Un pezzo in costruzione occupa circa 2× i byte dei suoi punti (i due
+    // buffer alternati di buildNode), punti 16 B PIÙ attributi: è con questo
+    // che si decide se un pezzo sta in memoria, e quanti per ondata.
+    constexpr double  MEMORY_SAFETY_FACTOR  = 0.5;
+    constexpr int64_t FALLBACK_BUDGET_BYTES = 1'000'000'000LL;
+    const int64_t PEAK_BYTES_PER_POINT =
+        2 * (static_cast<int64_t>(sizeof(Point3f)) + static_cast<int64_t>(attrStride));
+    int64_t memBudget;
+    {
+        const int64_t availMem = CloudReader::reclaimableSystemMemoryBytes();
+        memBudget = (availMem > 0)
+            ? static_cast<int64_t>(static_cast<double>(availMem) * MEMORY_SAFETY_FACTOR)
+            : FALLBACK_BUDGET_BYTES;
+        // Replaces the measured budget, so the splitting paths can be
+        // exercised on a small file and compared with an in-memory build.
+        if (const char* mb = std::getenv("OOC_BUILD_MEM_BUDGET_MB"))
+            memBudget = std::max<int64_t>(1, std::atoll(mb)) * 1024 * 1024;
+    }
+    auto fits = [&](int64_t count, int level, double margin) {
+        return loadableCell(static_cast<int64_t>(static_cast<double>(count) / margin),
+                            level, memBudget, attrStride, params_);
+    };
+    constexpr double PLAN_MARGIN = 0.9;   // headroom for the histogram's estimate
+    const int maxThreads = builderThreadCount();
+    const int fileLimit  = pieceFileLimit();
+
+    // Testing knob, like OOC_BUILD_MEM_BUDGET_MB: forces the path a source
+    // without a prescan (LAZ, E57) takes, on a LAS.
+    if (std::getenv("OOC_BUILD_NO_PRESCAN")) prescan = {};
+
+    // ── Plan ─────────────────────────────────────────────────────────────────
+    Plan plan;
+    plan.push_back(makeCell(bmin, bmax, 0));
+    plan[0].path = dir + QString("/%1.bin").arg(fileSeq++);   // used if the whole cloud is one piece
+
+    // Refines `cell` from a histogram taken over `base`: a cell that does not
+    // fit is split, down to the histogram's resolution or the file limit.
+    std::function<void(int, const Histogram&, uint64_t, int, int&)> refine =
+        [&](int cell, const Histogram& h, uint64_t morton, int rel, int& pieces) {
+            const PlanCell& c = plan[static_cast<size_t>(cell)];
+            const int64_t n = static_cast<int64_t>(h.count(morton, rel));
+            plan[static_cast<size_t>(cell)].count = n;
+            if (fits(n, c.level, PLAN_MARGIN) || rel >= Histogram::DEPTH
+                || c.level + 1 >= static_cast<int>(params_.maxLevel)
+                || pieces + 7 > fileLimit)
+                return;
+            splitCell(plan, cell, dir, fileSeq);
+            pieces += 7;
+            for (int o = 0; o < 8; ++o)
+                refine(plan[static_cast<size_t>(cell)].child[o], h, morton * 8 + o, rel + 1, pieces);
+        };
+
+    if (prescan) {
+        // Uncompressed LAS: count every region first, so pass 1 can bin into
+        // pieces that already fit.
+        BuildMetrics::mark(buildMetrics_, "prescan");
+        Histogram h;
+        h.init(plan[0]);
+        HistogramBuilder hb(h, maxThreads);
+        if (!prescan([&](const Point3f* pts, size_t n) { hb.add(pts, n); })) {
+            if (error) *error = "Cannot read the source for the planning pass";
             return false;
         }
+        hb.finish();
+        int pieces = 1;
+        refine(0, h, 0, 0, pieces);
+    } else {
+        // Without counts: the fixed 64-cell split (two levels), refined after
+        // pass 1 where a cell turns out too large.
+        splitCell(plan, 0, dir, fileSeq);
+        for (int o = 0; o < 8; ++o) splitCell(plan, plan[0].child[o], dir, fileSeq);
     }
 
-    // Un piccolo buffer in RAM per settore (max WRITE_BUF record): i punti si
-    // accumulano qui e vengono scritti su disco a blocchi, invece che con una
-    // write() per ogni singolo punto (I/O molto più efficiente). I buffer sono
-    // byte grezzi perché un record di settore è punto + attributi insieme.
-    std::vector<std::vector<uint8_t>> sectBufs(SECT_COUNT);
-    for (auto& b : sectBufs) b.reserve(WRITE_BUF * sectRecLen);
-
-    // Accoda un record (punto + i suoi attributi) al buffer del settore s.
-    auto pushRecord = [sectRecLen, attrStride](std::vector<uint8_t>& buf,
-                                               const PointSet& batch, size_t i) {
-        const size_t at = buf.size();
-        buf.resize(at + sectRecLen);
-        std::memcpy(buf.data() + at, &batch.xyz[i], sizeof(Point3f));
-        if (attrStride)
-            std::memcpy(buf.data() + at + sizeof(Point3f), batch.attrAt(i), attrStride);
-    };
-
-    // Svuota il buffer del settore s scrivendolo in coda al suo file temp.
-    auto flushSector = [&](int s) {
-        auto& b = sectBufs[s];
-        if (!b.empty()) {
-            sectFiles[s].write(reinterpret_cast<const char*>(b.data()),
-                               static_cast<std::streamsize>(b.size()));
-            b.clear();
+    // Pieces indexed for the writers. A cell is routed by descending the plan,
+    // so the piece list and its slot map are all a router needs.
+    auto collectPieces = [&](int from, std::vector<int>& pieces) {
+        std::vector<int> stack{from};
+        while (!stack.empty()) {
+            const int i = stack.back(); stack.pop_back();
+            if (plan[static_cast<size_t>(i)].piece) { pieces.push_back(i); continue; }
+            for (int o = 7; o >= 0; --o) stack.push_back(plan[static_cast<size_t>(i)].child[o]);
         }
     };
 
-    // ── Pass 1: stream file, bin each point to one of 64 sector files ────────
-    // sectCounts[i] tracks points landed in sector i; used after pass 1 to
-    // derive a tight per-sector node-count bound without re-reading files.
-    // Qui avviene lo "streaming" vero e proprio: readerFn (definito in
-    // main.cpp, importWithProgress) invoca CloudReader::read, che a sua volta
-    // legge il file sorgente a blocchi (es. 65536 punti alla volta per il LAS,
-    // vedi CloudReader.cpp) e chiama QUESTA lambda una volta per blocco.
-    // Non si aspetta mai di avere tutto il file in memoria: ogni batch che
-    // arriva viene smistato subito nei buffer di settore e poi scartato.
+    // ── Pass 1: stream the source, bin each point into its piece ─────────────
+    // Ogni batch viene ordinato per pezzo con un counting sort in un unico
+    // buffer e consegnato al writer, che lo scrive mentre qui si smista il
+    // batch successivo: chi legge non aspetta il disco, il disco non aspetta
+    // lo smistamento.
+    std::vector<int> pass1Pieces;
+    collectPieces(0, pass1Pieces);
+    std::vector<int32_t> slotOfCell(plan.size(), -1);
+    for (size_t s = 0; s < pass1Pieces.size(); ++s)
+        slotOfCell[static_cast<size_t>(pass1Pieces[s])] = static_cast<int32_t>(s);
+
+    qInfo() << "buildStreaming: plan" << (prescan ? "from prescan," : "fixed (no prescan),")
+            << pass1Pieces.size() << "pieces, budget" << memBudget / (1024*1024) << "MB";
+
+    BuildMetrics::mark(buildMetrics_, "pass 1: read + bin");
+    SpillWriter spill;
+    {
+        std::vector<QString> paths;
+        for (int c : pass1Pieces) paths.push_back(plan[static_cast<size_t>(c)].path);
+        spill.open(paths);
+    }
+    RecordRouter router(pass1Pieces.size(), maxThreads);
+    std::vector<int64_t> pass1Counts(pass1Pieces.size(), 0);
+
+    // Whether the decoder rebuilds batch.xyz[i] bit-exactly, for i in [0, n)
+    // by `step`: on the whole first batch before choosing the compact layout,
+    // then on a sparse subset of every later one — a decoder that drifted
+    // would otherwise corrupt the file without any error.
+    auto decoderAgrees = [&](const PointSet& batch, size_t step) {
+        Point3f p;
+        for (size_t i = 0; i < batch.size(); i += step) {
+            spillDecode_(batch.attrAt(i), attrStride, 1, &p);
+            if (std::memcmp(&p, &batch.xyz[i], sizeof(Point3f)) != 0) return false;
+        }
+        return true;
+    };
+
     int64_t totalN = 0;
     bool    strideMismatch = false;
-    std::vector<int64_t> sectCounts(SECT_COUNT, 0);
     bool readOk = readerFn(
         [&](PointSet&& batch, int64_t /*total*/) {
             // A batch whose stride disagrees with the header being written would
-            // desynchronise every attribute record after it. Refusing the whole
-            // build is the only safe response — there is no partial recovery
-            // from a stream that has already been binned.
+            // desynchronise every attribute record after it: refuse the build.
             if (batch.stride != attrStride) {
                 qWarning() << "buildStreaming: reader emitted stride" << batch.stride
                            << "but source declares" << attrStride << "— aborting";
                 strideMismatch = true;
                 return;
             }
-#if defined(_OPENMP)
-            if (batch.empty()) return;
-
-            // Sopra i 200k punti conviene smistare il batch in parallelo con
-            // OpenMP (sotto); per batch piccoli l'overhead dei thread non
-            // varrebbe la pena, quindi si fa il ciclo semplice qui sotto.
-            const bool useParallelBatch = (!omp_in_parallel() && batch.size() >= 200000);
-            if (!useParallelBatch) {
-                for (size_t i = 0; i < batch.size(); ++i) {
-                    const Point3f& p = batch.xyz[i];
-                    // Two-level octant coding:
-                    // oct0 = top-level octant in global bbox,
-                    // oct1 = sub-octant inside that oct0 cell,
-                    // sect = unique sector id in [0,63].
-                    // Per ogni punto: 3 confronti (x,y,z vs il centro cx0/cy0/cz0)
-                    // producono un numero a 3 bit (0..7) che identifica l'ottante
-                    // di livello 0; poi altri 3 confronti contro il centro DEL
-                    // SUO ottante (cx1[oct0] ecc., precalcolati sopra) danno il
-                    // sotto-ottante di livello 1. Combinando i due si ottiene
-                    // l'indice di settore univoco 0..63: è la stessa identica
-                    // suddivisione spaziale che l'octree userà per i nodi.
-                    int oct0 = ((p.x >= cx0)?1:0) | ((p.y >= cy0)?2:0) | ((p.z >= cz0)?4:0);
-                    int oct1 = ((p.x >= cx1[oct0])?1:0)
-                             | ((p.y >= cy1[oct0])?2:0)
-                             | ((p.z >= cz1[oct0])?4:0);
-                    int sect = oct0 * 8 + oct1;
-                    // Il punto va nel buffer del SUO settore (non in un buffer
-                    // condiviso): buffer pieno -> flush su disco -> libera RAM.
-                    pushRecord(sectBufs[sect], batch, i);
-                    if (sectBufs[sect].size() >= WRITE_BUF * sectRecLen)
-                        flushSector(sect);
-                    ++sectCounts[sect];
-                    ++totalN;
+            if (batch.empty() || decodeMismatch || spill.failed()) return;
+            if (!layoutFixed) {
+                if (spillDecode_ && !decoderAgrees(batch, 1)) {
+                    qWarning() << "buildStreaming: point decoder disagrees with the reader;"
+                                  " keeping the full record in the temporary files";
+                    spillDecode_ = {};
                 }
+                recLen      = (spillDecode_ ? 0 : sizeof(Point3f)) + attrStride;
+                layoutFixed = true;
+            } else if (spillDecode_ && !decoderAgrees(batch, 4093)) {
+                decodeMismatch = true;   // records already on disk lack their point
                 return;
             }
-
-            // Versione parallela dello stesso identico binning: il batch viene
-            // diviso in fette contigue, una per thread (start/end), ognuno
-            // classifica i "suoi" punti in bin LOCALI (tlsBufs/tlsCounts) per
-            // evitare che più thread scrivano nello stesso sectBufs[sect]
-            // contemporaneamente (nessun lock necessario durante il calcolo).
-            const int64_t n = static_cast<int64_t>(batch.size());
-            const int threadCount = std::max(1, omp_get_max_threads());
-            std::vector<std::array<std::vector<uint8_t>, SECT_COUNT>> tlsBufs(
-                static_cast<size_t>(threadCount));
-            std::vector<std::array<int64_t, SECT_COUNT>> tlsCounts(
-                static_cast<size_t>(threadCount), std::array<int64_t, SECT_COUNT>{});
-
-#pragma omp parallel num_threads(threadCount)
-            {
-                const int tid = omp_get_thread_num();
-                const int64_t start = (n * tid) / threadCount;
-                const int64_t end   = (n * (tid + 1)) / threadCount;
-
-                auto& localBufs = tlsBufs[static_cast<size_t>(tid)];
-                auto& localCnts = tlsCounts[static_cast<size_t>(tid)];
-                localCnts.fill(0);
-
-                // Stessa logica di classificazione oct0/oct1/sect di sopra,
-                // ma scritta nei bin privati di questo thread.
-                for (int64_t idx = start; idx < end; ++idx) {
-                    const auto& p = batch.xyz[static_cast<size_t>(idx)];
-                    int oct0 = ((p.x >= cx0)?1:0) | ((p.y >= cy0)?2:0) | ((p.z >= cz0)?4:0);
-                    int oct1 = ((p.x >= cx1[oct0])?1:0)
-                             | ((p.y >= cy1[oct0])?2:0)
-                             | ((p.z >= cz1[oct0])?4:0);
-                    int sect = oct0 * 8 + oct1;
-                    // Thread-local bins prevent contention during heavy ingest.
-                    pushRecord(localBufs[sect], batch, static_cast<size_t>(idx));
-                    ++localCnts[sect];
-                }
-            }
-
-            // Dopo la regione parallela (tutti i thread hanno finito): si
-            // riportano i bin locali di ciascun thread nei buffer di settore
-            // condivisi, un settore alla volta, con lo stesso flush-su-soglia
-            // usato nel ramo sequenziale sopra.
-            for (int t = 0; t < threadCount; ++t) {
-                for (int sect = 0; sect < SECT_COUNT; ++sect) {
-                    auto& tls = tlsBufs[static_cast<size_t>(t)][sect];
-                    if (!tls.empty()) {
-                        auto& dst = sectBufs[sect];
-                        dst.insert(dst.end(), tls.begin(), tls.end());
-                        if (dst.size() >= WRITE_BUF * sectRecLen)
-                            flushSector(sect);
-                    }
-                    const int64_t c = tlsCounts[static_cast<size_t>(t)][sect];
-                    sectCounts[sect] += c;
-                    totalN += c;
-                }
-            }
-#else
-            for (size_t i = 0; i < batch.size(); ++i) {
-                const Point3f& p = batch.xyz[i];
-                int oct0 = ((p.x >= cx0)?1:0) | ((p.y >= cy0)?2:0) | ((p.z >= cz0)?4:0);
-                int oct1 = ((p.x >= cx1[oct0])?1:0)
-                         | ((p.y >= cy1[oct0])?2:0)
-                         | ((p.z >= cz1[oct0])?4:0);
-                int sect = oct0 * 8 + oct1;
-                pushRecord(sectBufs[sect], batch, i);
-                if (sectBufs[sect].size() >= WRITE_BUF * sectRecLen)
-                    flushSector(sect);
-                ++sectCounts[sect];
-                ++totalN;
-            }
-#endif
+            const size_t ptLen = recLen - attrStride;
+            router.route(batch.size(), recLen, spill,
+                [&](size_t i) { return slotOfCell[static_cast<size_t>(routeOf(plan, 0, batch.xyz[i]))]; },
+                [&](uint8_t* rec, size_t i) {
+                    if (ptLen) std::memcpy(rec, &batch.xyz[i], sizeof(Point3f));
+                    if (attrStride) std::memcpy(rec + ptLen, batch.attrAt(i), attrStride);
+                },
+                pass1Counts);
+            totalN += static_cast<int64_t>(batch.size());
         },
         error);
+    const bool spillOk = spill.finish();
 
     if (!readOk) return false;
     if (strideMismatch) {
         if (error) *error = "Reader emitted attribute records of the wrong size";
         return false;
     }
+    if (decodeMismatch) {
+        if (error) *error = "Point decoder disagrees with the reader part-way through the file";
+        return false;
+    }
+    if (!spillOk) {
+        if (error) *error = "I/O error writing the temporary files (disk full?)";
+        return false;
+    }
+    if (totalN == 0) {
+        if (error) *error = "The source contains no points";
+        return false;
+    }
+    for (size_t s = 0; s < pass1Pieces.size(); ++s)
+        plan[static_cast<size_t>(pass1Pieces[s])].count = pass1Counts[s];
 
-    // Fine del pass 1: si svuotano gli ultimi buffer parziali rimasti in RAM
-    // (quelli che non avevano ancora raggiunto WRITE_BUF) e si chiudono i 64
-    // file temporanei. A questo punto TUTTI i punti del file sorgente sono
-    // già su disco, smistati per settore geografico, e la RAM occupata dai
-    // buffer viene rilasciata: si può passare al pass 2 senza avere più
-    // l'intera nuvola (né una sua frazione consistente) in memoria.
-    for (int i = 0; i < SECT_COUNT; ++i) { flushSector(i); sectFiles[i].close(); }
-    sectBufs.clear();
-    sectBufs.shrink_to_fit();
+    qInfo() << "buildStreaming: binned" << totalN << "pts into" << pass1Pieces.size()
+            << "pieces," << recLen << "B/record"
+            << (spillDecode_ ? "(point rebuilt from record)" : "");
 
-    qInfo() << "buildStreaming: binned" << totalN << "pts into" << SECT_COUNT << "sectors";
+    // ── Split the pieces that turned out too large ───────────────────────────
+    // Exact counts now. A piece over the budget is counted from its own file
+    // (one read), planned like the source was, and its records routed into
+    // the new pieces (one more read, one write). Repeats for the rare piece a
+    // histogram at that resolution still cannot bring under the budget.
+    BuildMetrics::mark(buildMetrics_, "pass 2: split on disk");
+    int splitCount = 0;
+    {
+        std::vector<int> work;
+        for (int c : pass1Pieces)
+            if (!fits(plan[static_cast<size_t>(c)].count, plan[static_cast<size_t>(c)].level, 1.0))
+                work.push_back(c);
+        while (!work.empty()) {
+            const int cell = work.back(); work.pop_back();
+            const PlanCell base = plan[static_cast<size_t>(cell)];
+            if (base.level + 1 >= static_cast<int>(params_.maxLevel)) continue;   // leaf anyway
 
-    // ── Setup output file (placeholder header + node block) ──────────────────
+            Histogram h;
+            h.init(base);
+            {
+                HistogramBuilder hb(h, maxThreads);
+                if (!forEachSpillChunk(base.path, base.count, attrStride, recLen, spillDecode_, maxThreads,
+                        [&](const uint8_t*, const Point3f* pts, size_t n) { hb.add(pts, n); })) {
+                    if (error) *error = "I/O error reading a temporary file";
+                    return false;
+                }
+                hb.finish();
+            }
+            int pieces = 1;
+            // The piece itself must split, whatever the estimate says: its
+            // exact count is already known not to fit.
+            splitCell(plan, cell, dir, fileSeq);
+            pieces += 7;
+            for (int o = 0; o < 8; ++o)
+                refine(plan[static_cast<size_t>(cell)].child[o], h, static_cast<uint64_t>(o), 1, pieces);
+
+            std::vector<int> sub;
+            collectPieces(cell, sub);
+            std::vector<int32_t> slot(plan.size(), -1);
+            for (size_t s = 0; s < sub.size(); ++s) slot[static_cast<size_t>(sub[s])] = static_cast<int32_t>(s);
+            SpillWriter out;
+            {
+                std::vector<QString> paths;
+                for (int c : sub) paths.push_back(plan[static_cast<size_t>(c)].path);
+                out.open(paths);
+            }
+            RecordRouter rr(sub.size(), maxThreads);
+            std::vector<int64_t> subCounts(sub.size(), 0);
+            const bool readOk2 = forEachSpillChunk(base.path, base.count, attrStride, recLen, spillDecode_,
+                maxThreads, [&](const uint8_t* raw, const Point3f* pts, size_t n) {
+                    rr.route(n, recLen, out,
+                        [&](size_t i) { return slot[static_cast<size_t>(routeOf(plan, cell, pts[i]))]; },
+                        [&](uint8_t* rec, size_t i) { std::memcpy(rec, raw + i * recLen, recLen); },
+                        subCounts);
+                });
+            if (!out.finish() || !readOk2) {
+                if (error) *error = "I/O error splitting a temporary file (disk full?)";
+                return false;
+            }
+            std::remove(QFile::encodeName(base.path).constData());
+            ++splitCount;
+
+            qInfo() << "    split on disk: level" << base.level << base.count << "pts ->"
+                    << sub.size() << "pieces";
+            for (size_t s = 0; s < sub.size(); ++s) {
+                PlanCell& pc = plan[static_cast<size_t>(sub[s])];
+                pc.count = subCounts[s];
+                if (!fits(pc.count, pc.level, 1.0)) work.push_back(sub[s]);
+            }
+        }
+    }
+
+    // ── Subtree totals, node bound, output ───────────────────────────────────
+    // Children always come after their parent in `plan`, so one reverse sweep
+    // sums the virtual nodes.
+    for (size_t i = plan.size(); i-- > 0; ) {
+        PlanCell& c = plan[i];
+        if (c.piece) continue;
+        c.count = 0;
+        for (int o = 0; o < 8; ++o) c.count += plan[static_cast<size_t>(c.child[o])].count;
+    }
+
+    std::vector<int> pieces;            // non-empty pieces, plan order
+    std::vector<int> virtuals;          // non-empty virtual nodes, plan order
+    for (size_t i = 0; i < plan.size(); ++i) {
+        if (plan[i].count == 0) continue;
+        (plan[i].piece ? pieces : virtuals).push_back(static_cast<int>(i));
+    }
+
+    BuildMetrics::mark(buildMetrics_, "setup + plan");
     beginOutput(src, static_cast<uint64_t>(totalN), bmin, bmax);
 
-    // Compute maxNodes from actual per-sector point counts using treeNodeBound(),
-    // which is a distribution-independent upper bound (≥ real node count for ANY
-    // input). One value drives the file pre-allocation, the nodes_ reservation
-    // (no mid-build reallocation under OpenMP), and the end-of-build safety check.
-    // skeleton nodes = root(1) + 8 oct0 nodes + up to SECT_COUNT sector roots.
-    // Ora che si conosce sectCounts[] (quanti punti sono finiti in ciascun
-    // settore, contati durante il pass 1), si può stimare quanti nodi
-    // dell'octree serviranno IN TOTALE, sommando il limite per ogni singolo
-    // settore (ognuno verrà costruito come un sotto-octree indipendente nel
-    // pass 2) più i nodi "scheletro" (root + 8 nodi di livello 1).
-    uint64_t maxNodes = 1 + 8 + static_cast<uint64_t>(SECT_COUNT);
-    for (int i = 0; i < SECT_COUNT; ++i)
-        maxNodes += treeNodeBound(sectCounts[i], SPLIT_DEPTH, params_);
+    // treeNodeBound() is distribution-independent, so summing it over the
+    // pieces bounds the whole tree: one value drives the file pre-allocation,
+    // the nodes_ sizing (no reallocation under OpenMP) and the overflow check.
+    uint64_t maxNodes = virtuals.size() + 16;
+    for (int p : pieces)
+        maxNodes += treeNodeBound(plan[static_cast<size_t>(p)].count,
+                                  plan[static_cast<size_t>(p)].level, params_);
     maxNodes = std::max(maxNodes, uint64_t{4096});
     const uint64_t dataBase = metadataBlockBytes(maxNodes);
+    if (!openOutput(outPath, dataBase, error)) return false;
 
-    // Pre-sizing to dataBase reserves the header + node table + attribute table
-    // as zeroed bytes in one syscall.
-    if (!openOutput(outPath, dataBase, error))
-        return false;
-
-    // nodes_ is *sized* to the upper bound, not merely reserved: sector threads
-    // claim slots with an atomic increment on nodeCursor_, so no push_back can
-    // reallocate the table underneath a thread holding a NodeDesc reference.
     nodes_.assign(static_cast<size_t>(maxNodes), NodeDesc{});
     if (attrStride_) attrNodes_.assign(static_cast<size_t>(maxNodes), NodeAttrDesc{});
     nodeCursor_.store(0, std::memory_order_relaxed);
     buildFailed_.store(false, std::memory_order_relaxed);
-
     reserveRegions(dataBase, static_cast<uint64_t>(totalN));
 
-    // ── Allocate root (level 0) and 8 level-1 intermediate nodes ─────────────
-    // Root e nodi di livello 1 sono lo "scheletro" fisso dell'octree finale:
-    // corrispondono esattamente alla stessa griglia oct0/oct1 usata per
-    // smistare i punti nel pass 1 (per questo la geometria coincide bit a bit
-    // con quella calcolata sopra per il binning).
-    const int rootIdx = newNode(0, bmin, bmax);
-
-    // Bbox di ogni ottante di livello 0 e di ognuno dei 64 settori: precalcolate
-    // qui una volta sola perché il ciclo parallelo qui sotto visita i settori in
-    // ordine di dimensione, non in ordine oct0/oct1, e non può quindi ricavarle
-    // per annidamento come faceva la versione sequenziale.
-    float oct0Bmin[8][3], oct0Bmax[8][3];
-    float sectBmin[SECT_COUNT][3], sectBmax[SECT_COUNT][3];
-    int   oct0NodeIdx[8];
-    for (int oct0 = 0; oct0 < 8; ++oct0) {
-        float* b1min = oct0Bmin[oct0];
-        float* b1max = oct0Bmax[oct0];
-        b1min[0]=(oct0&1)?cx0:bmin[0]; b1max[0]=(oct0&1)?bmax[0]:cx0;
-        b1min[1]=(oct0&2)?cy0:bmin[1]; b1max[1]=(oct0&2)?bmax[1]:cy0;
-        b1min[2]=(oct0&4)?cz0:bmin[2]; b1max[2]=(oct0&4)?bmax[2]:cz0;
-        oct0NodeIdx[oct0] = newNode(1, b1min, b1max);
-
-        for (int oct1 = 0; oct1 < 8; ++oct1) {
-            const int s = oct0 * 8 + oct1;
-            sectBmin[s][0]=(oct1&1)?cx1[oct0]:b1min[0]; sectBmax[s][0]=(oct1&1)?b1max[0]:cx1[oct0];
-            sectBmin[s][1]=(oct1&2)?cy1[oct0]:b1min[1]; sectBmax[s][1]=(oct1&2)?b1max[1]:cy1[oct0];
-            sectBmin[s][2]=(oct1&4)?cz1[oct0]:b1min[2]; sectBmax[s][2]=(oct1&4)?b1max[2]:cz1[oct0];
+    // Nodes in plan order — the root first, so it is node 0 — and linked now,
+    // in serial: childMask is shared by siblings built concurrently later.
+    for (size_t i = 0; i < plan.size(); ++i) {
+        PlanCell& c = plan[i];
+        if (c.count == 0) continue;
+        c.nodeIdx = newNode(c.level, c.bmin, c.bmax);
+        if (c.nodeIdx < 0) {
+            closeOutput();
+            if (error) *error = "Node budget exhausted allocating the plan";
+            return false;
         }
     }
-    if (buildFailed_.load(std::memory_order_relaxed)) {
-        closeOutput();
-        if (error) *error = "Node budget exhausted allocating the skeleton";
-        return false;
+    for (int v : virtuals) {
+        const PlanCell& c = plan[static_cast<size_t>(v)];
+        for (int o = 0; o < 8; ++o) {
+            const int ch = plan[static_cast<size_t>(c.child[o])].nodeIdx;
+            if (ch < 0) continue;
+            nodes_[c.nodeIdx].childIdx[o] = ch;
+            nodes_[c.nodeIdx].childMask  |= static_cast<uint8_t>(1 << o);
+        }
     }
 
-    // ── Pass 2: build the 64 sector subtrees, in parallel ────────────────────
-    //
-    // Ogni settore è un sotto-octree del tutto indipendente: i suoi punti (un
-    // file temporaneo), la sua bbox, i suoi nodi. L'unico stato condiviso sono i
-    // due bump-allocator atomici (nodeCursor_, buildWriteOffset_), quindi i
-    // settori possono essere costruiti simultaneamente. Prima venivano fatti uno
-    // alla volta, ed era il collo di bottiglia principale dell'intera build.
-    //
-    // Il limite NON è il numero di core ma la RAM: un settore in costruzione
-    // occupa circa 2× i byte dei suoi punti (copia di lavoro più buffer di
-    // scatter del counting sort — vedi il blocco di commento sopra buildNode).
-    // I settori vengono perciò ammessi a ondate, il cui picco combinato resta
-    // dentro una frazione della memoria che il sistema dichiara libera ORA.
-
-    constexpr double  MEMORY_SAFETY_FACTOR   = 0.5;             // stessa quota di CloudReader::shouldUseStreaming
-    constexpr int64_t FALLBACK_BUDGET_BYTES  = 1'000'000'000LL; // usato solo se la query al SO fallisce
-    // Un punto in lavorazione pesa ora 16 B di geometria PIÙ i suoi attributi, e
-    // il counting sort ne tiene due copie: senza contare lo stride il budget
-    // sottostimerebbe il picco di un fattore 3-5 su un LAS con record da 34 B,
-    // ammettendo troppi settori per ondata e mandando in swap la macchina.
-    const int64_t PEAK_BYTES_PER_POINT =
-        2 * (static_cast<int64_t>(sizeof(Point3f)) + static_cast<int64_t>(attrStride));
-
-    const int64_t availMem  = CloudReader::availableSystemMemoryBytes();
-    int64_t memBudget = (availMem > 0)
-        ? static_cast<int64_t>(static_cast<double>(availMem) * MEMORY_SAFETY_FACTOR)
-        : FALLBACK_BUDGET_BYTES;
-    // Replaces the measured budget, so the on-disk split below can be exercised
-    // on a small file and compared against the in-memory build of the same one.
-    if (const char* mb = std::getenv("OOC_BUILD_MEM_BUDGET_MB"))
-        memBudget = std::max<int64_t>(1, std::atoll(mb)) * 1024 * 1024;
-
-    const int maxThreads = builderThreadCount();
-
-    // Settori non vuoti, dal più grande al più piccolo: avviare per primi i
-    // pezzi lunghi accorcia la coda finale in cui pochi thread lavorano ancora.
-    // Un settore che da solo sfora il budget non viene caricato: lo divide su
-    // disco buildNodeFromSpill, prima delle ondate (vedi sotto).
-    std::vector<int> order, outOfCore;
-    order.reserve(SECT_COUNT);
-    for (int s = 0; s < SECT_COUNT; ++s) {
-        if (sectCounts[s] == 0) continue;
-        if (loadableCell(sectCounts[s], SPLIT_DEPTH, memBudget, attrStride, params_))
-            order.push_back(s);
-        else
-            outOfCore.push_back(s);
+    // ── Quotas: each virtual node's sample, as shares of its pieces ──────────
+    // Top-down, so a node draws from what its ancestors left. A node takes
+    // min(internalMax, available) points, split among its pieces in
+    // proportion to what each still has (largest remainder, ties by plan
+    // order: deterministic). Every piece keeps at least one point, so every
+    // node allocated above has a subtree to point to.
+    struct Share { int virt; int64_t count; };
+    std::vector<std::vector<Share>> shares(plan.size());
+    std::vector<int64_t> avail(plan.size(), 0);
+    for (int p : pieces) avail[static_cast<size_t>(p)] = plan[static_cast<size_t>(p)].count - 1;
+    {
+        std::vector<int> under;
+        std::vector<std::pair<double, int>> rem;
+        for (int v : virtuals) {
+            under.clear();
+            collectPieces(v, under);
+            int64_t total = 0;
+            for (int p : under) total += avail[static_cast<size_t>(p)];
+            const int64_t k = std::min<int64_t>(params_.internalMax, total);
+            if (k <= 0) continue;
+            int64_t given = 0;
+            rem.clear();
+            for (int p : under) {
+                const int64_t a = avail[static_cast<size_t>(p)];
+                if (a <= 0) continue;
+                const double exact = static_cast<double>(k) * static_cast<double>(a) / static_cast<double>(total);
+                const int64_t s = std::min<int64_t>(a, static_cast<int64_t>(exact));
+                if (s > 0) shares[static_cast<size_t>(p)].push_back({v, s});
+                avail[static_cast<size_t>(p)] -= s;
+                given += s;
+                rem.push_back({exact - static_cast<double>(s), p});
+            }
+            std::stable_sort(rem.begin(), rem.end(),
+                             [](const auto& a, const auto& b) { return a.first > b.first; });
+            for (size_t r = 0; given < k && r < rem.size(); ++r) {
+                const int p = rem[r].second;
+                if (avail[static_cast<size_t>(p)] <= 0) continue;
+                auto& sh = shares[static_cast<size_t>(p)];
+                if (!sh.empty() && sh.back().virt == v) ++sh.back().count;
+                else sh.push_back({v, 1});
+                --avail[static_cast<size_t>(p)];
+                ++given;
+            }
+        }
     }
-    std::sort(order.begin(), order.end(),
-              [&](int a, int b) { return sectCounts[a] > sectCounts[b]; });
 
-    // Packing goloso in ondate: si aggiunge un settore a quella corrente finché
-    // ci sta nel budget e non si superano i thread disponibili. Un settore che
-    // da solo sfora il budget forma un'ondata singola — va costruito comunque,
-    // esattamente come faceva la versione sequenziale.
+    // ── Pass 2: build the pieces, in waves that fit the budget ───────────────
+    // Dal più grande al più piccolo: avviare per primi i pezzi lunghi accorcia
+    // la coda finale in cui pochi thread lavorano ancora. Un'ondata somma i
+    // picchi dei suoi pezzi entro il budget, al massimo uno per thread.
+    std::vector<int> order = pieces;
+    std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
+        return plan[static_cast<size_t>(a)].count > plan[static_cast<size_t>(b)].count;
+    });
     std::vector<std::vector<int>> waves;
     {
         std::vector<int> cur;
         int64_t curBytes = 0;
-        for (int s : order) {
-            const int64_t need = sectCounts[s] * PEAK_BYTES_PER_POINT;
+        for (int p : order) {
+            const int64_t need = plan[static_cast<size_t>(p)].count * PEAK_BYTES_PER_POINT;
             if (!cur.empty()
                 && (curBytes + need > memBudget || static_cast<int>(cur.size()) >= maxThreads)) {
                 waves.push_back(std::move(cur));
                 cur.clear();
                 curBytes = 0;
             }
-            cur.push_back(s);
+            cur.push_back(p);
             curBytes += need;
         }
         if (!cur.empty()) waves.push_back(std::move(cur));
     }
-
-    qInfo() << "buildStreaming pass 2:" << outOfCore.size() << "sector(s) split on disk,"
-            << order.size() << "sectors in"
+    qInfo() << "buildStreaming pass 2:" << splitCount << "split(s) on disk;"
+            << pieces.size() << "pieces under" << virtuals.size() << "virtual nodes, in"
             << waves.size() << "wave(s), budget" << memBudget / (1024*1024)
             << "MB," << maxThreads << "threads";
 
-    // Campione per settore: serve ai nodi intermedi, assemblati in seriale più
-    // sotto. Raccoglierlo qui evita di rileggere i file di settore.
-    //
-    // I punti campionati vengono RIMOSSI dal settore, non copiati. È la stessa
-    // semantica di buildNode() — che compatta pts in place estraendo il proprio
-    // sottocampione — ed è ciò che rende l'octree una PARTIZIONE dei punti:
-    // "Each point belongs to EXACTLY ONE node", come dichiara ICloudSource.h.
-    // Copiandoli, come faceva la versione precedente, i punti dello scheletro
-    // finivano sia nei nodi intermedi sia nel sottoalbero del settore, e il
-    // file conteneva 9·internalMax punti in più di quanti l'header ne
-    // dichiarasse (misurato: 3'072'000 contro 3'000'000).
-    std::vector<PointSet> sectSamples(SECT_COUNT);
-    for (auto& s : sectSamples) s.stride = attrStride;
-    std::vector<int>  sectNodeIdx(SECT_COUNT, -1);
+    // Points each piece gives to each of its virtual ancestors, by share.
+    std::vector<std::vector<PointSet>> contrib(plan.size());
+
+    // Read-ahead of the next wave: issued by whichever piece of the current
+    // wave finishes LOADING last, so it never competes with the current
+    // wave's own reads, only overlaps its build and writes. Page cache only.
     std::atomic<bool> ok{true};
-
-    // Quanti settori popolati ha ciascun ottante di livello 0. Serve a dare a
-    // ogni settore la quota ESATTA che il nodo intermedio gli chiederà, così
-    // il campione può essere estratto già nella fase parallela: prelevarne di
-    // più significherebbe doverne restituire l'eccesso al settore dopo che
-    // buildNode l'ha già consumato. Ricavabile da sectCounts, noto dal pass 1.
-    int octLive[8] = {0,0,0,0,0,0,0,0};
-    for (int s = 0; s < SECT_COUNT; ++s)
-        if (sectCounts[s] > 0) ++octLive[s / 8];
-
-    // Quota del campione dell'ottante che spetta al settore: internalMax
-    // spartito fra i settori popolati dello stesso ottante. Unica definizione
-    // per il percorso in memoria e per quello su disco.
-    auto sectorQuota = [&](int sect) -> int64_t {
-        return std::max<int64_t>(1, params_.internalMax / std::max(1, octLive[sect / 8]));
-    };
-    auto sectorPath = [&](int sect) {
-        return tmpDir.path() + QString("/%1.bin").arg(sect);
+    std::atomic<int>  loadsLeft{0};
+    size_t            curWave = 0;
+    auto loaded = [&] {
+        if (loadsLeft.fetch_sub(1, std::memory_order_acq_rel) == 1 && curWave + 1 < waves.size())
+            for (int p : waves[curWave + 1]) readAhead(plan[static_cast<size_t>(p)].path);
     };
 
-    auto buildSector = [&](int sect) {
-        if (!ok.load(std::memory_order_relaxed)) return;
-
-        // Load sector file into RAM (peak ≈ sector_size × 2 in buildNode).
-        // Qui arrivano solo settori che passano loadableCell(): gli altri sono
-        // già stati costruiti da buildNodeFromSpill prima delle ondate.
-        PointSet sectPts;
-        if (!loadSpill(sectorPath(sect), attrStride, sectPts)) {
+    auto buildPiece = [&](int p) {
+        const PlanCell& c = plan[static_cast<size_t>(p)];
+        if (!ok.load(std::memory_order_relaxed)) { loaded(); return; }
+        RawPts pts;
+        const bool loadOk = loadSpill(c.path, attrStride, pts, spillDecode_);
+        loaded();
+        if (!loadOk || static_cast<int64_t>(pts.n) != c.count) {
             ok.store(false, std::memory_order_relaxed);
             return;
         }
-        if (sectPts.empty()) return;
 
-        qInfo() << "  sector" << sect << ":" << sectPts.size() << "pts";
+        // The piece's quotas, drawn as ONE uniform sample and then dealt to
+        // the ancestors by a shuffled label per point — each ancestor's part
+        // is then uniform too, rather than the first points in file (that is,
+        // scan) order going to the topmost node. Seeded from the piece's box:
+        // the same input always gives the same file.
+        const auto& sh = shares[static_cast<size_t>(p)];
+        if (!sh.empty()) {
+            int64_t total = 0;
+            for (const Share& s : sh) total += s.count;
+            std::mt19937_64 rng = nodeSampleRng(c.bmin, c.bmax, c.level, kSaltOctantQuota);
+            std::vector<int64_t> sel;
+            drawSortedSample(total, static_cast<int64_t>(pts.n), rng, sel);
+            PointSet taken;
+            taken.stride = attrStride;
+            pts.n = extractSorted(pts.view(), pts.n, sel, taken);
 
-        // Campione del settore, uniforme (Algorithm S — vedi buildNode sopra
-        // per il razionale: stride campiona regolarmente lungo la traiettoria
-        // di scansione, casuale no). Va preso ORA, perché buildNode qui sotto
-        // consuma sectPts. Seed da sectBmin/sectBmax[sect] (bbox del settore,
-        // fissata dalla partizione spaziale) e non da "idx" (il nodo verrà
-        // allocato pochi istanti dopo tramite lo stesso nodeCursor_ atomico
-        // conteso da tutti i settori dell'onda corrente, quindi il suo valore
-        // dipende dall'ordine di schedulazione) — la bbox invece è la stessa
-        // ad ogni run, garantendo un campione riproducibile a parità di input.
-        {
-            auto& smp = sectSamples[static_cast<size_t>(sect)];
-            const int64_t n = static_cast<int64_t>(sectPts.size());
-            // Quota esatta che il nodo intermedio di questo ottante prenderà:
-            // internalMax spartito fra i settori popolati dell'ottante. Se ne
-            // preleva né più né meno, così quanto esce di qui è esattamente
-            // quanto finisce nello scheletro e nulla va perso né duplicato.
-            const int64_t k = std::min<int64_t>(sectorQuota(sect), n);
-            smp.reserve(static_cast<size_t>(k));
-            std::mt19937_64  rng = nodeSampleRng(sectBmin[sect], sectBmax[sect], SPLIT_DEPTH);
-            SelectionSampler sampler{k, n, rng};
-            // Estrazione con compattazione in place: i selezionati vanno in
-            // smp, i superstiti scorrono in testa a sectPts. writePos <= i
-            // sempre, quindi non si sovrascrive mai un punto non ancora letto.
-            size_t writePos = 0;
-            for (int64_t i = 0; i < n; ++i) {
-                if (sampler.select()) smp.append(sectPts, static_cast<size_t>(i));
-                else sectPts.moveWithin(writePos++, static_cast<size_t>(i));
+            std::vector<uint32_t> label;
+            label.reserve(static_cast<size_t>(total));
+            for (size_t j = 0; j < sh.size(); ++j)
+                label.insert(label.end(), static_cast<size_t>(sh[j].count), static_cast<uint32_t>(j));
+            std::shuffle(label.begin(), label.end(), rng);
+
+            auto& out = contrib[static_cast<size_t>(p)];
+            out.resize(sh.size());
+            for (size_t j = 0; j < sh.size(); ++j) {
+                out[j].stride = attrStride;
+                out[j].reserve(static_cast<size_t>(sh[j].count));
             }
-            sectPts.resize(writePos);
-        }
-        if (sectPts.empty()) {
-            // Settore interamente assorbito dal campione dell'ottante (accade
-            // solo su settori minuscoli). Nessun sotto-albero da costruire: i
-            // suoi punti vivono ora nel nodo intermedio, che resta comunque
-            // una copertura corretta di quest'area.
-            return;
+            for (size_t i = 0; i < label.size(); ++i) out[label[i]].append(taken, i);
         }
 
-        // Il settore diventa un vero sotto-octree: si alloca il suo nodo radice
-        // e si richiama la STESSA buildNode() ricorsiva del caso non-streaming.
-        // Da qui in poi il settore è trattato come una nuvola indipendente, con
-        // la sua bbox e i suoi punti, senza sapere nulla degli altri 63.
-        const int idx = newNode(SPLIT_DEPTH, sectBmin[sect], sectBmax[sect]);
-        if (idx < 0) { ok.store(false, std::memory_order_relaxed); return; }
-        sectNodeIdx[static_cast<size_t>(sect)] = idx;
-
-        // NB: l'aggancio al nodo padre è deliberatamente rimandato alla fase
-        // seriale — childMask è un uint8_t condiviso fra gli 8 settori dello
-        // stesso ottante, e un |= concorrente sarebbe una corsa.
-        if (!buildNode(sectPts, sectBmin[sect], sectBmax[sect], SPLIT_DEPTH, idx))
+        if (!buildNode(pts, c.bmin, c.bmax, c.level, c.nodeIdx))
             ok.store(false, std::memory_order_relaxed);
     };
 
-    // Settori troppo grandi per essere caricati: uno alla volta, perché
-    // ciascuno sfora il budget già da solo e non può condividere un'ondata. I
-    // loro pezzi che stanno in memoria usano buildNode con tutto il team.
-    for (int sect : outOfCore) {
-        const int64_t n = sectCounts[sect];
-        qInfo() << "  sector" << sect << ":" << n << "pts, split on disk";
-        const int idx = newNode(SPLIT_DEPTH, sectBmin[sect], sectBmax[sect]);
-        if (idx < 0) { ok.store(false); break; }
-        sectNodeIdx[static_cast<size_t>(sect)] = idx;
-        if (!buildNodeFromSpill(sectorPath(sect), n, sectBmin[sect], sectBmax[sect],
-                                SPLIT_DEPTH, idx, memBudget,
-                                &sectSamples[static_cast<size_t>(sect)],
-                                std::min<int64_t>(sectorQuota(sect), n))) {
-            ok.store(false);
-            break;
-        }
-    }
-
-    for (const auto& wave : waves) {
+    BuildMetrics::mark(buildMetrics_, "pass 2: build pieces");
+    for (curWave = 0; ok.load() && curWave < waves.size(); ++curWave) {
+        const auto& wave = waves[curWave];
         const int waveSize = static_cast<int>(wave.size());
+        loadsLeft.store(waveSize, std::memory_order_relaxed);
 #if defined(_OPENMP)
 #pragma omp parallel num_threads(maxThreads)
         {
-            // I thread che esauriscono presto il proprio settore restano alla
+            // I thread che esauriscono presto il proprio pezzo restano alla
             // barriera implicita di "omp for", dove OpenMP permette loro di
-            // eseguire i task generati dalla ricorsione degli altri settori:
-            // lo sbilancio fra settori grandi e piccoli si riassorbe da solo.
+            // eseguire i task generati dalla ricorsione degli altri.
 #pragma omp for schedule(dynamic, 1)
             for (int k = 0; k < waveSize; ++k)
-                buildSector(wave[static_cast<size_t>(k)]);
+                buildPiece(wave[static_cast<size_t>(k)]);
         }
 #else
         for (int k = 0; k < waveSize; ++k)
-            buildSector(wave[static_cast<size_t>(k)]);
+            buildPiece(wave[static_cast<size_t>(k)]);
 #endif
-        if (!ok.load(std::memory_order_relaxed)) break;
     }
 
     if (buildFailed_.load(std::memory_order_relaxed)) {
@@ -1957,112 +2194,43 @@ bool OocCloud::buildStreaming(const QString& outPath,
     }
     if (!ok.load(std::memory_order_relaxed)) {
         closeOutput();
-        if (error) *error = "buildNode failed for one or more sectors";
+        if (error) *error = "Building a piece failed (I/O error?)";
         return false;
     }
 
-    // ── Assemble the 2-level skeleton (serial: ≤ 64 × internalMax points) ───
-    // rootSample raccoglie un sottocampione di punti (max internalMax) da
-    // mostrare quando la camera vede l'intera nuvola da lontano: senza questo
-    // il nodo radice sarebbe vuoto finché non si scende fin dentro un settore.
-    PointSet rootSample;
-    rootSample.stride = attrStride;
-    rootSample.reserve(params_.internalMax);
-
-    for (int oct0 = 0; oct0 < 8; ++oct0) {
-        const int parent = oct0NodeIdx[oct0];
-
-        for (int oct1 = 0; oct1 < 8; ++oct1) {
-            const int sect = oct0 * 8 + oct1;
-            if (sectNodeIdx[static_cast<size_t>(sect)] < 0) continue;
-            nodes_[parent].childIdx[oct1] = sectNodeIdx[static_cast<size_t>(sect)];
-            nodes_[parent].childMask |= static_cast<uint8_t>(1 << oct1);
+    // ── Virtual nodes: their samples, assembled from the pieces' shares ──────
+    BuildMetrics::mark(buildMetrics_, "skeleton");
+    {
+        std::vector<int> slotOf(plan.size(), -1);
+        std::vector<PointSet> samples(virtuals.size());
+        for (size_t j = 0; j < virtuals.size(); ++j) {
+            slotOf[static_cast<size_t>(virtuals[j])] = static_cast<int>(j);
+            samples[j].stride = attrStride;
         }
-
-        // Campione del nodo di livello 1: la CONCATENAZIONE dei campioni dei
-        // suoi settori. Nella fase parallela ciascuno ha già estratto
-        // esattamente la propria quota (internalMax/live), quindi qui non si
-        // ricampiona più. La versione precedente ricampionava perché prelevava
-        // internalMax interi per settore e doveva poi ridurli — ma quel
-        // prelievo era una copia, e l'eccesso restava anche nel settore.
-        // Prendere una quota PER SETTORE, invece di riempire in ordine fino a
-        // internalMax, evita che i primi settori esauriscano il budget
-        // lasciando gli ultimi del tutto assenti dal LOD di questo livello.
-        PointSet oct0Sample;
-        oct0Sample.stride = attrStride;
-        oct0Sample.reserve(params_.internalMax);
-        for (int oct1 = 0; oct1 < 8; ++oct1) {
-            const int sect = oct0 * 8 + oct1;
-            auto& smp = sectSamples[static_cast<size_t>(sect)];
-            for (size_t i = 0; i < smp.size(); ++i)
-                oct0Sample.append(smp, i);
-            smp.release();
-        }
-
-        // Il test va fatto DOPO aver raccolto il campione, non prima: da quando
-        // il campione è estratto per rimozione, un settore abbastanza piccolo
-        // può essere assorbito per intero e non produrre alcun sotto-albero.
-        // Un ottante fatto solo di settori simili ha childMask == 0 pur
-        // possedendo punti, che uscendo qui andrebbero perduti.
-        if (nodes_[parent].childMask == 0 && oct0Sample.empty())
-            continue;   // ottante davvero vuoto
-
-        // Quota della radice, estratta PRIMA di scrivere il nodo dell'ottante e
-        // per rimozione: un punto promosso alla radice non deve restare anche
-        // nell'ottante, o comparirebbe due volte nel file.
-        {
-            const int64_t quotaRoot = std::max<int64_t>(1, params_.internalMax / 8);
-            const int64_t remaining = static_cast<int64_t>(params_.internalMax) - static_cast<int64_t>(rootSample.size());
-            const int64_t take = std::min<int64_t>({quotaRoot, remaining,
-                                                      static_cast<int64_t>(oct0Sample.size())});
-            if (take > 0) {
-                std::mt19937_64  rng = nodeSampleRng(oct0Bmin[oct0], oct0Bmax[oct0], 1);
-                SelectionSampler sampler{take, static_cast<int64_t>(oct0Sample.size()), rng};
-                size_t writePos = 0;
-                for (int64_t i = 0; i < static_cast<int64_t>(oct0Sample.size()); ++i) {
-                    if (sampler.select()) rootSample.append(oct0Sample, static_cast<size_t>(i));
-                    else oct0Sample.moveWithin(writePos++, static_cast<size_t>(i));
-                }
-                oct0Sample.resize(writePos);
+        for (int p : pieces) {
+            const auto& sh = shares[static_cast<size_t>(p)];
+            auto& got = contrib[static_cast<size_t>(p)];
+            for (size_t j = 0; j < sh.size() && j < got.size(); ++j) {
+                PointSet& dst = samples[static_cast<size_t>(slotOf[static_cast<size_t>(sh[j].virt)])];
+                for (size_t i = 0; i < got[j].size(); ++i) dst.append(got[j], i);
+                got[j].release();
             }
         }
-
-        // Write oct0 intermediate node sample: i nodi intermedi, a differenza
-        // delle foglie, contengono solo un sottocampione rappresentativo.
-        if (!writeNodePayload(parent, oct0Sample)) {
-            closeOutput();
-            if (error) *error = "I/O error writing octant sample";
-            return false;
+        for (size_t j = 0; j < virtuals.size(); ++j) {
+            if (!writeNodePayload(plan[static_cast<size_t>(virtuals[j])].nodeIdx, samples[j])) {
+                closeOutput();
+                if (error) *error = "I/O error writing a virtual node's sample";
+                return false;
+            }
         }
-
-        // Register oct0 node as child of root
-        nodes_[rootIdx].childIdx[oct0] = parent;
-        nodes_[rootIdx].childMask     |= static_cast<uint8_t>(1 << oct0);
     }
 
-    // ── Write root node sample ────────────────────────────────────────────────
-    // Ultimo pezzo di payload scritto: il campione della radice, raccolto
-    // ottante per ottante nel ciclo sopra. Con questo il file .ooc contiene
-    // ora TUTTI i punti (nei nodi foglia, scritti da buildNode) più i
-    // campioni via via più grossolani nei nodi intermedi e nella radice.
-    if (!writeNodePayload(rootIdx, rootSample)) {
-        closeOutput();
-        if (error) *error = "I/O error writing root sample";
-        return false;
-    }
-
-    // ── Finalise: write the real header + index tables over the reserved region
-    // All'inizio della funzione il blocco header+nodi era stato riservato come
-    // byte azzerati (dataBase). Ora che l'albero è completo lo si sovrascrive
-    // con l'header vero e le tabelle reali — i dati dei punti e degli attributi,
-    // già scritti via via da buildNode/oct0Sample/rootSample, restano dove sono:
-    // solo l'indice cambia. In coda vanno i blob dei metadati sorgente.
-    // nodes_ era dimensionato al limite superiore: lo si taglia a quanti nodi
-    // sono stati davvero usati prima di serializzarlo.
+    // ── Finalise: header + index tables over the reserved region ─────────────
     const uint64_t realNodeCount = nodeCursor_.load(std::memory_order_relaxed);
     nodes_.resize(static_cast<size_t>(realNodeCount));
     if (attrStride_) attrNodes_.resize(static_cast<size_t>(realNodeCount));
 
+    BuildMetrics::mark(buildMetrics_, "finalize");
     if (!finalizeOutput(outPath, error)) return false;
 
     qInfo() << "buildStreaming done: nodes=" << nodes_.size()

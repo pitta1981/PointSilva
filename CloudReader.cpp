@@ -1,5 +1,6 @@
 #include "CloudReader.h"
 #include "E57Metadata.h"
+#include "BuildMetrics.h"
 #include <QFileInfo>
 #include <QFile>
 #include <QDateTime>
@@ -126,11 +127,12 @@ bool CloudReader::read(const QString& path, const OocSourceInfo& src,
 
 bool CloudReader::buildOoc(const QString& srcPath, const QString& oocPath,
                            QString* error, const OocBuildParams& params,
-                           const OocSourceInfo& src)
+                           const OocSourceInfo& src, BuildMetrics* metrics)
 {
     PointSet all;
     all.stride = src.attrRecordStride();
 
+    BuildMetrics::mark(metrics, "read");
     bool ok = read(srcPath, src, [&all](PointSet&& batch, int64_t /*total*/) {
         all.xyz.insert(all.xyz.end(), batch.xyz.begin(), batch.xyz.end());
         if (all.stride)
@@ -139,6 +141,7 @@ bool CloudReader::buildOoc(const QString& srcPath, const QString& oocPath,
     if (!ok || all.empty()) return false;
 
     OocCloud cloud;
+    cloud.setMetrics(metrics);
     if (!cloud.build(oocPath, std::move(all), params, src)) {
         if (error) *error = "OocCloud::build failed";
         return false;
@@ -227,6 +230,70 @@ static bool readLasHeader(const QString& path, LasPublicHeader& hdr)
     hdr = LasPublicHeader{};
     f.read(reinterpret_cast<char*>(&hdr), std::min<size_t>(sizeof(hdr), 375));
     return std::string(hdr.sig, 4) == "LASF";
+}
+
+static int rgbOffsetForFormat(uint8_t fmt);
+
+// ── LasPointDecoder ──────────────────────────────────────────────────────────
+//   The one place a LAS/LAZ point record becomes a Point3f. readLas, readLaz
+//   and CloudReader::pointDecoder all go through it, so a point rebuilt later
+//   from its stored record is bit-identical to the one the reader emitted —
+//   the streaming build relies on that to keep only the record in its
+//   temporary files (see OocCloud::PointDecoder).
+struct LasPointDecoder {
+    double scale[3], offset[3], origin[3];
+    int    rgbOff;
+    bool   hasRgb;
+    float  zmin, zrange;
+
+    explicit LasPointDecoder(const LasPublicHeader& hdr)
+    {
+        scale[0]  = hdr.scaleX;  scale[1]  = hdr.scaleY;  scale[2]  = hdr.scaleZ;
+        offset[0] = hdr.offsetX; offset[1] = hdr.offsetY; offset[2] = hdr.offsetZ;
+        lasOrigin(hdr, origin);
+        rgbOff = rgbOffsetForFormat(hdr.pointFormatID & 0x3F);
+        hasRgb = (rgbOff >= 0 && rgbOff + 5 < hdr.pointRecordLen);
+        zmin   = static_cast<float>(hdr.minZ - origin[2]);  // always ~-(Δz/2)
+        zrange = static_cast<float>(hdr.maxZ - hdr.minZ);
+    }
+
+    Point3f operator()(const uint8_t* p) const
+    {
+        int32_t rawX, rawY, rawZ;
+        std::memcpy(&rawX, p + 0, 4);
+        std::memcpy(&rawY, p + 4, 4);
+        std::memcpy(&rawZ, p + 8, 4);
+
+        const float x = static_cast<float>(rawX * scale[0] + offset[0] - origin[0]);
+        const float y = static_cast<float>(rawY * scale[1] + offset[1] - origin[1]);
+        const float z = static_cast<float>(rawZ * scale[2] + offset[2] - origin[2]);
+
+        uint8_t r, g, b;
+        if (hasRgb) {
+            uint16_t R, G, B;
+            std::memcpy(&R, p + rgbOff,     2);
+            std::memcpy(&G, p + rgbOff + 2, 2);
+            std::memcpy(&B, p + rgbOff + 4, 2);
+            r = scale8(R); g = scale8(G); b = scale8(B);
+        } else {
+            const float t = (zrange > 0) ? (z - zmin) / zrange : 0.5f;
+            elevColor(t, r, g, b);
+        }
+        return {x, y, z, r, g, b, 0};
+    }
+};
+
+OocCloud::PointDecoder CloudReader::pointDecoder(const QString& path, const OocSourceInfo& src)
+{
+    if (src.schema != OocAttrSchema::RawLas
+        || (src.format != OocSourceFormat::Las && src.format != OocSourceFormat::Laz))
+        return {};
+    LasPublicHeader hdr{};
+    if (!readLasHeader(path, hdr) || hdr.pointRecordLen != src.lasRecordLen) return {};
+    const LasPointDecoder dec(hdr);
+    return [dec](const uint8_t* recs, uint32_t stride, size_t n, Point3f* out) {
+        for (size_t i = 0; i < n; ++i) out[i] = dec(recs + i * stride);
+    };
 }
 
 // ── peekBbox ─────────────────────────────────────────────────────────────────
@@ -374,6 +441,91 @@ int64_t CloudReader::availableSystemMemoryBytes()
     return -1;
 #else
     return -1;
+#endif
+}
+
+// ── prescan ──────────────────────────────────────────────────────────────────
+//   Double-buffered like readLas: the next chunk is read on another thread
+//   while this one is decoded in parallel.
+OocCloud::PrescanFn CloudReader::prescan(const QString& path, const OocSourceInfo& src)
+{
+    if (src.format != OocSourceFormat::Las) return {};
+    LasPublicHeader hdr{};
+    if (!readLasHeader(path, hdr) || std::string(hdr.sig, 4) != "LASF") return {};
+
+    return [path, hdr](const OocCloud::PointsCb& cb) -> bool {
+        std::ifstream f(path.toStdString(), std::ios::binary);
+        if (!f) return false;
+        f.seekg(hdr.offsetToPoints);
+        const int64_t  nPts   = lasPointCount(hdr);
+        const uint32_t recLen = hdr.pointRecordLen;
+        const LasPointDecoder dec(hdr);
+
+        constexpr size_t CHUNK = size_t{1} << 20;
+        std::vector<uint8_t> bufA(CHUNK * recLen), bufB(CHUNK * recLen);
+        std::vector<uint8_t>* cur = &bufA;
+        std::vector<uint8_t>* nxt = &bufB;
+        auto readChunk = [&f, recLen](std::vector<uint8_t>* b, int64_t want) -> size_t {
+            if (want <= 0) return 0;
+            f.read(reinterpret_cast<char*>(b->data()),
+                   static_cast<std::streamsize>(static_cast<size_t>(want) * recLen));
+            return static_cast<size_t>(f.gcount()) / recLen;
+        };
+        std::vector<Point3f> pts(CHUNK);
+
+        int64_t done = 0;
+        size_t  got  = readChunk(cur, std::min<int64_t>(static_cast<int64_t>(CHUNK), nPts));
+        while (got > 0) {
+            const int64_t after = nPts - done - static_cast<int64_t>(got);
+            std::future<size_t> next;
+            if (after > 0)
+                next = std::async(std::launch::async, readChunk, nxt,
+                                  std::min<int64_t>(static_cast<int64_t>(CHUNK), after));
+            const uint8_t* base = cur->data();
+#if defined(_OPENMP)
+#           pragma omp parallel for schedule(static)
+#endif
+            for (int64_t i = 0; i < static_cast<int64_t>(got); ++i)
+                pts[static_cast<size_t>(i)] = dec(base + static_cast<size_t>(i) * recLen);
+            cb(pts.data(), got);
+            done += static_cast<int64_t>(got);
+            got = (after > 0) ? next.get() : 0;
+            std::swap(cur, nxt);
+        }
+        return done == nPts;
+    };
+}
+
+// ── reclaimableSystemMemoryBytes ─────────────────────────────────────────────
+//   macOS: what Activity Monitor reports as available — physical memory minus
+//   wired pages, anonymous (app) pages that are not purgeable, and the pages
+//   the compressor occupies. Everything else is file cache.
+int64_t CloudReader::reclaimableSystemMemoryBytes()
+{
+#if defined(__APPLE__)
+    uint64_t total = 0;
+    size_t   len   = sizeof(total);
+    if (sysctlbyname("hw.memsize", &total, &len, nullptr, 0) != 0 || total == 0)
+        return availableSystemMemoryBytes();
+
+    mach_port_t host = mach_host_self();
+    vm_size_t pageSize = 0;
+    vm_statistics64_data_t vm{};
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    if (host_page_size(host, &pageSize) != KERN_SUCCESS
+        || host_statistics64(host, HOST_VM_INFO64,
+                             reinterpret_cast<host_info64_t>(&vm), &count) != KERN_SUCCESS)
+        return availableSystemMemoryBytes();
+
+    const uint64_t anon = vm.internal_page_count > vm.purgeable_count
+                        ? vm.internal_page_count - vm.purgeable_count : 0;
+    const uint64_t used = (static_cast<uint64_t>(vm.wire_count) + anon
+                         + static_cast<uint64_t>(vm.compressor_page_count)) * pageSize;
+    const int64_t conservative = availableSystemMemoryBytes();
+    const int64_t avail = used < total ? static_cast<int64_t>(total - used) : 0;
+    return std::max(avail, conservative);
+#else
+    return availableSystemMemoryBytes();
 #endif
 }
 
@@ -687,13 +839,8 @@ bool CloudReader::readLas(const QString& path, const OocSourceInfo& src,
     const int64_t nPts = lasPointCount(hdr);
     if (nPts == 0) { if (error) *error = "LAS file has 0 points"; return false; }
 
-    const int  rgbOff = rgbOffsetForFormat(hdr.pointFormatID & 0x3F);
-    const bool hasRgb = (rgbOff >= 0 && rgbOff + 5 < hdr.pointRecordLen);
-
-    double origin[3];
-    lasOrigin(hdr, origin);
-    const float zmin   = static_cast<float>(hdr.minZ - origin[2]);  // always ~-(Δz/2)
-    const float zrange = static_cast<float>(hdr.maxZ - hdr.minZ);
+    const LasPointDecoder dec(hdr);
+    const bool hasRgb = dec.hasRgb;
 
     // ── Attribute emission ───────────────────────────────────────────────────
     const uint32_t stride    = src.attrRecordStride();
@@ -765,28 +912,7 @@ bool CloudReader::readLas(const QString& path, const OocSourceInfo& src,
         for (int64_t i = 0; i < static_cast<int64_t>(got); ++i) {
             const uint8_t* p = base + static_cast<size_t>(i) * recLen;
 
-            int32_t rawX, rawY, rawZ;
-            std::memcpy(&rawX, p + 0, 4);
-            std::memcpy(&rawY, p + 4, 4);
-            std::memcpy(&rawZ, p + 8, 4);
-
-            float x = static_cast<float>(rawX * hdr.scaleX + hdr.offsetX - origin[0]);
-            float y = static_cast<float>(rawY * hdr.scaleY + hdr.offsetY - origin[1]);
-            float z = static_cast<float>(rawZ * hdr.scaleZ + hdr.offsetZ - origin[2]);
-
-            uint8_t r, g, b;
-            if (hasRgb) {
-                uint16_t R, G, B;
-                std::memcpy(&R, p + rgbOff,     2);
-                std::memcpy(&G, p + rgbOff + 2, 2);
-                std::memcpy(&B, p + rgbOff + 4, 2);
-                r = scale8(R); g = scale8(G); b = scale8(B);
-            } else {
-                float t = (zrange > 0) ? (z - zmin) / zrange : 0.5f;
-                elevColor(t, r, g, b);
-            }
-
-            batch.xyz[static_cast<size_t>(i)] = {x, y, z, r, g, b, 0};
+            batch.xyz[static_cast<size_t>(i)] = dec(p);
 
             if (wantAttr) {
                 uint8_t* a = batch.attrAt(static_cast<size_t>(i));
@@ -833,14 +959,7 @@ bool CloudReader::readLaz(const QString& path, const OocSourceInfo& src,
     const int64_t nPts = lasPointCount(hdr);
     if (nPts == 0) { if (error) *error = "LAZ file has 0 points"; return false; }
 
-    const uint8_t fmt    = hdr.pointFormatID & 0x3F;
-    const int     rgbOff = rgbOffsetForFormat(fmt);
-    const bool    hasRgb = (rgbOff >= 0 && rgbOff + 5 < hdr.pointRecordLen);
-
-    double origin[3];
-    lasOrigin(hdr, origin);
-    const float zmin   = static_cast<float>(hdr.minZ - origin[2]);
-    const float zrange = static_cast<float>(hdr.maxZ - hdr.minZ);
+    const LasPointDecoder dec(hdr);
 
     const uint32_t stride   = src.attrRecordStride();
     const bool     wantAttr = (src.schema == OocAttrSchema::RawLas && stride > 0);
@@ -864,28 +983,7 @@ bool CloudReader::readLaz(const QString& path, const OocSourceInfo& src,
             lf.readPoint(rec.data());
             const uint8_t* p = reinterpret_cast<const uint8_t*>(rec.data());
 
-            int32_t rawX, rawY, rawZ;
-            std::memcpy(&rawX, p + 0, 4);
-            std::memcpy(&rawY, p + 4, 4);
-            std::memcpy(&rawZ, p + 8, 4);
-
-            const float x = static_cast<float>(rawX * hdr.scaleX + hdr.offsetX - origin[0]);
-            const float y = static_cast<float>(rawY * hdr.scaleY + hdr.offsetY - origin[1]);
-            const float z = static_cast<float>(rawZ * hdr.scaleZ + hdr.offsetZ - origin[2]);
-
-            uint8_t r, g, b;
-            if (hasRgb) {
-                uint16_t R, G, B;
-                std::memcpy(&R, p + rgbOff,     2);
-                std::memcpy(&G, p + rgbOff + 2, 2);
-                std::memcpy(&B, p + rgbOff + 4, 2);
-                r = scale8(R); g = scale8(G); b = scale8(B);
-            } else {
-                const float t = (zrange > 0) ? (z - zmin) / zrange : 0.5f;
-                elevColor(t, r, g, b);
-            }
-
-            batch.xyz.push_back({x, y, z, r, g, b, 0});
+            batch.xyz.push_back(dec(p));
             if (wantAttr) {
                 const size_t at = batch.attr.size();
                 batch.attr.resize(at + stride);

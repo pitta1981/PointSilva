@@ -11,10 +11,20 @@ project(OocViewer LANGUAGES C CXX)
 #   build directory already configured keeps whatever it was configured with:
 #   to change an existing one, re-run cmake with the flag.
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
-    set(CMAKE_BUILD_TYPE RelWithDebInfo CACHE STRING "Build type" FORCE)
-    message(STATUS "Build type: RelWithDebInfo (default)")
+    set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
+    message(STATUS "Build type: Release (default)")
 else()
     message(STATUS "Build type: ${CMAKE_BUILD_TYPE}")
+endif()
+
+# A Debug build is ~5-10x slower on the per-point loops: never time an import
+# with one by accident. Kept as a warning, not an error, so Debug stays usable
+# for debugging on purpose.
+if(CMAKE_BUILD_TYPE STREQUAL "Debug")
+    message(WARNING
+        "CMAKE_BUILD_TYPE is Debug (-O0): import and rendering timings from this "
+        "build are not representative. For timing, reconfigure with "
+        "-DCMAKE_BUILD_TYPE=Release.")
 endif()
 
 set(CMAKE_CXX_STANDARD 20)
@@ -58,6 +68,8 @@ set(SOURCES
     NeighborSearch.cpp
     PointMask.cpp
     CloudStats.cpp
+    BuildMetrics.cpp
+    SpillWriter.cpp
     NoiseFilter.cpp
     TressDetector.cpp
     MainWindow.cpp

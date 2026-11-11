@@ -2888,7 +2888,9 @@ void MainWindow::onOpenFile()
                             }, e);
                     };
                     ok = tmpCloud.buildStreaming(dest, bbox.bmin, bbox.bmax,
-                                                readerFn, &err, params, src);
+                                                readerFn, &err, params, src,
+                                                CloudReader::pointDecoder(chosen, src),
+                                                CloudReader::prescan(chosen, src));
                 } else {
                     // In-memory build: accumulate all points, then sort octree.
                     PointSet allPts;
