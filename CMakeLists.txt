@@ -36,6 +36,10 @@ if(APPLE)
 endif()
 
 # ── Qt 6 ────────────────────────────────────────────────────────────────────
+include(cmake/Dependencies.cmake)
+if(OOC_USING_SUPERBUILD)
+    return()
+endif()
 find_package(Qt6 REQUIRED COMPONENTS Core Widgets Concurrent)
 
 # ── VTK 9.6 ─────────────────────────────────────────────────────────────────
@@ -212,6 +216,13 @@ if(OOC_ENABLE_OPENMP)
         endif()
     endif()
 
+    if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
+        # buildNode uses task/taskwait, which require MSVC's LLVM runtime.
+        # Replace cached /openmp flags from earlier configurations as well.
+        set(OpenMP_CXX_FLAGS "-openmp:llvm" CACHE STRING
+            "CXX compiler flags for OpenMP parallelization" FORCE)
+    endif()
+
     find_package(OpenMP QUIET)
     if(OpenMP_CXX_FOUND)
         message(STATUS "OpenMP support: YES")
@@ -253,6 +264,10 @@ if(PDAL_FOUND)
     target_compile_definitions(OocViewer PRIVATE HAVE_PDAL)
 else()
     message(STATUS "PDAL support: NO  (install PDAL to enable .laz reading)")
+endif()
+
+if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
+    include(cmake/DeployMsvc.cmake)
 endif()
 
 message(STATUS "")

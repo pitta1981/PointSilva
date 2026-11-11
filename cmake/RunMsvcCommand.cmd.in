@@ -1,0 +1,5 @@
+@echo off
+call "@_vcvars@" @_vcvars_arch@ >nul
+if errorlevel 1 exit /b %errorlevel%
+%*
+exit /b %errorlevel%

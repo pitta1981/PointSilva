@@ -1,0 +1,33 @@
+set(_exe "$<TARGET_FILE:OocViewer>")
+set(_dest "$<TARGET_FILE_DIR:OocViewer>")
+set(_target_dlls "$<TARGET_RUNTIME_DLLS:OocViewer>")
+foreach(_dll IN LISTS _target_dlls)
+    file(COPY "${_dll}" DESTINATION "${_dest}")
+endforeach()
+
+# Scan the binary as well: Find modules can expose UNKNOWN targets (Xerces),
+# and compiler runtimes such as LLVM OpenMP are not CMake library targets.
+set(CMAKE_GET_RUNTIME_DEPENDENCIES_PLATFORM "windows+pe")
+set(CMAKE_GET_RUNTIME_DEPENDENCIES_TOOL "dumpbin")
+set(CMAKE_GET_RUNTIME_DEPENDENCIES_COMMAND "@OOC_DUMPBIN@")
+set(_search_dirs "@_runtime_search_dirs@")
+file(GET_RUNTIME_DEPENDENCIES
+    EXECUTABLES "${_exe}"
+    DIRECTORIES "${_dest}" ${_search_dirs}
+    PRE_EXCLUDE_REGEXES "[Aa][Pp][Ii]-[Mm][Ss]-.*" "[Ee][Xx][Tt]-[Mm][Ss]-.*"
+    POST_EXCLUDE_REGEXES ".*[/\\][Ww][Ii][Nn][Dd][Oo][Ww][Ss][/\\].*"
+    RESOLVED_DEPENDENCIES_VAR _resolved
+    UNRESOLVED_DEPENDENCIES_VAR _unresolved)
+if(_unresolved)
+    message(FATAL_ERROR "Missing runtime DLLs: ${_unresolved}")
+endif()
+foreach(_dll IN LISTS _resolved)
+    get_filename_component(_dir "${_dll}" DIRECTORY)
+    if(NOT _dir STREQUAL _dest)
+        file(COPY "${_dll}" DESTINATION "${_dest}")
+    endif()
+endforeach()
+execute_process(COMMAND "@OOC_WINDEPLOYQT@"
+    "$<IF:$<CONFIG:Debug>,--debug,--release>" --no-translations
+    --no-compiler-runtime "${_exe}"
+    COMMAND_ERROR_IS_FATAL ANY)
