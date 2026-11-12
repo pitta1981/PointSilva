@@ -1,4 +1,6 @@
 #include "PlaneSelector.h"
+#include "ParallelFor.h"
+#include <QThreadPool>
 #include <QtConcurrent/QtConcurrent>
 #include <QFutureWatcher>
 #include <cmath>
@@ -29,14 +31,33 @@ PlaneSelector::PlaneSelector(ICloudSource* cloud, QObject* parent)
 //     are enqueued (if not yet visited).  A node that FAILS the inlier test is
 //     visited and discarded — it does NOT propagate, acting as a spatial barrier.
 //
-//   Complexity: O(N_sel × N_total) AABB gap tests, where N_sel is the number of
-//   selected (passing) nodes.  With N_total ≤ ~20 000 and typically N_sel << N_total,
-//   this stays well below 1 second even for 500 M-point clouds.
+//   Neighbours of a selected node are found by descending the octree and
+//   pruning every subtree whose box is already farther than adjacencyGap (a
+//   child's box lies inside its parent's, so its gap can only be larger). The
+//   nodes of one BFS frontier are independent of each other and are tested in
+//   parallel; their results are then applied in frontier order, so the outcome
+//   does not depend on scheduling.
+
+namespace {
+
+// Zero-copy view when the backend is mmap'd, else a load into `fallback`.
+const Point3f* nodePoints(const ICloudSource* cloud, int nodeIdx,
+                          std::vector<Point3f>& fallback, uint32_t& count)
+{
+    count = cloud->nodeDataCount(nodeIdx);
+    if (count == 0) return nullptr;
+    if (const Point3f* v = cloud->nodeDataView(nodeIdx)) return v;
+    if (!cloud->loadNodeData(nodeIdx, fallback) || fallback.empty()) { count = 0; return nullptr; }
+    count = std::min<uint32_t>(count, static_cast<uint32_t>(fallback.size()));
+    return fallback.data();
+}
+
+} // namespace
 
 void PlaneSelector::startSelection(float sx, float sy, float sz,
                                    float tolerance, float adjacencyGap)
 {
-    if (running_) return;
+    if (running_ || cloud_->nodeCount() == 0) return;
     running_ = true;
 
     int seedNode = findLeaf(sx, sy, sz);
@@ -50,44 +71,53 @@ void PlaneSelector::startSelection(float sx, float sy, float sz,
             [this, self, watcher]() {
                 if (self) {
                     running_ = false;
-                    emit selectionComplete(watcher->result());
+                    emit selectionComplete(watcher->future().takeResult());
                 }
                 watcher->deleteLater();
             });
 
     watcher->setFuture(QtConcurrent::run(
-        [cloud, seedNode, sx, sy, sz, tolerance, adjacencyGap]() -> Result
+        [cloud, seedNode, sz, tolerance, adjacencyGap]() -> Result
     {
         const int N = cloud->nodeCount();
         Result result;
 
-        // ── Phase 1: Fit the plane robustly from the seed node ────────────────
-        std::vector<Point3f> seedPts;
-        cloud->loadNodeData(seedNode, seedPts);
-
-        float normal[3], d;
-        if (!fitPlaneRobust(seedPts.data(), static_cast<uint32_t>(seedPts.size()),
-                            tolerance, normal, d))
-        {
-            // Degenerate seed (< 3 pts or collinear): horizontal plane through seed.
-            normal[0] = 0.f; normal[1] = 0.f; normal[2] = 1.f;
-            d = sz;
-        }
-
-        // ── Phase 2: Collect seed node inliers ────────────────────────────────
-        {
-            std::vector<uint32_t> inliers;
-            inliers.reserve(seedPts.size() / 4);
-            for (uint32_t i = 0; i < static_cast<uint32_t>(seedPts.size()); ++i) {
-                float dist = seedPts[i].x * normal[0]
-                           + seedPts[i].y * normal[1]
-                           + seedPts[i].z * normal[2] - d;
+        // Indices of the points of one node within `tolerance` of the plane.
+        auto inliersOf = [tolerance](const Point3f* pts, uint32_t count,
+                                     const float normal[3], float d,
+                                     std::vector<uint32_t>& out) {
+            out.clear();
+            out.reserve(count / 8);
+            for (uint32_t i = 0; i < count; ++i) {
+                const float dist = pts[i].x * normal[0]
+                                 + pts[i].y * normal[1]
+                                 + pts[i].z * normal[2] - d;
                 if (std::abs(dist) <= tolerance)
-                    inliers.push_back(i);
+                    out.push_back(i);
             }
-            if (!inliers.empty()) {
-                result.totalSelected  += inliers.size();
-                result.byNode[seedNode] = std::move(inliers);
+        };
+
+        // ── Phase 1: Fit the plane robustly from the seed node ────────────────
+        float normal[3], d;
+        {
+            std::vector<Point3f> seedBuf;
+            uint32_t seedCount = 0;
+            const Point3f* seedPts = nodePoints(cloud, seedNode, seedBuf, seedCount);
+
+            if (!seedPts || !fitPlaneRobust(seedPts, seedCount, tolerance, normal, d)) {
+                // Degenerate seed (< 3 pts or collinear): horizontal plane through seed.
+                normal[0] = 0.f; normal[1] = 0.f; normal[2] = 1.f;
+                d = sz;
+            }
+
+            // ── Phase 2: Collect seed node inliers ────────────────────────────
+            if (seedPts) {
+                std::vector<uint32_t> inliers;
+                inliersOf(seedPts, seedCount, normal, d, inliers);
+                if (!inliers.empty()) {
+                    result.totalSelected   += inliers.size();
+                    result.byNode[seedNode] = std::move(inliers);
+                }
             }
         }
 
@@ -100,71 +130,92 @@ void PlaneSelector::startSelection(float sx, float sy, float sz,
         const float adjGapSqThresh = adjacencyGap * adjacencyGap;
         const float minInlierRatio = 0.05f;   // node must have ≥ 5% inliers
 
-        std::vector<bool> inQueue(N, false);
-        inQueue[seedNode] = true;
+        std::vector<uint8_t> inQueue(static_cast<size_t>(N), 0);
+        inQueue[static_cast<size_t>(seedNode)] = 1;
 
-        // Enqueue all nodes adjacent to the seed node.
-        const NodeDesc& seedNd = cloud->node(seedNode);
+        // Schedules every not-yet-seen node whose box is within the adjacency
+        // gap of `from`'s. Subtrees that are already too far are never entered.
         std::vector<int> queue;
-        queue.reserve(64);
-        for (int j = 0; j < N; ++j) {
-            if (inQueue[j]) continue;
-            const NodeDesc& cand = cloud->node(j);
-            if (aabbGapSq(seedNd.bmin, seedNd.bmax, cand.bmin, cand.bmax)
-                    <= adjGapSqThresh) {
-                inQueue[j] = true;
-                queue.push_back(j);
+        std::vector<int> stack;
+        auto enqueueNeighbours = [&](const NodeDesc& from) {
+            stack.clear();
+            stack.push_back(0);
+            while (!stack.empty()) {
+                const int j = stack.back(); stack.pop_back();
+                const NodeDesc& cand = cloud->node(j);
+                if (aabbGapSq(from.bmin, from.bmax, cand.bmin, cand.bmax) > adjGapSqThresh)
+                    continue;                       // neither j nor anything below it
+                if (!inQueue[static_cast<size_t>(j)]) {
+                    inQueue[static_cast<size_t>(j)] = 1;
+                    queue.push_back(j);
+                }
+                for (int c = 0; c < 8; ++c)
+                    if (cand.childIdx[c] >= 0) stack.push_back(cand.childIdx[c]);
             }
-        }
+        };
+
+        enqueueNeighbours(cloud->node(seedNode));
+
+        struct Tested { bool pass = false; std::vector<uint32_t> inliers; };
+        std::vector<int>    current;
+        std::vector<Tested> tested;
 
         while (!queue.empty()) {
             // Swap to process the current frontier, accumulate next frontier.
-            std::vector<int> current;
+            current.clear();
             std::swap(current, queue);
+            tested.assign(current.size(), Tested{});
 
-            for (int nodeIdx : current) {
+            // Read-ahead (see ICloudSource::prefetchNode): each worker asks for
+            // a node a few dozen places ahead of the one it is about to test.
+            // The hint itself blocks its caller for a moment, so it is spread
+            // over the workers rather than issued for the whole frontier here.
+            static constexpr int kReadAhead = 32;
+            const int nCur = static_cast<int>(current.size());
+            auto prefetch = [&](int k) {
+                if (k >= nCur) return;
+                const NodeDesc& nd = cloud->node(current[static_cast<size_t>(k)]);
+                if (aabbOverlapsPlane(nd.bmin, nd.bmax, normal, d, tolerance))
+                    cloud->prefetchNode(current[static_cast<size_t>(k)]);
+            };
+            for (int k = 0; k < std::min(kReadAhead, nCur); ++k) prefetch(k);
+
+            parallelFor(QThreadPool::globalInstance(), nCur,
+                        [&](int k) {
+                prefetch(k + kReadAhead);
+                const int nodeIdx = current[static_cast<size_t>(k)];
                 const NodeDesc& nd = cloud->node(nodeIdx);
 
                 // Fast AABB-plane distance check: skip if the whole box is too far.
                 if (!aabbOverlapsPlane(nd.bmin, nd.bmax, normal, d, tolerance))
-                    continue;
+                    return;
 
-                // Load point data and count inliers.
-                std::vector<Point3f> pts;
-                cloud->loadNodeData(nodeIdx, pts);
-                if (pts.empty()) continue;
+                std::vector<Point3f> buf;
+                uint32_t count = 0;
+                const Point3f* pts = nodePoints(cloud, nodeIdx, buf, count);
+                if (!pts) return;
 
-                std::vector<uint32_t> inliers;
-                inliers.reserve(pts.size() / 8);
-                for (uint32_t i = 0; i < static_cast<uint32_t>(pts.size()); ++i) {
-                    float dist = pts[i].x * normal[0]
-                               + pts[i].y * normal[1]
-                               + pts[i].z * normal[2] - d;
-                    if (std::abs(dist) <= tolerance)
-                        inliers.push_back(i);
-                }
+                Tested& t = tested[static_cast<size_t>(k)];
+                inliersOf(pts, count, normal, d, t.inliers);
 
                 // Require a minimum inlier ratio: prevents weak connections through
                 // boundary nodes that straddle the surface edge.
                 const uint32_t minInliers =
                     std::max(uint32_t(3),
-                             static_cast<uint32_t>(pts.size() * minInlierRatio));
-                if (inliers.size() < minInliers)
-                    continue;  // node fails: do NOT expand neighbors (acts as barrier)
+                             static_cast<uint32_t>(count * minInlierRatio));
+                t.pass = t.inliers.size() >= minInliers;
+                if (!t.pass) std::vector<uint32_t>().swap(t.inliers);
+            });
+
+            for (size_t k = 0; k < current.size(); ++k) {
+                // A node that fails does NOT expand its neighbours (acts as barrier).
+                if (!tested[k].pass) continue;
+                const int nodeIdx = current[k];
 
                 // Node passes: add to selection and expand its neighborhood.
-                result.totalSelected  += inliers.size();
-                result.byNode[nodeIdx] = std::move(inliers);
-
-                for (int j = 0; j < N; ++j) {
-                    if (inQueue[j]) continue;
-                    const NodeDesc& cand = cloud->node(j);
-                    if (aabbGapSq(nd.bmin, nd.bmax, cand.bmin, cand.bmax)
-                            <= adjGapSqThresh) {
-                        inQueue[j] = true;
-                        queue.push_back(j);
-                    }
-                }
+                result.totalSelected  += tested[k].inliers.size();
+                result.byNode[nodeIdx] = std::move(tested[k].inliers);
+                enqueueNeighbours(cloud->node(nodeIdx));
             }
         }
 
@@ -335,17 +386,29 @@ bool PlaneSelector::fitPlaneRobust(const Point3f* pts, uint32_t count, float tol
 
     const int iters = std::min(200, std::max(50, static_cast<int>(count / 100)));
 
+    // A degenerate draw (repeated index, collinear triple) is redrawn rather
+    // than counted — but only so many times: a node whose points are all
+    // coincident or collinear has no valid triple at all, and redrawing
+    // forever would hang the selection.
+    int redraws = iters * 50;
+
     for (int it = 0; it < iters; ++it) {
         // Sample 3 distinct points.
         uint32_t ia = pick(rng), ib = pick(rng), ic = pick(rng);
-        if (ia == ib || ia == ic || ib == ic) { --it; continue; }
+        if (ia == ib || ia == ic || ib == ic) {
+            if (--redraws < 0) break;
+            --it; continue;
+        }
 
         // Plane normal via cross product.
         float ax = pts[ib].x-pts[ia].x, ay = pts[ib].y-pts[ia].y, az = pts[ib].z-pts[ia].z;
         float bx = pts[ic].x-pts[ia].x, by = pts[ic].y-pts[ia].y, bz = pts[ic].z-pts[ia].z;
         float nx = ay*bz - az*by, ny = az*bx - ax*bz, nz = ax*by - ay*bx;
         float len = std::sqrt(nx*nx + ny*ny + nz*nz);
-        if (len < 1e-8f) { --it; continue; }
+        if (len < 1e-8f) {
+            if (--redraws < 0) break;
+            --it; continue;
+        }
         nx/=len; ny/=len; nz/=len;
         float pd = pts[ia].x*nx + pts[ia].y*ny + pts[ia].z*nz;
 

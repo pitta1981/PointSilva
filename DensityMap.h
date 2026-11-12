@@ -28,6 +28,9 @@ public:
     bool load(const QString& path);
 
     bool  isReady()             const { return !nodeDensity_.empty(); }
+    // Nodes this map was computed (or loaded) for: must equal the cloud's node
+    // count before densityForNode() may be indexed by its nodes.
+    size_t nodeCount()          const { return nodeDensity_.size(); }
     float densityForNode(int i) const { return nodeDensity_[static_cast<size_t>(i)]; }
     float minDensity()          const { return minVal_; }
     float maxDensity()          const { return maxVal_; }
@@ -44,4 +47,10 @@ private:
     std::unordered_map<int, std::vector<float>> pointDens_;
     float minVal_ = 0.f;
     float maxVal_ = 1.f;
+
+    // log(minVal_) / log(maxVal_), cached — see updateLogRange().
+    void  updateLogRange();
+    bool  logValid_ = false;
+    float logMin_   = 0.f;
+    float logMax_   = 0.f;
 };

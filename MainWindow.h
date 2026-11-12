@@ -13,6 +13,7 @@
 #include "KPConvClassifier.h"
 #endif
 #include <QMainWindow>
+#include <QElapsedTimer>
 #include <QPoint>
 #include <QPointF>
 #include <memory>
@@ -20,6 +21,7 @@
 #include <vtkSmartPointer.h>
 #include <vtkRenderer.h>
 #include <vtkActor.h>
+#include <vtkPolyDataMapper.h>
 
 class QVTKOpenGLNativeWidget;
 class QLabel;
@@ -136,6 +138,8 @@ private:
     // Draws result.points directly (already resolved by the query itself, so
     // this does NOT depend on which nodes LodManager currently has cached).
     void highlightNeighbors(const NeighborResult& result);
+    void setHighlightInteractive(bool interacting);
+    void removeSelectionActor();
     static void mergeSelection(SelectionResult& base, const SelectionResult& add);
     static void subtractSelection(SelectionResult& base, const SelectionResult& sub);
     void saveMask();   // write sidecar and force LodManager rebuild
@@ -167,6 +171,11 @@ private:
     vtkSmartPointer<vtkRenderer>                  renderer_;
     vtkSmartPointer<PointCloudInteractorStyle>    style_;
     vtkSmartPointer<vtkActor>                     selActor_;   // yellow highlight
+    // The highlight's geometry at the still budget, and (only when the
+    // selection is larger than the interactive budget) a thinned copy shown
+    // while the camera moves — see setHighlightInteractive().
+    vtkSmartPointer<vtkPolyDataMapper>            selMapperFull_;
+    vtkSmartPointer<vtkPolyDataMapper>            selMapperLite_;
     vtkSmartPointer<vtkActor>                     neighborActor_;   // K-NN/radius result highlight
 
     // ── Logic ────────────────────────────────────────────────────────────────
@@ -269,6 +278,7 @@ private:
     //   rotate/pan/zoom be undone.
     QPushButton*            prevViewBtn_ = nullptr;
     std::vector<CameraState> viewHistory_;
+    QElapsedTimer            wheelClock_;   // time since the last wheel tick
 
     // Returns the effective selection mode: Shift/Alt override the persistent button state.
     SelectionMode currentMode(Qt::KeyboardModifiers mods) const;

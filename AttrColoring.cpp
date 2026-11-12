@@ -102,10 +102,6 @@ void classificationColor(int64_t code, uint8_t& r, uint8_t& g, uint8_t& b)
     }
 }
 
-double readU16(const uint8_t* p) { uint16_t v; std::memcpy(&v, p, 2); return v; }
-double readI16(const uint8_t* p) { int16_t  v; std::memcpy(&v, p, 2); return v; }
-double readF64(const uint8_t* p) { double   v; std::memcpy(&v, p, 8); return v; }
-
 } // namespace
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -210,68 +206,87 @@ bool attrFieldAvailable(const OocCloud& cloud, AttrField f)
     return false;
 }
 
-double decodeAttrScalar(const OocCloud& cloud, const uint8_t* rec, AttrField f)
+AttrDecoder makeAttrDecoder(const OocCloud& cloud, AttrField f)
 {
+    using Kind = AttrDecoder::Kind;
+    AttrDecoder d;
+    auto at = [&d](Kind k, int off) {
+        if (off < 0) return;              // field absent: stays Kind::None → 0
+        d.kind   = k;
+        d.offset = static_cast<uint32_t>(off);
+    };
+
     if (cloud.attrSchema() == OocAttrSchema::RawLas) {
         const uint32_t fmt = cloud.lasPointFormat();
         const bool legacy  = isLegacyLasFormat(fmt);
 
-        if (f == AttrField::ReturnNumber || f == AttrField::NumberOfReturns) {
-            const uint8_t b = rec[14];
-            if (legacy)
-                return (f == AttrField::ReturnNumber) ? (b & 0x07) : ((b >> 3) & 0x07);
-            return (f == AttrField::ReturnNumber) ? (b & 0x0F) : ((b >> 4) & 0x0F);
-        }
-        if (f == AttrField::ScanAngle) {
-            const int off = lasFieldOffset(f, fmt);
-            if (off < 0) return 0.0;
-            // Legacy: signed byte, whole degrees. Extended: signed int16 in
-            // units of 0.006°  — the two are NOT interchangeable raw values.
-            return legacy ? static_cast<double>(static_cast<int8_t>(rec[off]))
-                          : readI16(rec + off) * 0.006;
-        }
-
-        const int off = lasFieldOffset(f, fmt);
-        if (off < 0) return 0.0;
         switch (f) {
+            case AttrField::ReturnNumber:
+                at(Kind::Bits, 14);
+                d.shift = 0;
+                d.mask  = legacy ? 0x07 : 0x0F;
+                break;
+            case AttrField::NumberOfReturns:
+                at(Kind::Bits, 14);
+                d.shift = legacy ? 3 : 4;
+                d.mask  = legacy ? 0x07 : 0x0F;
+                break;
+            case AttrField::ScanAngle:
+                // Legacy: signed byte, whole degrees. Extended: signed int16 in
+                // units of 0.006°  — the two are NOT interchangeable raw values.
+                at(legacy ? Kind::I8 : Kind::I16Scaled, lasFieldOffset(f, fmt));
+                d.scale = 0.006;
+                break;
             case AttrField::Intensity:
             case AttrField::PointSourceId:
-            case AttrField::Nir:        return readU16(rec + off);
+            case AttrField::Nir:
+                at(Kind::U16, lasFieldOffset(f, fmt));
+                break;
             case AttrField::Classification:
-            case AttrField::UserData:   return rec[off];
-            case AttrField::GpsTime:    return readF64(rec + off);
-            default:                    return 0.0;
+            case AttrField::UserData:
+                at(Kind::U8, lasFieldOffset(f, fmt));
+                break;
+            case AttrField::GpsTime:
+                at(Kind::F64, lasFieldOffset(f, fmt));
+                break;
+            default:
+                break;                    // ScanIndex: E57-only, not a LAS field
         }
+        return d;
     }
 
     if (cloud.attrSchema() == OocAttrSchema::CanonicalE57) {
         const uint32_t mask = cloud.canonFieldMask();
         switch (f) {
-            case AttrField::Intensity: {
-                const int off = oocE57FieldOffset(mask, E57F_Intensity);
-                return off < 0 ? 0.0 : readF64(rec + off);
-            }
-            case AttrField::GpsTime: {
-                const int off = oocE57FieldOffset(mask, E57F_TimeStamp);
-                return off < 0 ? 0.0 : readF64(rec + off);
-            }
-            case AttrField::ReturnNumber: {
-                const int off = oocE57FieldOffset(mask, E57F_Returns);
-                return off < 0 ? 0.0 : static_cast<double>(static_cast<int8_t>(rec[off]));
-            }
+            case AttrField::Intensity:
+                at(Kind::F64, oocE57FieldOffset(mask, E57F_Intensity));
+                break;
+            case AttrField::GpsTime:
+                at(Kind::F64, oocE57FieldOffset(mask, E57F_TimeStamp));
+                break;
+            case AttrField::ReturnNumber:
+                at(Kind::I8, oocE57FieldOffset(mask, E57F_Returns));
+                break;
             case AttrField::NumberOfReturns: {
                 const int off = oocE57FieldOffset(mask, E57F_Returns);
-                return off < 0 ? 0.0 : static_cast<double>(static_cast<int8_t>(rec[off + 1]));
+                at(Kind::I8, off < 0 ? off : off + 1);
+                break;
             }
-            case AttrField::ScanIndex: {
-                const int off = oocE57FieldOffset(mask, E57F_ScanIndex);
-                return off < 0 ? 0.0 : readU16(rec + off);
-            }
-            default: return 0.0;
+            case AttrField::ScanIndex:
+                at(Kind::U16, oocE57FieldOffset(mask, E57F_ScanIndex));
+                break;
+            default:
+                break;
         }
+        return d;
     }
 
-    return 0.0;
+    return d;
+}
+
+double decodeAttrScalar(const OocCloud& cloud, const uint8_t* rec, AttrField f)
+{
+    return makeAttrDecoder(cloud, f)(rec);
 }
 
 void discreteFieldColor(AttrField f, int64_t value, uint8_t& r, uint8_t& g, uint8_t& b)

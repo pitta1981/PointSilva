@@ -2,6 +2,7 @@
 #include "OocCloud.h"
 #include <QString>
 #include <cstdint>
+#include <cstring>
 
 // ─────────────────────────────────────────────────────────────────────────────
 //  AttrColoring — colouring the view by a per-point attribute
@@ -55,12 +56,47 @@ bool attrFieldIsDiscrete(AttrField f);
 // or a source this build could not read losslessly).
 bool attrFieldAvailable(const OocCloud& cloud, AttrField f);
 
+// ── AttrDecoder ──────────────────────────────────────────────────────────────
+//   Where a field sits in a record, and how it is encoded, depends only on the
+//   file and the field — not on the point. Resolving that once and then
+//   decoding a few hundred thousand records with the result is what a frame
+//   coloured by attribute needs; re-deriving it for every point (schema, point
+//   format, offset table) cost more than the decode itself.
+//
+//   A default-constructed decoder, and the one built for a field the file does
+//   not carry, yield 0 for every record.
+struct AttrDecoder {
+    enum class Kind : uint8_t { None, U8, I8, U16, I16Scaled, F64, Bits };
+    Kind     kind   = Kind::None;
+    uint8_t  shift  = 0;        // Bits: value = (byte >> shift) & mask
+    uint8_t  mask   = 0;
+    uint32_t offset = 0;        // byte offset inside the record
+    double   scale  = 1.0;      // I16Scaled
+
+    double operator()(const uint8_t* rec) const {
+        const uint8_t* p = rec + offset;
+        switch (kind) {
+            case Kind::U8:   return *p;
+            case Kind::I8:   return static_cast<double>(static_cast<int8_t>(*p));
+            case Kind::U16:  { uint16_t v; std::memcpy(&v, p, 2); return v; }
+            case Kind::I16Scaled: { int16_t v; std::memcpy(&v, p, 2); return v * scale; }
+            case Kind::F64:  { double v; std::memcpy(&v, p, 8); return v; }
+            case Kind::Bits: return (*p >> shift) & mask;
+            case Kind::None: break;
+        }
+        return 0.0;
+    }
+};
+AttrDecoder makeAttrDecoder(const OocCloud& cloud, AttrField f);
+
 // Decodes field `f` out of one raw attribute record belonging to `cloud`.
 // `rec` must point at cloud.attrStride() bytes in the layout cloud.attrSchema()
 // describes (the source LAS point record for RawLas, the packed canonical
 // record for CanonicalE57 — see OocFormat.h). Returns 0 for a field the file
 // does not carry; callers colouring a whole file should check
-// attrFieldAvailable() once up front rather than per point.
+// attrFieldAvailable() once up front rather than per point — and, when
+// decoding more than a handful of records, build an AttrDecoder once instead:
+// this is makeAttrDecoder(cloud, f)(rec).
 double decodeAttrScalar(const OocCloud& cloud, const uint8_t* rec, AttrField f);
 
 // Colour for an already-decoded value of a discrete field.

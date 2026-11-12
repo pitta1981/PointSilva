@@ -28,6 +28,20 @@
 
 #ifdef HAVE_E57
 
+// libE57Format's public header uses FLT_MAX / DBL_MAX. With some toolchain
+// pairings (Homebrew LLVM 22's libc++ against the macOS 27 SDK) <cfloat> ends
+// up defining neither once <cmath> has been included first: the SDK's math.h
+// pulls <float.h> in "partial" mode, libc++'s wrapper latches its include
+// guard on that, and the later full include is skipped. The compiler's own
+// built-ins are the same values, so supply them if they are missing.
+#include <cfloat>
+#ifndef FLT_MAX
+#  define FLT_MAX __FLT_MAX__
+#endif
+#ifndef DBL_MAX
+#  define DBL_MAX __DBL_MAX__
+#endif
+
 #include <E57SimpleData.h>
 #include <QJsonObject>
 

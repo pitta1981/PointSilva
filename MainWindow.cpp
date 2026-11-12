@@ -50,6 +50,8 @@ private:
 #include <vtkCellArray.h>
 #include <vtkPolyData.h>
 #include <vtkUnsignedCharArray.h>
+#include <vtkFloatArray.h>
+#include <vtkIdTypeArray.h>
 #include <vtkPointData.h>
 #include <vtkPolyDataMapper.h>
 #include <vtkActor.h>
@@ -291,7 +293,25 @@ MainWindow::MainWindow(const QString& oocPath, QWidget* parent)
     updateStatus();          // aggiorna la status bar (es. conteggio punti/nodi visibili)
 }
 
-MainWindow::~MainWindow() = default;
+MainWindow::~MainWindow()
+{
+    // Same order as openCloud(): everything that runs work in the background
+    // against cloud_ goes first, the pools are drained, and only then may the
+    // members (cloud_ last) be destroyed. Left to the implicit member order,
+    // a selection or classification still running when the window closes
+    // would keep reading a cloud that no longer exists.
+    lodMgr_.reset();          // waits for its own node loads
+    lassoSel_.reset();
+    planeSel_.reset();
+    neighborSearch_.reset();
+    noiseFilter_.reset();
+    tressDetector_.reset();
+#ifdef HAVE_ONNXRUNTIME
+    kpconvClassifier_.reset();
+#endif
+    QThreadPool::globalInstance()->waitForDone();
+    pointMask_.reset();       // waits for a sidecar write still in flight
+}
 
 // ── VTK setup ─────────────────────────────────────────────────────────────────
 
@@ -325,6 +345,10 @@ void MainWindow::setupVtk(const QString& oocPath)
     // Stile di interazione custom (rotazione/pan/zoom "a trackball" attorno
     // alla nuvola) al posto di quello di default di VTK.
     style_ = vtkSmartPointer<PointCloudInteractorStyle>::New();
+    // Every camera change is rendered by this window's own observers (below),
+    // after the LOD has been re-picked for the new camera: the style's own
+    // render would be a second, redundant draw of the whole cloud per event.
+    style_->SetExternalRender(true);
 
     auto* iren = vtkWidget_->interactor();   // gestore eventi mouse/tastiera della render window
     iren->SetInteractorStyle(style_);
@@ -366,7 +390,17 @@ void MainWindow::setupVtk(const QString& oocPath)
         // Scatta al rilascio del mouse (fine interazione): richiede subito
         // un render a piena qualità (lo stillTimer_ fa da rete di sicurezza
         // nel caso l'evento di fine interazione non arrivi).
-        reinterpret_cast<MainWindow*>(cd)->onCameraStill();
+        //
+        // Per la rotella ogni singolo scatto è, per VTK, un'interazione
+        // completa (Start → Dolly → End): trattarne la fine come "camera
+        // ferma" ricostruirebbe la nuvola a piena qualità ad ogni scatto di
+        // uno scroll. Uno scatto è invece un frame di un gesto in corso; a
+        // piena qualità ci si arriva quando lo scroll si ferma (stillTimer_).
+        auto* self = reinterpret_cast<MainWindow*>(cd);
+        if (self->style_ && self->style_->InWheelGesture())
+            self->onCameraInteracting();
+        else
+            self->onCameraStill();
     });
     cbEnd->SetClientData(this);
 
@@ -587,7 +621,8 @@ void MainWindow::setupToolbar()
 
     unhideAllBtn_ = new QPushButton("↺ Unhide all");
     unhideAllBtn_->setToolTip("Clear all hidden/labeled flags from the point mask");
-    unhideAllBtn_->setEnabled(false);
+    // The sidecar was loaded by setupVtk(), before this button existed.
+    unhideAllBtn_->setEnabled(pointMask_ && !pointMask_->isEmpty());
     tb->addWidget(unhideAllBtn_);
     connect(unhideAllBtn_, &QPushButton::clicked, this, &MainWindow::onUnhideAll);
 
@@ -882,10 +917,12 @@ void MainWindow::setupToolbar()
 
 void MainWindow::onCameraInteracting()
 {
+    if (!lodMgr_) return;
     // Interacting mode typically favors responsiveness over visual completeness:
     // LodManager may choose coarser nodes / fewer points while camera changes.
     lodMgr_->setInteracting(true);
-    stillTimer_->start();   // (re)start debounce
+    setHighlightInteractive(true);
+    if (stillTimer_) stillTimer_->start();   // (re)start debounce
     lodMgr_->updateScene();
     renderWin_->Render();
     updateStatus();
@@ -893,21 +930,52 @@ void MainWindow::onCameraInteracting()
 
 void MainWindow::onCameraStill()
 {
+    if (!lodMgr_) return;
+    if (stillTimer_) stillTimer_->stop();    // nothing left for the debounce to do
     // Still mode requests final quality for the current viewpoint.
     lodMgr_->setInteracting(false);
+    setHighlightInteractive(false);
     lodMgr_->updateScene();
     renderWin_->Render();
     updateStatus();
 }
 
+// The selection highlight is a second actor drawn on top of the cloud. While
+// the camera moves it is swapped for a thinned copy, for the same reason the
+// cloud itself drops to the interactive budget: a highlight of several million
+// points drawn at full size on every drag frame would by itself cost more than
+// the whole LOD cloud does.
+void MainWindow::setHighlightInteractive(bool interacting)
+{
+    if (!selActor_ || !selMapperFull_) return;
+    vtkPolyDataMapper* want =
+        (interacting && selMapperLite_) ? selMapperLite_.Get() : selMapperFull_.Get();
+    if (selActor_->GetMapper() != want) selActor_->SetMapper(want);
+}
+
 // Cap on how many past views are kept — an undo trail, not an unbounded log.
 static constexpr int kMaxViewHistory = 30;
+
+// Wheel ticks closer together than this belong to the same scroll gesture.
+static constexpr qint64 kWheelGestureGapMs = 400;
 
 void MainWindow::onCameraInteractionStart()
 {
     // Fires once per mouse-driven gesture (press → drag → release), right
     // before VTK moves the camera: exactly the granularity of "one mouse
     // stroke", so one click of prevViewBtn_ undoes one gesture.
+    //
+    // A scroll gesture is the exception: every wheel tick is an interaction
+    // of its own, and one scroll would otherwise fill the whole trail with
+    // views a few percent apart. Ticks arriving in quick succession count as
+    // one gesture, saved once at its start.
+    if (style_ && style_->InWheelGesture()) {
+        const bool sameGesture = wheelClock_.isValid()
+                              && wheelClock_.elapsed() < kWheelGestureGapMs;
+        wheelClock_.start();
+        if (sameGesture) return;
+    }
+
     auto* cam = renderer_->GetActiveCamera();
     CameraState st;
     cam->GetPosition(st.pos);
@@ -982,7 +1050,11 @@ void MainWindow::onDensityToggled(bool on)
         if (!densityMap_) {
             densityMap_ = std::make_unique<DensityMap>();
             const QString sidecar = cloudPath_ + ".dens";
-            if (!densityMap_->load(sidecar)) {
+            // A sidecar that does not match this cloud's node table (left over
+            // from an earlier import under the same name) must not be used:
+            // it is indexed by node.
+            if (!densityMap_->load(sidecar)
+                || densityMap_->nodeCount() != static_cast<size_t>(cloud_->nodeCount())) {
                 // First activation computes density for the whole cloud and
                 // persists it as sidecar; subsequent runs load instantly.
                 densityMap_->compute(*cloud_);
@@ -1402,15 +1474,44 @@ void MainWindow::highlightNeighbors(const NeighborResult& result)
     renderWin_->Render();
 }
 
+// Per-node index lists are kept sorted and unique — every selector emits them
+// that way (increasing point index) and both operations below preserve it —
+// which is what lets union and difference be single linear merges. A list
+// that arrives unsorted is normalised first rather than trusted.
+static void ensureSortedUnique(std::vector<uint32_t>& v)
+{
+    if (std::is_sorted(v.begin(), v.end())
+        && std::adjacent_find(v.begin(), v.end()) == v.end())
+        return;
+    std::sort(v.begin(), v.end());
+    v.erase(std::unique(v.begin(), v.end()), v.end());
+}
+
 void MainWindow::mergeSelection(SelectionResult& base, const SelectionResult& add)
 {
     // byNode maps nodeIdx -> sorted unique local point indices.
     // Merge is per-node union with deduplication.
+    std::vector<uint32_t> merged, tmp;
     for (const auto& [nodeIdx, newIdxs] : add.byNode) {
+        if (newIdxs.empty()) continue;
         auto& existing = base.byNode[nodeIdx];
-        existing.insert(existing.end(), newIdxs.begin(), newIdxs.end());
-        std::sort(existing.begin(), existing.end());
-        existing.erase(std::unique(existing.begin(), existing.end()), existing.end());
+        ensureSortedUnique(existing);
+
+        const std::vector<uint32_t>* incoming = &newIdxs;
+        if (!std::is_sorted(newIdxs.begin(), newIdxs.end())) {
+            tmp = newIdxs;
+            ensureSortedUnique(tmp);
+            incoming = &tmp;
+        }
+        if (existing.empty()) { existing = *incoming; continue; }
+
+        merged.clear();
+        merged.reserve(existing.size() + incoming->size());
+        std::set_union(existing.begin(), existing.end(),
+                       incoming->begin(), incoming->end(),
+                       std::back_inserter(merged));
+        merged.erase(std::unique(merged.begin(), merged.end()), merged.end());
+        existing.assign(merged.begin(), merged.end());
     }
     // totalSelected is recomputed from structural truth (vector sizes) to avoid
     // drift after add/subtract chains.
@@ -1421,17 +1522,27 @@ void MainWindow::mergeSelection(SelectionResult& base, const SelectionResult& ad
 void MainWindow::subtractSelection(SelectionResult& base, const SelectionResult& sub)
 {
     // Subtraction is implemented as set difference per node.
-    // toRemove is hashed for O(1) average membership checks.
+    std::vector<uint32_t> kept, tmp;
     for (const auto& [nodeIdx, subIdxs] : sub.byNode) {
         auto it = base.byNode.find(nodeIdx);
         if (it == base.byNode.end()) continue;
-        std::unordered_set<uint32_t> toRemove(subIdxs.begin(), subIdxs.end());
         auto& existing = it->second;
-        existing.erase(
-            std::remove_if(existing.begin(), existing.end(),
-                           [&](uint32_t i) { return toRemove.count(i) > 0; }),
-            existing.end());
-        if (existing.empty()) base.byNode.erase(it);
+        ensureSortedUnique(existing);
+
+        const std::vector<uint32_t>* removing = &subIdxs;
+        if (!std::is_sorted(subIdxs.begin(), subIdxs.end())) {
+            tmp = subIdxs;
+            std::sort(tmp.begin(), tmp.end());
+            removing = &tmp;
+        }
+
+        kept.clear();
+        kept.reserve(existing.size());
+        std::set_difference(existing.begin(), existing.end(),
+                            removing->begin(), removing->end(),
+                            std::back_inserter(kept));
+        if (kept.empty()) base.byNode.erase(it);
+        else              existing.assign(kept.begin(), kept.end());
     }
     base.totalSelected = 0;
     for (const auto& [_, v] : base.byNode) base.totalSelected += v.size();
@@ -1487,13 +1598,99 @@ void MainWindow::highlightSelection(const SelectionResult& result,
 {
     // Show only points already in the LOD cache; uncached points are counted
     // in the status bar but not visualised (loading all would defeat OOC purpose).
+    struct NodeSel { const Point3f* pts; uint32_t count; const std::vector<uint32_t>* idxs; };
+    std::vector<NodeSel> nodes;
+    nodes.reserve(result.byNode.size());
     vtkIdType rawTotal = 0;
     for (auto& [nodeIdx, localIdxs] : result.byNode) {
         uint32_t cnt = 0;
-        if (lodMgr_->getNodeData(nodeIdx, cnt))
-            rawTotal += static_cast<vtkIdType>(localIdxs.size());
+        const Point3f* pts = lodMgr_->getNodeData(nodeIdx, cnt);
+        if (!pts || localIdxs.empty()) continue;
+        nodes.push_back({ pts, cnt, &localIdxs });
+        rawTotal += static_cast<vtkIdType>(localIdxs.size());
     }
-    if (rawTotal == 0) return;
+
+    // Nothing drawable: also REMOVE a highlight left over from the previous
+    // selection, which would otherwise keep showing points that are no longer
+    // selected (e.g. after a subtraction that emptied it).
+    if (rawTotal == 0) {
+        removeSelectionActor();
+        renderWin_->Render();
+        return;
+    }
+
+    // Builds the highlight geometry with at most `budget` points, each node
+    // contributing in proportion to its share of the selection, spread evenly
+    // over its selected points.
+    //
+    // Two-pass strategy:
+    // pass 1 counts drawable points in currently cached nodes (after
+    // decimation, if needed), pass 2 writes exact tuples into pre-sized VTK
+    // arrays. This avoids repeated reallocation in VTK containers.
+    auto build = [&](vtkIdType budget) -> vtkSmartPointer<vtkPolyDataMapper> {
+        const bool decimate = rawTotal > budget && budget > 0;
+
+        std::vector<size_t> takes(nodes.size());
+        vtkIdType total = 0;
+        for (size_t ni = 0; ni < nodes.size(); ++ni) {
+            const size_t n = nodes[ni].idxs->size();
+            takes[ni] = decimate
+                ? std::max<size_t>(1, static_cast<size_t>(
+                      (static_cast<double>(n) * static_cast<double>(budget))
+                      / static_cast<double>(rawTotal)))
+                : n;
+            total += static_cast<vtkIdType>(takes[ni]);
+        }
+
+        auto coords = vtkSmartPointer<vtkFloatArray>::New();
+        coords->SetNumberOfComponents(3);
+        coords->SetNumberOfTuples(total);
+        float* cp = coords->GetPointer(0);
+
+        for (size_t ni = 0; ni < nodes.size(); ++ni) {
+            const NodeSel& ns = nodes[ni];
+            const std::vector<uint32_t>& idxs = *ns.idxs;
+            const size_t n = idxs.size(), take = takes[ni];
+            for (size_t i = 0; i < take; ++i) {
+                const uint32_t li = decimate ? idxs[(i * n) / take] : idxs[i];
+                // A selection index past the node's payload cannot be drawn
+                // (and must not be read): repeat the node's first point.
+                const Point3f& p = ns.pts[li < ns.count ? li : 0];
+                *cp++ = p.x; *cp++ = p.y; *cp++ = p.z;
+            }
+        }
+
+        auto vtk_pts = vtkSmartPointer<vtkPoints>::New();
+        vtk_pts->SetData(coords);
+
+        // Single poly-vertex cell (same approach as main cloud actor)
+        // VTK poly-vertex encoding:
+        // - offsets = [0, k] means one cell spanning k point ids.
+        // - conn stores the k point ids [0..k-1].
+        // This is compact and efficient for pure point rendering.
+        auto conn = vtkSmartPointer<vtkIdTypeArray>::New();
+        conn->SetNumberOfTuples(total);
+        std::iota(conn->GetPointer(0), conn->GetPointer(0) + total, vtkIdType(0));
+
+        auto offsets = vtkSmartPointer<vtkIdTypeArray>::New();
+        offsets->SetNumberOfTuples(2);
+        offsets->SetValue(0, 0);
+        offsets->SetValue(1, total);
+
+        auto verts = vtkSmartPointer<vtkCellArray>::New();
+        verts->SetData(offsets, conn);
+
+        auto poly = vtkSmartPointer<vtkPolyData>::New();
+        poly->SetPoints(vtk_pts);
+        poly->SetVerts(verts);
+
+        // One colour for the whole actor: no per-point colour array to build,
+        // upload or keep.
+        auto mapper = vtkSmartPointer<vtkPolyDataMapper>::New();
+        mapper->SetInputData(poly);
+        mapper->SetScalarVisibility(false);
+        return mapper;
+    };
 
     // Cap the highlight actor to the same point budget the main LOD cloud
     // respects (lodMgr_->stillBudget()). Without this, a selection spanning
@@ -1503,105 +1700,48 @@ void MainWindow::highlightSelection(const SelectionResult& result,
     // whose point count is always kept within budget. That made the view
     // look "full detail" everywhere and made rendering unacceptably heavy
     // once a large selection existed.
-    const vtkIdType budget = static_cast<vtkIdType>(lodMgr_->stillBudget());
-    const bool decimate = rawTotal > budget && budget > 0;
-
-    // Two-pass strategy:
-    // pass 1 counts drawable points in currently cached nodes (after
-    // decimation, if needed), pass 2 writes exact tuples into pre-sized VTK
-    // arrays. This avoids repeated reallocation in VTK containers.
-
-    struct NodeTakeLocal { const Point3f* pts; const std::vector<uint32_t>* idxs; size_t take; };
-    std::vector<NodeTakeLocal> nodeTakes;
-    nodeTakes.reserve(result.byNode.size());
-    vtkIdType total = 0;
-    for (auto& [nodeIdx, localIdxs] : result.byNode) {
-        uint32_t cnt = 0;
-        const Point3f* pts = lodMgr_->getNodeData(nodeIdx, cnt);
-        if (!pts) continue;
-        const size_t n = localIdxs.size();
-        const size_t take = decimate
-            ? std::max<size_t>(1, static_cast<size_t>(
-                  (static_cast<double>(n) * budget) / rawTotal))
-            : n;
-        nodeTakes.push_back({ pts, &localIdxs, take });
-        total += static_cast<vtkIdType>(take);
-    }
-    if (total == 0) return;
-
-    auto vtk_pts = vtkSmartPointer<vtkPoints>::New();
-    vtk_pts->SetNumberOfPoints(total);
-
-    auto cols = vtkSmartPointer<vtkUnsignedCharArray>::New();
-    cols->SetNumberOfComponents(3);
-    cols->SetName("Colors");
-    cols->SetNumberOfTuples(total);
-
-    const unsigned char kColor[3] = {hr, hg, hb};
-    vtkIdType k = 0;
-    for (auto& nt : nodeTakes) {
-        const std::vector<uint32_t>& localIdxs = *nt.idxs;
-        const size_t n = localIdxs.size();
-        for (size_t i = 0; i < nt.take; ++i) {
-            const uint32_t li = decimate ? localIdxs[(i * n) / nt.take] : localIdxs[i];
-            const Point3f& p = nt.pts[li];
-            vtk_pts->SetPoint(k, p.x, p.y, p.z);
-            cols->SetTypedTuple(k, kColor);
-            ++k;
-        }
-    }
-
-    // Single poly-vertex cell (same approach as main cloud actor)
-    auto conn = vtkSmartPointer<vtkIdTypeArray>::New();
-    conn->SetNumberOfTuples(k);
-    std::iota(conn->GetPointer(0), conn->GetPointer(0) + k, vtkIdType(0));
-
-    auto offsets = vtkSmartPointer<vtkIdTypeArray>::New();
-    offsets->SetNumberOfTuples(2);
-    offsets->SetValue(0, 0);
-    offsets->SetValue(1, k);
-
-    auto verts = vtkSmartPointer<vtkCellArray>::New();
-    verts->SetData(offsets, conn);
-
-    // VTK poly-vertex encoding:
-    // - offsets = [0, k] means one cell spanning k point ids.
-    // - conn stores the k point ids [0..k-1].
-    // This is compact and efficient for pure point rendering.
-
-    auto selPoly = vtkSmartPointer<vtkPolyData>::New();
-    selPoly->SetPoints(vtk_pts);
-    selPoly->SetVerts(verts);
-    selPoly->GetPointData()->SetScalars(cols);
-
-    auto selMapper = vtkSmartPointer<vtkPolyDataMapper>::New();
-    selMapper->SetInputData(selPoly);
-    selMapper->SetScalarVisibility(true);
-    selMapper->SetColorModeToDirectScalars();
+    //
+    // While the camera moves the cap drops to the interactive budget, exactly
+    // as it does for the cloud (see setHighlightInteractive): the thinned copy
+    // is built here once, only when the selection is larger than that budget.
+    const vtkIdType stillBudget    = static_cast<vtkIdType>(lodMgr_->stillBudget());
+    const vtkIdType interactBudget = static_cast<vtkIdType>(lodMgr_->interactBudget());
+    selMapperFull_ = build(stillBudget);
+    selMapperLite_ = (rawTotal > interactBudget && interactBudget > 0)
+        ? build(interactBudget) : nullptr;
 
     if (!selActor_) {
         selActor_ = vtkSmartPointer<vtkActor>::New();
         renderer_->AddActor(selActor_);
     }
-    selActor_->SetMapper(selMapper);
     selActor_->GetProperty()->SetRepresentationToPoints();
     selActor_->GetProperty()->SetPointSize(4.0f);
     selActor_->GetProperty()->LightingOff();
+    selActor_->GetProperty()->SetColor(hr / 255.0, hg / 255.0, hb / 255.0);
+    selActor_->SetMapper(selMapperFull_);
+    setHighlightInteractive(lodMgr_->interacting());
     renderWin_->Render();
 }
 
-void MainWindow::clearHighlight()
+void MainWindow::removeSelectionActor()
 {
     if (selActor_) {
         renderer_->RemoveActor(selActor_);
         selActor_ = nullptr;
-        renderWin_->Render();
     }
+    selMapperFull_ = nullptr;
+    selMapperLite_ = nullptr;
+}
+
+void MainWindow::clearHighlight()
+{
+    const bool hadAny = selActor_ || neighborActor_;
+    removeSelectionActor();
     if (neighborActor_) {
         renderer_->RemoveActor(neighborActor_);
         neighborActor_ = nullptr;
-        renderWin_->Render();
     }
+    if (hadAny) renderWin_->Render();
     updateStatus();
 }
 
@@ -1684,9 +1824,12 @@ void MainWindow::updateStatus(const QString& extra)
 void MainWindow::saveMask()
 {
     if (!pointMask_ || !lodMgr_) return;
-    // Persist sidecar first, then notify LOD manager so visible actors can be
-    // re-colored/hidden according to updated mask flags.
-    pointMask_->save(cloudPath_ + ".ooc1mask");
+    // Persist the sidecar, then notify the LOD manager so visible actors can be
+    // re-colored/hidden according to updated mask flags. The write happens in
+    // the background from a snapshot of the mask as it is now: on a cloud with
+    // many classified points the sidecar is hundreds of MB, and rewriting it
+    // on this thread froze the UI after every Hide/Label.
+    pointMask_->saveAsync(cloudPath_ + ".ooc1mask");
     if (unhideAllBtn_) unhideAllBtn_->setEnabled(!pointMask_->isEmpty());
     lodMgr_->maskChanged();
     lodMgr_->updateScene();
@@ -1709,45 +1852,56 @@ void MainWindow::onLabelSelection()
 {
     if (!pointMask_ || lastSelection_.byNode.empty()) return;
 
-    int labelId = pointMask_->nextFreeLabel();
-    if (labelId < 0) {
-        updateStatus("  ⚠ All 64 label slots are full.");
-        return;
-    }
-
     // Ask for label name
     bool ok = false;
     QString name = QInputDialog::getText(this, "Label name",
-                                         "Name for this surface:",
+                                         "Name for this surface\n"
+                                         "(an existing name adds the points to that label):",
                                          QLineEdit::Normal, {}, &ok);
-    if (!ok || name.trimmed().isEmpty()) return;
+    name = name.trimmed();
+    if (!ok || name.isEmpty()) return;
 
-    // Ask for label colour
-    QColor col = QColorDialog::getColor(
-        QColor(pointMask_->label(labelId).r,
-               pointMask_->label(labelId).g,
-               pointMask_->label(labelId).b),
-        this, "Label colour");
-    if (!col.isValid()) return;
+    // A name already in use means "more points of that same class": reuse its
+    // slot and colour. Without this every Label click consumed one of the 64
+    // slots, so a classification built up in several strokes ran out of them.
+    int  labelId  = pointMask_->findLabel(name);
+    bool existing = labelId >= 0;
+    if (!existing) {
+        labelId = pointMask_->nextFreeLabel();
+        if (labelId < 0) {
+            updateStatus("  ⚠ All 64 label slots are full.");
+            return;
+        }
 
-    // Write label definition
-    LabelDef& ld = pointMask_->label(labelId);
-    QByteArray nameBytes = name.trimmed().toUtf8();
-    std::strncpy(ld.name, nameBytes.constData(), sizeof(ld.name) - 1);
-    ld.name[sizeof(ld.name) - 1] = '\0';
-    ld.r = static_cast<uint8_t>(col.red());
-    ld.g = static_cast<uint8_t>(col.green());
-    ld.b = static_cast<uint8_t>(col.blue());
+        // Ask for label colour
+        QColor col = QColorDialog::getColor(
+            QColor(pointMask_->label(labelId).r,
+                   pointMask_->label(labelId).g,
+                   pointMask_->label(labelId).b),
+            this, "Label colour");
+        if (!col.isValid()) return;
 
+        // Write label definition
+        LabelDef& ld = pointMask_->label(labelId);
+        QByteArray nameBytes = name.toUtf8();
+        std::strncpy(ld.name, nameBytes.constData(), sizeof(ld.name) - 1);
+        ld.name[sizeof(ld.name) - 1] = '\0';
+        ld.r = static_cast<uint8_t>(col.red());
+        ld.g = static_cast<uint8_t>(col.green());
+        ld.b = static_cast<uint8_t>(col.blue());
+    }
+
+    const uint64_t labelled = lastSelection_.totalSelected;   // before it is cleared
     pointMask_->applyFlags(lastSelection_, makeLabel(static_cast<uint8_t>(labelId)));
     clearHighlight();
     lastSelection_ = {};
     if (hideBtn_)  hideBtn_->setEnabled(false);
     if (labelBtn_) labelBtn_->setEnabled(false);
     saveMask();
-    updateStatus(QString("  🏷 Labeled %1 pts as \"%2\".")
-                     .arg(lastSelection_.totalSelected)
-                     .arg(name.trimmed()));
+    updateStatus(QString(existing ? "  🏷 Added %1 pts to \"%2\"."
+                                  : "  🏷 Labeled %1 pts as \"%2\".")
+                     .arg(labelled)
+                     .arg(name));
 }
 
 void MainWindow::onUnhideAll()

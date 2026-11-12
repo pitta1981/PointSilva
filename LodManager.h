@@ -10,7 +10,6 @@
 #include <algorithm>
 #include <array>
 #include <unordered_map>
-#include <unordered_set>
 #include <memory>
 #include <vector>
 #include <vtkSmartPointer.h>
@@ -55,6 +54,7 @@ public:
         lastSignature_.clear();
         interactClock_.invalidate();   // the first frame of a drag is never throttled
     }
+    bool interacting() const { return interacting_; }
 
     // ── Point budgets ─────────────────────────────────────────────────────────
     //   Max points drawn in "still" (settled camera) mode. The interact-mode
@@ -186,6 +186,8 @@ private:
     struct NodeTake {
         int      idx;
         uint32_t take;
+        float    dist = 0.f;   // camera → node bbox, carried over from the cut:
+                               // orders the load queue (nearest first)
     };
 
     // Diagnostic-only: counts of WHY each branch stopped refining, so a stall
@@ -265,6 +267,17 @@ private:
 
     void enqueueLoad(int nodeIdx);
 
+    // Issues the read-ahead hints for the nodes enqueueLoad() has queued since
+    // the last call, from the node-load pool (see the definition for why not
+    // from the caller).
+    void startPrefetch();
+    std::vector<int> pendingPrefetch_;
+
+    // Fits the camera's clipping range to the whole cloud (far) and to the
+    // focal distance (near). Runs on EVERY camera event, including the ones
+    // whose LOD re-evaluation is throttled away — see updateScene().
+    void updateClippingRange();
+
     // Interact-mode (drag) budget derived from the still-mode one: kept much
     // lower so dragging stays smooth even if the user raises the still budget.
     static int64_t interactBudgetFor(int64_t stillBudget);
@@ -294,16 +307,17 @@ private:
     //   stream, and Attribute mode degrades to Rgb for them.
     OocCloud* attrCloud_          = nullptr;
     AttrField attrField_          = AttrField::Intensity;
-    std::vector<uint8_t> attrFallbackBuf_;   // scratch: one node's records when not mmap'd
     std::vector<float>   attrScratch_;       // scratch: continuous-field values, this frame
-    std::vector<bool>    attrHasScratch_;    // parallel to attrScratch_: false where a
-                                             // label already coloured that output slot
+    std::vector<uint8_t> attrHasScratch_;    // parallel to attrScratch_: 0 where a label
+                                             // already coloured that output slot. Bytes, not
+                                             // vector<bool>: the fill threads write
+                                             // neighbouring slots concurrently.
 
     // ── Resolved-node bookkeeping ────────────────────────────────────────────
     //   Two regimes, chosen once at construction from cloud_->isMapped():
     //
     //   zero-copy (OOC1/COPC/Potree2 with a live mmap)
-    //       ready_ alone. A node is "loaded" once its pages have been faulted
+    //       nodeState_ alone. A node is "loaded" once its pages have been faulted
     //       in by the background task; the points themselves are read straight
     //       out of the mapping via nodeDataView(), so cache_ stays empty.
     //       This is what keeps the viewer's own footprint flat: the payload
@@ -311,12 +325,20 @@ private:
     //       pressure — a second copy in cache_ could not be reclaimed at all.
     //
     //   fallback (no mmap: Potree1, or a mapping that failed)
-    //       ready_ + cache_, as before: the payload is materialised into an
+    //       nodeState_ + cache_, as before: the payload is materialised into an
     //       owned vector because there is nothing stable to point at.
     //
     //   Everything above this pair goes through nodePoints(), so no caller
     //   needs to know which regime is active.
-    std::unordered_set<int> ready_;
+    //
+    //   nodeState_ is one byte per node, indexed by node: it is consulted for
+    //   every node of the cut on every frame (and for every ancestor walked
+    //   while a tile is still loading), which a hash set made measurably
+    //   slower than the arithmetic around it.
+    enum : uint8_t { kUnresolved = 0, kLoading = 1, kReady = 2 };
+    std::vector<uint8_t> nodeState_;
+    int                  loadingCount_ = 0;   // nodes currently kLoading
+    bool isReady(int nodeIdx) const { return nodeState_[static_cast<size_t>(nodeIdx)] == kReady; }
     std::unordered_map<int, std::shared_ptr<std::vector<Point3f>>> cache_;
 
     // cloud_->isMapped() sampled once: a backend cannot gain or lose its
@@ -334,14 +356,18 @@ private:
     // test the ancestor-placeholder walk needs.
     bool nodeHasPoints(int nodeIdx) const;
 
-    std::unordered_set<int> loading_;
-
     // Time since the last LOD re-evaluation, used to throttle them during a
     // drag (see updateScene). Invalid = "no drag frame evaluated yet".
     QElapsedTimer interactClock_;
 
     // Coalesces rapid onNodeReady() calls into a single rebuild+render per batch.
+    // The interval adapts to what a refresh costs (see onBatchTimeout): with a
+    // large still budget one rebuild + render can take longer than the 16 ms
+    // floor, and refreshing back to back would leave the UI thread no time for
+    // input while a view is still streaming in.
     QTimer* batchTimer_ = nullptr;
+    int     batchIntervalMs_ = 16;
+    QElapsedTimer batchClock_;       // time since the last batch refresh
 
     // Dedicated pool for enqueueLoad()'s node-load tasks, sized by
     // ICloudSource::ioThreadCount() (well above the physical core count: the
@@ -354,10 +380,56 @@ private:
     // benefit to page-fault-bound ones.
     QThreadPool nodeLoadPool_;
 
+    // Helpers for rebuildCloud()'s fill pass (CPU-bound, short-lived bursts on
+    // behalf of the UI thread, which works alongside them). Private so that a
+    // long selection or classification job occupying the global pool cannot
+    // delay a frame.
+    QThreadPool fillPool_;
+
+    // ── Geometry buffers ─────────────────────────────────────────────────────
+    //   Owned here, kept across rebuilds and only ever grown; the VTK arrays of
+    //   each frame merely wrap them (vtk…Array::SetArray with save = 1). A still
+    //   frame at a 20 M-point budget is ~380 MB of coordinates, colours and
+    //   point ids: allocating that afresh on every rebuild meant mapping and
+    //   page-faulting all of it again each time, and briefly holding two
+    //   generations at once.
+    //
+    //   Deliberately uninitialised storage (no vector: growing one would zero
+    //   the new part and copy the old, both wasted — every rebuild rewrites
+    //   everything it hands to VTK).
+    //
+    //   Declared BEFORE mapper_: the mapper's current polydata points into
+    //   these, so they must be destroyed after it.
+    template <class T> struct GrowBuffer {
+        std::unique_ptr<T[]> data;
+        size_t               capacity = 0;
+        // Storage for at least n elements; contents are lost when it grows
+        // (returns true in that case).
+        bool ensure(size_t n) {
+            if (n <= capacity) return false;
+            const size_t want = n + n / 8;       // headroom: takes creep as tiles load
+            data.reset();                        // free first: never two generations
+            data.reset(new T[want]);
+            capacity = want;
+            return true;
+        }
+    };
+    GrowBuffer<float>         coordBuf_;   // xyz per drawn point
+    GrowBuffer<unsigned char> colBuf_;     // rgb per drawn point
+    // The single poly-vertex cell's connectivity: always 0,1,2,… so any prefix
+    // of it is valid and it is only (re)written when the buffer grows.
+    GrowBuffer<int32_t>       connBuf_;
+    size_t                    connFilled_ = 0;
+
     // Single actor for the entire visible cloud
     vtkSmartPointer<vtkActor>          actor_;
     vtkSmartPointer<vtkPolyDataMapper> mapper_;
     bool actorInScene_ = false;
+
+    // Scratch for updateScene()'s ancestor fallback: take accumulated per node
+    // (indexed by node, all zero between frames) and the nodes it touched.
+    std::vector<uint32_t> takeScratch_;
+    std::vector<int>      takeTouched_;
 
     // Last rendered (node, quantised take) pairs, sorted, for change detection.
     // The take is part of the signature because it now varies continuously with

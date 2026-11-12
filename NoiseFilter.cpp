@@ -1,4 +1,6 @@
 #include "NoiseFilter.h"
+#include "ParallelFor.h"
+#include <QThreadPool>
 #include <QtConcurrent/QtConcurrent>
 #include <QFutureWatcher>
 #include <cmath>
@@ -26,7 +28,7 @@ void NoiseFilter::startDetection(float densitySigma, float blobRatioMin)
             [this, self, watcher]() {
                 if (self) {
                     running_ = false;
-                    emit detectionComplete(watcher->result());
+                    emit detectionComplete(watcher->future().takeResult());
                 }
                 watcher->deleteLater();
             });
@@ -63,27 +65,43 @@ void NoiseFilter::startDetection(float densitySigma, float blobRatioMin)
             sparseThr   = static_cast<float>(mean - densitySigma * sig);
         }
 
-        // ── Pass 2 + tree walk ────────────────────────────────────────────────
-        Result result;
+        // ── Pass 2: every leaf decided independently, in parallel ─────────────
+        // A leaf's verdict depends on nothing but its own points (and the
+        // threshold from pass 1), so the leaves are analysed concurrently, each
+        // writing its own slot; the result is assembled afterwards.
+        std::vector<int> leaves;
+        leaves.reserve(static_cast<size_t>(nLeaf));
+        for (int i = 0; i < N; ++i)
+            if (cloud->node(i).childMask == 0) leaves.push_back(i);
 
-        std::function<void(int)> traverse = [&](int nodeIdx)
-        {
+        // 0 = keep, 1 = flag every point of the leaf.
+        std::vector<uint8_t> flagged(leaves.size(), 0);
+
+        // Read-ahead (see ICloudSource::prefetchNode): this pass reads every
+        // dense leaf of the cloud, and a reader blocked on a page fault keeps
+        // one request in flight; each worker therefore also asks for a leaf a
+        // few dozen places ahead of the one it is about to analyse.
+        static constexpr int kReadAhead = 64;
+        const int nLeaves = static_cast<int>(leaves.size());
+        auto prefetch = [&](int k) {
+            if (k >= nLeaves) return;
+            const int idx = leaves[static_cast<size_t>(k)];
+            if (cloud->node(idx).pointCount >= 10
+                && density[static_cast<size_t>(idx)] >= sparseThr)
+                cloud->prefetchNode(idx);
+        };
+        for (int k = 0; k < std::min(kReadAhead, nLeaves); ++k) prefetch(k);
+
+        parallelFor(QThreadPool::globalInstance(), nLeaves,
+                    [&](int k) {
+            prefetch(k + kReadAhead);
+            const int nodeIdx = leaves[static_cast<size_t>(k)];
             const NodeDesc& nd = cloud->node(nodeIdx);
-
-            // Recurse first so leaves are processed bottom-up.
-            for (int c = 0; c < 8; ++c)
-                if (nd.childIdx[c] >= 0)
-                    traverse(nd.childIdx[c]);
-
-            // Only analyse leaf nodes.
-            if (nd.childMask != 0) return;
+            if (nd.pointCount == 0) return;
 
             // Pass 1 result: sparse leaf → flag all points without loading data.
             if (density[static_cast<size_t>(nodeIdx)] < sparseThr) {
-                std::vector<uint32_t> all(nd.pointCount);
-                std::iota(all.begin(), all.end(), 0u);
-                result.totalSelected      += nd.pointCount;
-                result.byNode[nodeIdx]     = std::move(all);
+                flagged[static_cast<size_t>(k)] = 1;
                 return;
             }
 
@@ -91,27 +109,36 @@ void NoiseFilter::startDetection(float densitySigma, float blobRatioMin)
             // PCA on < 10 points is meaningless).
             if (nd.pointCount < 10) return;
 
-            // Pass 2: load data and run PCA.
-            std::vector<Point3f> pts;
-            cloud->loadNodeData(nodeIdx, pts);
+            // Read the points in place when the file is mapped; copy otherwise.
+            std::vector<Point3f> buf;
+            const Point3f* pts = cloud->nodeDataView(nodeIdx);
+            uint32_t count = nd.pointCount;
+            if (!pts) {
+                if (!cloud->loadNodeData(nodeIdx, buf) || buf.empty()) return;
+                pts   = buf.data();
+                count = static_cast<uint32_t>(buf.size());
+            }
 
             float eval[3], centroid[3];
-            if (!pca3(pts.data(), static_cast<uint32_t>(pts.size()),
-                      eval, centroid))
+            if (!pca3(pts, count, eval, centroid))
                 return;
 
             // Eigenvalue ratio: 0 → perfectly planar/linear, 1 → spherical blob.
-            float ratio = (eval[2] > 1e-9f) ? eval[0] / eval[2] : 0.f;
+            const float ratio = (eval[2] > 1e-9f) ? eval[0] / eval[2] : 0.f;
             if (ratio < blobRatioMin) return;   // coherent surface → keep
 
-            // Blob node: flag all points.
-            std::vector<uint32_t> all(static_cast<uint32_t>(pts.size()));
-            std::iota(all.begin(), all.end(), 0u);
-            result.totalSelected   += all.size();
-            result.byNode[nodeIdx]  = std::move(all);
-        };
+            flagged[static_cast<size_t>(k)] = 1;   // blob node: flag all points
+        });
 
-        traverse(0);
+        Result result;
+        for (size_t k = 0; k < leaves.size(); ++k) {
+            if (!flagged[k]) continue;
+            const int nodeIdx = leaves[k];
+            std::vector<uint32_t> all(cloud->node(nodeIdx).pointCount);
+            std::iota(all.begin(), all.end(), 0u);
+            result.totalSelected  += all.size();
+            result.byNode[nodeIdx] = std::move(all);
+        }
         return result;
     }));
 }

@@ -1,5 +1,6 @@
 #include "LodManager.h"
 #include "CloudReader.h"
+#include "ParallelFor.h"
 #include <vtkRenderer.h>
 #include <vtkCamera.h>
 #include <vtkMath.h>
@@ -10,15 +11,24 @@
 #include <vtkPolyData.h>
 #include <vtkFloatArray.h>
 #include <vtkIdTypeArray.h>
+#include <vtkTypeInt32Array.h>
 #include <vtkUnsignedCharArray.h>
 #include <vtkPointData.h>
 #include <vtkPolyDataMapper.h>
 #include <vtkActor.h>
+#include <vtkOpenGLActor.h>
+#include <vtkObjectFactory.h>
+#include <vtkInformation.h>
+#include <vtkInformationVector.h>
+#include <vtkInformationDoubleVectorKey.h>
+#include <vtkInformationInformationVectorKey.h>
 #include <vtkProperty.h>
 #include <QtConcurrent/QtConcurrent>
 #include <QFutureWatcher>
 #include <QDebug>
+#include <QThread>
 #include <algorithm>
+#include <atomic>
 #include <climits>
 #include <cmath>
 #include <limits>
@@ -102,6 +112,73 @@ static constexpr qint64  kInteractMinUpdateMs = 33;
 // them deeply is cheap and the sparse-tile transient collapses to one round.
 static constexpr int     kMaxConcurrent   = ICloudSource::kMaxLoadsInFlight;
 
+// Bounds of the interval between two refreshes while tiles are streaming in
+// (see onBatchTimeout): one display frame at best, a quarter of a second at
+// worst — past that, progressive refinement stops reading as progressive.
+static constexpr qint64  kBatchMinMs = 16;
+static constexpr qint64  kBatchMaxMs = 250;
+
+// ── What the viewer already knows, handed to VTK ─────────────────────────────
+//
+//   After every rebuild VTK asks two questions about the new geometry, and
+//   answers each of them by scanning every point:
+//
+//     • the actor's bounds — for the frustum-coverage culler on each render and
+//       for the interactor style's clipping-range reset. vtkPolyData derives
+//       them by walking the cell array and looking up every point it references;
+//     • the per-component range of the coordinate array — to decide whether the
+//       vertex buffer needs a shift/scale to stay precise far from the origin.
+//
+//   On a 7 M-point still frame those two scans were over half of the time the
+//   first render after a rebuild took. Both answers are available for free:
+//   every drawn point lies inside the bounding box of its octree node, so the
+//   union of the drawn nodes' boxes is a (slightly conservative) bound on both.
+
+// The cloud's actor, with bounds supplied by LodManager instead of derived from
+// the point data. Falls back to the stock behaviour until bounds are set.
+class CloudActor : public vtkOpenGLActor
+{
+public:
+    static CloudActor* New();
+    vtkTypeMacro(CloudActor, vtkOpenGLActor)
+
+    void SetKnownBounds(const double b[6]) {
+        std::copy_n(b, 6, known_);
+        haveKnown_ = true;
+    }
+
+    using Superclass::GetBounds;
+    double* GetBounds() override {
+        if (!haveKnown_) return Superclass::GetBounds();
+        std::copy_n(known_, 6, this->Bounds);
+        return this->Bounds;
+    }
+
+protected:
+    CloudActor() = default;
+    ~CloudActor() override = default;
+
+private:
+    double known_[6]  = { 0, 0, 0, 0, 0, 0 };
+    bool   haveKnown_ = false;
+};
+vtkStandardNewMacro(CloudActor)
+
+// Records `ranges` (min,max per component) as the array's cached component
+// ranges, which is where vtkDataArray::GetRange() looks before computing them.
+// VTK drops this cache whenever the array is modified, so this must come after
+// the array's last change. Purely a hint: a VTK that does not consult the cache
+// simply computes the ranges itself, as it did before.
+static void seedComponentRanges(vtkDataArray* a, const double* ranges)
+{
+    const int nc = a->GetNumberOfComponents();
+    vtkNew<vtkInformationVector> per;
+    per->SetNumberOfInformationObjects(nc);
+    for (int c = 0; c < nc; ++c)
+        per->GetInformationObject(c)->Set(vtkDataArray::COMPONENT_RANGE(), ranges + 2 * c, 2);
+    a->GetInformation()->Set(vtkDataArray::PER_COMPONENT(), per);
+}
+
 // ── warmPages ────────────────────────────────────────────────────────────────
 //   Faults a node's mapped payload into RAM by touching it, without copying it
 //   anywhere. This is what "loading a node" means in the zero-copy regime: the
@@ -116,15 +193,19 @@ static constexpr int     kMaxConcurrent   = ICloudSource::kMaxLoadsInFlight;
 //
 //   `volatile` on the accumulator is load-bearing: without it the compiler is
 //   free to delete the whole loop, since nothing observable depends on it.
-static void warmPages(const Point3f* pts, uint32_t count)
+static void warmBytes(const void* data, size_t bytes)
 {
-    if (!pts || count == 0) return;
-    const char*  base  = reinterpret_cast<const char*>(pts);
-    const size_t bytes = static_cast<size_t>(count) * sizeof(Point3f);
+    if (!data || bytes == 0) return;
+    const char* base = static_cast<const char*>(data);
     volatile char sink = 0;
     for (size_t off = 0; off < bytes; off += 4096) sink ^= base[off];
     sink ^= base[bytes - 1];       // last partial page
     (void)sink;
+}
+
+static void warmPages(const Point3f* pts, uint32_t count)
+{
+    warmBytes(pts, static_cast<size_t>(count) * sizeof(Point3f));
 }
 
 // ── Still-mode point budget: sizing ─────────────────────────────────────────
@@ -182,6 +263,15 @@ LodManager::LodManager(ICloudSource* cloud, vtkRenderer* renderer, QObject* pare
     // of QThreadPool::globalInstance().
     nodeLoadPool_.setMaxThreadCount(ICloudSource::ioThreadCount());
 
+    // rebuildCloud()'s helpers: the UI thread takes part in the fill itself,
+    // so one worker per remaining core. Threads are kept alive between frames
+    // (a rebuild can follow the previous one within milliseconds).
+    fillPool_.setMaxThreadCount(std::max(1, QThread::idealThreadCount() - 1));
+    fillPool_.setExpiryTimeout(-1);
+
+    nodeState_.assign(static_cast<size_t>(cloud_->nodeCount()), uint8_t{kUnresolved});
+    takeScratch_.assign(static_cast<size_t>(cloud_->nodeCount()), 0u);
+
     // Decided once: a backend either has a live mapping for the whole session
     // or never gets one. Everything downstream branches on this instead of
     // re-asking, and nodePoints() is on the per-frame path.
@@ -201,7 +291,7 @@ LodManager::LodManager(ICloudSource* cloud, vtkRenderer* renderer, QObject* pare
     mapper_->SetScalarVisibility(true);
     mapper_->SetColorModeToDirectScalars();   // i colori RGB per punto vengono usati così come sono, senza mappatura tramite lookup table
 
-    actor_ = vtkSmartPointer<vtkActor>::New();
+    actor_ = vtkSmartPointer<CloudActor>::New();   // see CloudActor above
     actor_->SetMapper(mapper_);
     actor_->GetProperty()->SetRepresentationToPoints();  // disegna solo punti, non triangoli/wireframe
     actor_->GetProperty()->SetPointSize(2.0f);
@@ -226,7 +316,7 @@ LodManager::LodManager(ICloudSource* cloud, vtkRenderer* renderer, QObject* pare
     // un solo rebuild dopo 16ms, quando probabilmente sono arrivati tutti.
     batchTimer_ = new QTimer(this);
     batchTimer_->setSingleShot(true);
-    batchTimer_->setInterval(16);
+    batchTimer_->setInterval(kBatchMinMs);
     connect(batchTimer_, &QTimer::timeout, this, &LodManager::onBatchTimeout);
 }
 
@@ -259,6 +349,15 @@ void LodManager::updateScene()
     // massimo ogni kInteractMinUpdateMs e per i frame intermedi si lascia in
     // scena quella corrente (che resta comunque corretta: i punti sono in
     // coordinate mondo, è la camera a muoversi).
+    //
+    // Il clipping range va invece aggiornato SEMPRE, anche per i frame la cui
+    // rivalutazione viene saltata: è la camera a essersi mossa, e il frame
+    // intermedio viene comunque disegnato. Saltarlo lasciava a quei frame il
+    // near plane calcolato da VTK sui bounds dell'attore corrente, che zoomando
+    // molto può tagliare proprio i punti inquadrati.
+    if (cloud_->nodeCount() == 0) return;
+    updateClippingRange();
+
     if (interacting_ && interactClock_.isValid()
         && interactClock_.elapsed() < kInteractMinUpdateMs)
         return;
@@ -284,44 +383,6 @@ void LodManager::updateScene()
     vi.vpW = static_cast<float>(vwsz[0]);
     const double aspect = (vi.vpH > 0.0f)
         ? static_cast<double>(vi.vpW) / static_cast<double>(vi.vpH) : 1.0;
-
-    // Reset clipping range from the FULL cloud AABB, not from the current
-    // actor bounds (which only cover the active LOD subset).
-    // Without this, VTK tightens the far plane on each Render() call based
-    // on current actor bounds → GetFrustumPlanes() returns a shorter far
-    // plane → far nodes fail the frustum test → actor bounds shrink further
-    // → feedback loop that progressively hides nodes in distant areas.
-    // Va fatto usando la bbox dell'INTERA nuvola (nota fin dal load()) e non
-    // quella dell'actor corrente, altrimenti il volume di vista si restringe
-    // progressivamente ad ogni frame (feedback loop) e la nuvola sparirebbe
-    // a pezzi mano a mano che ci si allontana.
-    {
-        const float* gb0 = cloud_->globalBmin();
-        const float* gb1 = cloud_->globalBmax();
-        renderer_->ResetCameraClippingRange(
-            gb0[0], gb1[0], gb0[1], gb1[1], gb0[2], gb1[2]);
-
-        // Il near plane appena calcolato è una frazione FISSA dell'estensione
-        // dell'INTERA nuvola (via la tolleranza del renderer), non della
-        // distanza reale dalla geometria inquadrata: per questa nuvola resta
-        // ~0.1% del far plane indipendentemente da quanto la camera si
-        // avvicini. Zoomando molto su un dettaglio, la distanza vera scende
-        // facilmente sotto quel valore — a quel punto il near plane taglia
-        // (in GPU, e anche nel nostro stesso test inFrustum più sotto, che
-        // usa gli stessi piani) proprio i punti che si vuole vedere: il
-        // modello sembra sparire di colpo, tanto più repentino quanto più si
-        // era zoomati (più "in dettaglio") quando si supera la soglia. Si
-        // stringe quindi il near in base alla distanza camera→focal point
-        // (il centro dell'inquadratura, cioè ciò che si sta davvero
-        // guardando), lasciando il far invariato: è lui a dover restare
-        // legato alla bbox globale per evitare il feedback loop descritto
-        // sopra, il near invece deve seguire lo zoom.
-        const double focalDist = cam->GetDistance();
-        const double nearWanted = std::max(focalDist * 1e-3, 1e-6);
-        double* range = cam->GetClippingRange();
-        if (nearWanted < range[0])
-            cam->SetClippingRange(nearWanted, range[1]);
-    }
 
     cam->GetPosition(vi.camPos);
 
@@ -358,6 +419,11 @@ void LodManager::updateScene()
 
     static const bool dbg = qEnvironmentVariableIsSet("OOC_LOD_DEBUG");
 
+    // Diagnostica (solo con OOC_LOD_DEBUG): dove va il tempo di questa chiamata.
+    QElapsedTimer phaseClock;
+    qint64 nsCut = 0, nsFallback = 0;
+    if (dbg) phaseClock.start();
+
     // ── 1. Taglio dell'octree: sola geometria, nessun budget ─────────────────
     // Si decide, in astratto (senza guardare cosa è già in RAM e senza ancora
     // guardare il budget), a QUALE LIVELLO fermarsi in ogni zona della vista:
@@ -378,6 +444,7 @@ void LodManager::updateScene()
     std::vector<NodeTake> takes;
     LodManager::BudgetStats budStats;
     assignTakes(cut, budget, takes, budStats);
+    if (dbg) nsCut = phaseClock.nsecsElapsed();
 
     // ── 3. Renderable set con ripiego sull'antenato ──────────────────────────
     //
@@ -400,8 +467,16 @@ void LodManager::updateScene()
     // rimpiazza (e sommato a quello degli altri fratelli nella stessa
     // situazione): l'antenato copre il loro volume, quindi deve disegnare
     // altrettanti punti — al più quanti ne possiede davvero.
-    std::unordered_map<int, uint32_t> takeByNode;
-    takeByNode.reserve(takes.size() * 2);
+    // L'accumulo dei take per nodo usa takeScratch_ (un contatore per nodo,
+    // indicizzato per nodo e tutto a zero fra un frame e l'altro) più l'elenco
+    // dei nodi toccati: stesso risultato di una mappa hash, senza il suo costo
+    // su ogni nodo del taglio ad ogni frame.
+    takeTouched_.clear();
+    auto addTake = [this](int idx, uint32_t t) {
+        uint32_t& acc = takeScratch_[static_cast<size_t>(idx)];
+        if (acc == 0) takeTouched_.push_back(idx);
+        acc += t;
+    };
 
     // I caricamenti asincroni in volo sono limitati (kMaxConcurrent, vedi
     // enqueueLoad): su una vista con centinaia/migliaia di nodi voluti ma non
@@ -414,15 +489,12 @@ void LodManager::updateScene()
     // cui l'attesa del caricamento si nota di più. Senza questo, una zona
     // vicina alla camera può restare rada per diversi secondi mentre lo
     // stesso numero di slot viene speso su nodi lontani e meno rilevanti.
-    {
-        std::unordered_map<int, float> distByIdx;
-        distByIdx.reserve(cut.size() * 2);
-        for (const CutNode& c : cut) distByIdx[c.idx] = c.dist;
-        std::sort(takes.begin(), takes.end(),
-                  [&](const NodeTake& a, const NodeTake& b) {
-                      return distByIdx[a.idx] < distByIdx[b.idx];
-                  });
-    }
+    // (La distanza viaggia dentro NodeTake: il confronto dell'ordinamento è
+    // una lettura di campo, non due ricerche in una mappa.)
+    std::sort(takes.begin(), takes.end(),
+              [](const NodeTake& a, const NodeTake& b) {
+                  return a.dist < b.dist || (a.dist == b.dist && a.idx < b.idx);
+              });
 
     // Diagnostica opzionale (export OOC_LOD_DEBUG=1): conta quante delle tile
     // volute NON sono ancora caricate e vengono quindi disegnate tramite
@@ -434,21 +506,21 @@ void LodManager::updateScene()
 
     for (const NodeTake& t : takes) {
         if (t.take == 0) continue;
-        if (ready_.count(t.idx)) {
+        if (isReady(t.idx)) {
             // Già in cache: si può mostrare esattamente il nodo desiderato.
-            takeByNode[t.idx] += t.take;
+            addTake(t.idx, t.take);
         } else {
             ++substituted;
             // Walk up the tree to find the finest ancestor that actually has
-            // points to draw.  Il test è nodeHasPoints(), non la sola presenza
-            // in ready_: "ready" significa solo "risolto, nessun caricamento
+            // points to draw.  Il test è nodeHasPoints(), non il solo stato
+            // "ready": "ready" significa solo "risolto, nessun caricamento
             // pendente", e può valere anche per un nodo tornato vuoto. Un
             // antenato vuoto come ripiego non disegnerebbe niente, lasciando un
             // buco proprio dove serviva la copertura grossolana.
             int anc = cloud_->parentOf(t.idx);
             while (anc >= 0 && !nodeHasPoints(anc))
                 anc = cloud_->parentOf(anc);
-            if (anc >= 0) takeByNode[anc] += t.take;
+            if (anc >= 0) addTake(anc, t.take);
 
             // Avvia il caricamento asincrono del nodo desiderato, se non è
             // già in corso: quando arriverà (onNodeReady) sostituirà
@@ -462,22 +534,29 @@ void LodManager::updateScene()
             // avrà già superato. Si tengono gli antenati grossolani e si
             // raffina quando la camera si ferma (onCameraStill → updateScene
             // con interacting_ = false), che arriva dopo 120 ms di quiete.
-            if (!interacting_ && !loading_.count(t.idx))
+            if (!interacting_
+                && nodeState_[static_cast<size_t>(t.idx)] == kUnresolved)
                 enqueueLoad(t.idx);
         }
     }
 
+    // Avvia le letture anticipate dell'intera ondata appena accodata.
+    startPrefetch();
+
     // Un nodo non può disegnare più punti di quanti ne possiede: la somma dei
     // take trasferiti sull'antenato può benissimo superare il suo pointCount.
-    std::vector<NodeTake> renderable;
-    renderable.reserve(takeByNode.size());
-    for (const auto& kv : takeByNode) {
-        const uint32_t avail = cloud_->node(kv.first).pointCount;
-        renderable.push_back(NodeTake{ kv.first, std::min(kv.second, avail) });
-    }
     // Ordinati per indice: serve al confronto con la firma del frame precedente.
-    std::sort(renderable.begin(), renderable.end(),
-              [](const NodeTake& a, const NodeTake& b) { return a.idx < b.idx; });
+    std::sort(takeTouched_.begin(), takeTouched_.end());
+    std::vector<NodeTake> renderable;
+    renderable.reserve(takeTouched_.size());
+    for (int idx : takeTouched_) {
+        uint32_t& acc = takeScratch_[static_cast<size_t>(idx)];
+        const uint32_t avail = cloud_->node(idx).pointCount;
+        renderable.push_back(NodeTake{ idx, std::min(acc, avail) });
+        acc = 0;                       // lascia lo scratch pulito per il prossimo frame
+    }
+
+    if (dbg) nsFallback = phaseClock.nsecsElapsed() - nsCut;
 
     if (dbg) {
         qInfo("[lod] cut=%zu substituted-by-ancestor=%d loading=%zu cached=%zu "
@@ -485,7 +564,7 @@ void LodManager::updateScene()
               "overshoot=%.2f lambda=%.1f near/far-coverage=%.2f/%.2f "
               "interacting=%d | stop: leaf=%d coverage=%d nokids=%d availCap=%d nodeCap=%d "
               "| level=[%d..%d]",
-              cut.size(), substituted, loading_.size(), cache_.size(),
+              cut.size(), substituted, static_cast<size_t>(loadingCount_), cache_.size(),
               static_cast<double>(vi.vpW), static_cast<double>(vi.vpH),
               static_cast<double>(spacing),
               static_cast<long long>(budget),
@@ -532,7 +611,11 @@ void LodManager::updateScene()
     // Qui avviene la fusione vera e propria dei nodi scelti in un'unica
     // geometria VTK (vedi rebuildCloud più sotto): è l'ultimo passo prima
     // che i punti siano effettivamente pronti per essere disegnati.
+    if (dbg) phaseClock.restart();
     const size_t drawn = rebuildCloud(renderable);
+    if (dbg)
+        qInfo("[lod] time: cut+budget %.2f ms, fallback+enqueue %.2f ms, rebuild %.2f ms (%zu pts)",
+              nsCut / 1e6, nsFallback / 1e6, phaseClock.nsecsElapsed() / 1e6, drawn);
 
     if (!actorInScene_) {
         renderer_->AddActor(actor_);
@@ -550,6 +633,47 @@ void LodManager::updateScene()
     // qui, cioè solo quando l'insieme dei nodi disegnati è cambiato, così
     // durante un drag che non cambia la selezione non costa nulla.
     if (showBoxes_) rebuildBoxes(renderable, vi.frustum);
+}
+
+// ── Clipping range ───────────────────────────────────────────────────────────
+void LodManager::updateClippingRange()
+{
+    auto* cam = renderer_->GetActiveCamera();
+
+    // Reset clipping range from the FULL cloud AABB, not from the current
+    // actor bounds (which only cover the active LOD subset).
+    // Without this, VTK tightens the far plane on each Render() call based
+    // on current actor bounds → GetFrustumPlanes() returns a shorter far
+    // plane → far nodes fail the frustum test → actor bounds shrink further
+    // → feedback loop that progressively hides nodes in distant areas.
+    // Va fatto usando la bbox dell'INTERA nuvola (nota fin dal load()) e non
+    // quella dell'actor corrente, altrimenti il volume di vista si restringe
+    // progressivamente ad ogni frame (feedback loop) e la nuvola sparirebbe
+    // a pezzi mano a mano che ci si allontana.
+    const float* gb0 = cloud_->globalBmin();
+    const float* gb1 = cloud_->globalBmax();
+    renderer_->ResetCameraClippingRange(
+        gb0[0], gb1[0], gb0[1], gb1[1], gb0[2], gb1[2]);
+
+    // Il near plane appena calcolato è una frazione FISSA dell'estensione
+    // dell'INTERA nuvola (via la tolleranza del renderer), non della
+    // distanza reale dalla geometria inquadrata: per questa nuvola resta
+    // ~0.1% del far plane indipendentemente da quanto la camera si
+    // avvicini. Zoomando molto su un dettaglio, la distanza vera scende
+    // facilmente sotto quel valore — a quel punto il near plane taglia
+    // (in GPU, e anche nel nostro stesso test inFrustum, che usa gli stessi
+    // piani) proprio i punti che si vuole vedere: il modello sembra sparire
+    // di colpo, tanto più repentino quanto più si era zoomati (più "in
+    // dettaglio") quando si supera la soglia. Si stringe quindi il near in
+    // base alla distanza camera→focal point (il centro dell'inquadratura,
+    // cioè ciò che si sta davvero guardando), lasciando il far invariato: è
+    // lui a dover restare legato alla bbox globale per evitare il feedback
+    // loop descritto sopra, il near invece deve seguire lo zoom.
+    const double focalDist  = cam->GetDistance();
+    const double nearWanted = std::max(focalDist * 1e-3, 1e-6);
+    double* range = cam->GetClippingRange();
+    if (nearWanted < range[0])
+        cam->SetClippingRange(nearWanted, range[1]);
 }
 
 // ── Coverage-driven octree cut ───────────────────────────────────────────────
@@ -602,54 +726,49 @@ void LodManager::selectCut(const ViewInfo& vi, float spacingPx, int64_t availCap
     //                                    quanto la vista richieda
     // Si raffina sempre per primo il nodo che a video risulta più povero
     // rispetto a ciò che servirebbe.
-    struct Item { float hunger; float need; float dist; int idx; };
+    //
+    // Il taglio in costruzione vive direttamente in `cut`: ogni nodo vi entra
+    // una volta sola (keep) e la coda ne porta la POSIZIONE, così "togliere il
+    // padre" è marcare il suo slot come morto (idx = -1) e non una
+    // cancellazione da una mappa hash. Gli slot morti si compattano alla fine.
+    struct Item { float hunger; int slot; };
     struct Less { bool operator()(const Item& a, const Item& b) const {
         return a.hunger < b.hunger;            // max-heap: hungriest on top
     }};
     std::priority_queue<Item, std::vector<Item>, Less> pq;
 
-    // Costruisce l'elemento di coda per un nodo. Tutto ciò che serve è nei
-    // METADATI (bbox + pointCount): nessun punto viene letto qui.
-    auto makeItem = [&](int idx) {
-        const NodeDesc& n = cloud_->node(idx);
-        float dist = 0.f;
-        const float area = projectedScreenAreaPx(n, vi, dist);
-        const float need = std::max(1.0f, area * ptsPerPx2);
-        const float hunger = need / static_cast<float>(std::max(1u, n.pointCount));
-        return Item{ hunger, need, dist, idx };
-    };
-
-    // Working set = nodes currently chosen to render.  A node leaves the set
-    // only when it is refined into its children.
-    // "chosen" è lo stato corrente del taglio: all'inizio è solo {radice}
-    // (copertura totale, massimo grossolana) e viene via via raffinato.
-    std::unordered_map<int, CutNode> chosen;
-    chosen.reserve(2048);
+    cut.reserve(2048);
+    int dead = 0;                              // slot marcati morti finora
 
     // usedAvail: punti che il taglio CONTIENE (non quelli che disegnerà). È la
     // grandezza che determina quanto si legge da disco e quanto lavoro fa il
     // rebuild, quindi è quella da tenere sotto controllo.
     int64_t usedAvail = 0;
 
-    auto keep = [&](const Item& it) {
-        const uint32_t avail = cloud_->node(it.idx).pointCount;
-        chosen[it.idx] = CutNode{ it.idx, it.need, it.dist, avail };
-        usedAvail += static_cast<int64_t>(avail);
-        pq.push(it);
+    // Aggiunge un nodo al taglio. Tutto ciò che serve è nei METADATI (bbox +
+    // pointCount): nessun punto viene letto qui.
+    auto keep = [&](int idx) {
+        const NodeDesc& n = cloud_->node(idx);
+        float dist = 0.f;
+        const float area = projectedScreenAreaPx(n, vi, dist);
+        const float need = std::max(1.0f, area * ptsPerPx2);
+        const float hunger = need / static_cast<float>(std::max(1u, n.pointCount));
+        const int slot = static_cast<int>(cut.size());
+        cut.push_back(CutNode{ idx, need, dist, n.pointCount });
+        usedAvail += static_cast<int64_t>(n.pointCount);
+        pq.push(Item{ hunger, slot });
     };
 
-    keep(makeItem(0));
+    keep(0);
 
     // Ciclo greedy: ad ogni iterazione si estrae il nodo più affamato e si
     // decide se "va bene così" (rimane nel taglio finale) oppure se conviene
     // sostituirlo con i suoi figli (più dettaglio, stessa area coperta).
     while (!pq.empty()) {
         const Item it = pq.top(); pq.pop();
-        const NodeDesc& nd = cloud_->node(it.idx);
-
-        // Il nodo potrebbe essere già stato sostituito da un'iterazione
-        // precedente (non succede oggi, ma la coda non viene mai ripulita).
-        if (!chosen.count(it.idx)) continue;
+        const int   nodeIdx  = cut[static_cast<size_t>(it.slot)].idx;
+        const float nodeNeed = cut[static_cast<size_t>(it.slot)].need;
+        const NodeDesc& nd = cloud_->node(nodeIdx);
 
         // Una foglia non ha figli: non si può scendere oltre, qualunque sia
         // la necessità.
@@ -705,7 +824,7 @@ void LodManager::selectCut(const ViewInfo& vi, float spacingPx, int64_t availCap
         // PARTE VISIBILE troppo presto, con nodi vicini/laterali disegnati
         // troppo radi o del tutto assenti — bug osservato dopo il rework.
         if ((nk == nExisting && kidsPts <= static_cast<int64_t>(nd.pointCount)) ||
-            static_cast<double>(it.need) <=
+            static_cast<double>(nodeNeed) <=
                 std::sqrt(static_cast<double>(nd.pointCount) *
                           static_cast<double>(kidsPts))) {
             if (stats) ++stats->stopCoverage;
@@ -729,7 +848,7 @@ void LodManager::selectCut(const ViewInfo& vi, float spacingPx, int64_t availCap
         // Guard rail: il taglio non è più limitato dal budget (è pura
         // geometria), quindi ha bisogno di un tetto suo per il caso
         // patologico di una camera dentro un sottoalbero molto profondo.
-        if (static_cast<int>(chosen.size()) + nk - 1 > kMaxCutNodes) {
+        if (static_cast<int>(cut.size()) - dead + nk - 1 > kMaxCutNodes) {
             if (stats) stats->stopNodeCap = true;
             break;
         }
@@ -738,17 +857,19 @@ void LodManager::selectCut(const ViewInfo& vi, float spacingPx, int64_t availCap
         // Il nodo padre esce dal taglio, i suoi figli (che coprono la STESSA
         // area, solo con più dettaglio) entrano al suo posto e tornano in coda
         // per essere eventualmente raffinati ulteriormente al prossimo giro.
-        chosen.erase(it.idx);
+        cut[static_cast<size_t>(it.slot)].idx = -1;
+        ++dead;
         usedAvail -= static_cast<int64_t>(nd.pointCount);
-        for (int j = 0; j < nk; ++j) keep(makeItem(kids[j]));
+        for (int j = 0; j < nk; ++j) keep(kids[j]);
     }
 
-    // "chosen" alla fine del ciclo è il taglio definitivo per questo frame:
+    // Tolti gli slot morti, `cut` è il taglio definitivo per questo frame:
     // copre tutto il volume visibile (nessun buco, ogni area ha ALMENO il suo
     // nodo più grossolano) e porta con sé, per ogni nodo, quanti punti
     // servirebbero e a che distanza si trova — i due ingredienti di assignTakes().
-    cut.reserve(chosen.size());
-    for (const auto& kv : chosen) cut.push_back(kv.second);
+    cut.erase(std::remove_if(cut.begin(), cut.end(),
+                             [](const CutNode& c) { return c.idx < 0; }),
+              cut.end());
 
     if (stats) {
         int minLv = INT_MAX, maxLv = -1;
@@ -815,7 +936,7 @@ void LodManager::assignTakes(const std::vector<CutNode>& cut, int64_t budget,
     if (desired <= budget) {
         for (const CutNode& c : cut) {
             const int64_t t = capOf(c);
-            if (t > 0) takes.push_back(NodeTake{ c.idx, static_cast<uint32_t>(t) });
+            if (t > 0) takes.push_back(NodeTake{ c.idx, static_cast<uint32_t>(t), c.dist });
         }
         bs.granted = desired;
         return;
@@ -850,7 +971,7 @@ void LodManager::assignTakes(const std::vector<CutNode>& cut, int64_t budget,
             int64_t t = static_cast<int64_t>(static_cast<double>(flo[i]) * k);
             t = std::clamp<int64_t>(t, std::min<int64_t>(1, cap[i]), cap[i]);
             if (t > 0) {
-                takes.push_back(NodeTake{ cut[i].idx, static_cast<uint32_t>(t) });
+                takes.push_back(NodeTake{ cut[i].idx, static_cast<uint32_t>(t), cut[i].dist });
                 granted += t;
             }
         }
@@ -885,7 +1006,7 @@ void LodManager::assignTakes(const std::vector<CutNode>& cut, int64_t budget,
     for (size_t i = 0; i < cut.size(); ++i) {
         const int64_t t = std::clamp(static_cast<int64_t>(lambda * w[i]), flo[i], cap[i]);
         if (t > 0) {
-            takes.push_back(NodeTake{ cut[i].idx, static_cast<uint32_t>(t) });
+            takes.push_back(NodeTake{ cut[i].idx, static_cast<uint32_t>(t), cut[i].dist });
             granted += t;
         }
         // Copertura = punti concessi / punti che servirebbero a schermo. È
@@ -1035,6 +1156,80 @@ bool LodManager::inFrustum(const float* bmin, const float* bmax,
     return true;
 }
 
+// ── Which points of a node get drawn ─────────────────────────────────────────
+//   Calls put(pointIndex, flag) for exactly `take` of the node's visible
+//   points, in increasing index order, spread evenly over the node (a prefix
+//   would follow the file's scan order, which is spatially correlated, and
+//   show up as stripes).
+//
+//   Three cases, cheapest first. The point of telling them apart is that the
+//   cost of the first two is proportional to the points DRAWN, not to the
+//   points the node holds — and a node that has merely been labelled is the
+//   second case, not the third. Only a node with points actually hidden needs
+//   the full scan, because only there the set of drawable indices is not known
+//   in advance.
+namespace {
+
+struct DrawSlice {
+    int            idx;        // node
+    const Point3f* pts;
+    const uint8_t* flags;      // PointMask flags of the node, or nullptr
+    uint32_t       count;      // points the node holds
+    uint32_t       visible;    // … of which not hidden
+    uint32_t       take;       // … of which drawn this frame (≤ visible)
+    size_t         out;        // index of its first output point
+};
+
+// (Not named "emit": that is a Qt macro, and it expands to nothing.)
+template <class Put>
+inline void forEachDrawn(const DrawSlice& s, Put&& put)
+{
+    const uint32_t take = s.take;
+    if (take == 0) return;
+
+    if (s.visible == s.count) {
+        // No hidden point: the k-th drawn point is ⌊k·count / take⌋. Stepped
+        // incrementally (q, r = divmod(count, take); carry on the remainder),
+        // which yields that same sequence without a division per point.
+        const uint32_t q = s.count / take;
+        const uint32_t r = s.count % take;
+        uint32_t j = 0, err = 0;
+        if (!s.flags) {
+            for (uint32_t k = 0; k < take; ++k) {
+                put(j, uint8_t{0});
+                j += q; err += r;
+                if (err >= take) { err -= take; ++j; }
+            }
+        } else {
+            for (uint32_t k = 0; k < take; ++k) {
+                put(j, s.flags[j]);
+                j += q; err += r;
+                if (err >= take) { err -= take; ++j; }
+            }
+        }
+        return;
+    }
+
+    // Hidden points present: walk the node and keep `take` of its `visible`
+    // points, Bresenham-style. The i-th visible point (i from 0) is kept iff
+    // ⌊(i+1)·take / visible⌋ ≠ ⌊i·take / visible⌋, i.e. iff adding `take` to
+    // the running remainder (i·take mod visible) reaches `visible`.
+    const uint32_t visible = s.visible;
+    uint32_t rem = 0, emitted = 0;
+    for (uint32_t j = 0; j < s.count && emitted < take; ++j) {
+        const uint8_t flag = s.flags[j];
+        if (flag & kFlagHidden) continue;
+        rem += take;
+        if (rem >= visible) {
+            rem -= visible;
+            put(j, flag);
+            ++emitted;
+        }
+    }
+}
+
+} // namespace
+
 // ── Single-actor cloud rebuild ────────────────────────────────────────────────
 //
 //   Merges the given (node, take) pairs into a single vtkPolyData, drawing
@@ -1046,8 +1241,13 @@ bool LodManager::inFrustum(const float* bmin, const float* bmax,
 //   of each node was fixed upstream by assignTakes() on metadata alone. All
 //   that is left here is honouring it while the mask is applied — hidden points
 //   are skipped and labeled points are rendered with the label colour instead
-//   of the original RGB. Two passes are needed: the first counts visible points
-//   (metadata in RAM, no extra I/O), the second fills the VTK arrays.
+//   of the original RGB.
+//
+//   Two passes. The first sizes everything from metadata — how many points of
+//   each node are drawable (PointMask keeps that count up to date, so no flag
+//   is read here) and where in the output each node's run starts. The second
+//   fills the VTK arrays; since every node's output range is known by then,
+//   nodes are filled concurrently, each writing only its own range.
 //
 //   Returns the number of points actually uploaded — which is what the status
 //   bar must report, since the mask (and, in the pathological case below, the
@@ -1068,43 +1268,33 @@ size_t LodManager::rebuildCloud(const std::vector<NodeTake>& takes)
     const size_t kMaxRebuildPts =
         static_cast<size_t>(std::max<int64_t>(stillBudget_ * 2, 10'000'000));
 
-    struct NodeSlice {
-        int idx;
-        size_t visible;   // punti non nascosti dalla PointMask
-        size_t take;      // quanti disegnarne davvero (uniformemente distribuiti)
-    };
-
-    // ── Pass A: count visible (non-hidden) points per node ───────────────────
-    // Prima passata: nessuna copia di geometria. Serve solo a due cose: sapere
-    // se il nodo è davvero disponibile, e — quando c'è una PointMask attiva —
-    // quanti dei suoi punti non sono nascosti, perché il take assegnato a monte
-    // ragiona sul pointCount nominale e va ricondotto ai punti effettivamente
-    // disegnabili.
+    // ── Pass A: drawable points per node — metadata only ─────────────────────
+    // Nessuna copia di geometria e nessuna lettura dei flag: quanti punti di
+    // un nodo non sono nascosti lo sa già la PointMask (hiddenCount), che
+    // tiene il conteggio aggiornato ad ogni modifica. Il take assegnato a
+    // monte ragiona sul pointCount nominale e va ricondotto ai punti
+    // effettivamente disegnabili.
     size_t total = 0;
-    std::vector<NodeSlice> slices;
+    std::vector<DrawSlice> slices;
     slices.reserve(takes.size());
 
     for (const NodeTake& t : takes) {
         if (t.take == 0) continue;
 
         uint32_t nRaw = 0;
-        if (!nodePoints(t.idx, nRaw)) continue;   // non ancora caricato: skip (verrà mostrato l'antenato, gestito a monte in updateScene)
+        const Point3f* pts = nodePoints(t.idx, nRaw);
+        if (!pts) continue;   // non ancora caricato: skip (verrà mostrato l'antenato, gestito a monte in updateScene)
 
-        size_t n = nRaw;
-
-        if (const uint8_t* flags = pointMask_ ? pointMask_->nodeFlags(t.idx) : nullptr) {
-            // Questo nodo ha almeno un punto mascherato: bisogna contare uno
-            // per uno quelli NON nascosti, invece di usare semplicemente
-            // il conteggio del nodo.
-            size_t vis = 0;
-            for (uint32_t j = 0; j < static_cast<uint32_t>(n); ++j)
-                if (!(flags[j] & kFlagHidden)) ++vis;
-            n = vis;
-        }
-
+        const uint8_t* flags  = pointMask_ ? pointMask_->nodeFlags(t.idx) : nullptr;
+        // The flag array has one entry per point of the node's DESCRIPTOR; a
+        // payload that decoded to more points than that must not index past it.
+        if (flags) nRaw = std::min(nRaw, cloud_->node(t.idx).pointCount);
+        const uint32_t hidden = flags ? std::min(pointMask_->hiddenCount(t.idx), nRaw) : 0u;
+        const uint32_t n      = nRaw - hidden;
         if (n == 0) continue;
-        const size_t take = std::min<size_t>(t.take, n);
-        slices.push_back(NodeSlice{ t.idx, n, take });
+
+        const uint32_t take = std::min(t.take, n);
+        slices.push_back(DrawSlice{ t.idx, pts, flags, nRaw, n, take, 0 });
         total += take;
     }
     if (total == 0) return 0;   // tutto nascosto/vuoto: niente da disegnare
@@ -1116,34 +1306,39 @@ size_t LodManager::rebuildCloud(const std::vector<NodeTake>& takes)
     if (target > kMaxRebuildPts) {
         const double k = static_cast<double>(kMaxRebuildPts) / static_cast<double>(target);
         target = 0;
-        for (NodeSlice& slice : slices) {
-            slice.take = std::max<size_t>(1, static_cast<size_t>(slice.take * k));
+        for (DrawSlice& slice : slices) {
+            slice.take = std::max<uint32_t>(1, static_cast<uint32_t>(slice.take * k));
             target += slice.take;
         }
     }
     if (target == 0) return 0;
 
+    // Dove comincia, nell'output, il tratto di ciascun nodo: è ciò che permette
+    // di riempire i nodi in parallelo senza che due thread scrivano mai nella
+    // stessa zona.
+    {
+        size_t at = 0;
+        for (DrawSlice& slice : slices) { slice.out = at; at += slice.take; }
+    }
+
     const vtkIdType vn = static_cast<vtkIdType>(target);
 
-    // ── Allocate VTK arrays ───────────────────────────────────────────────────
-    // Sapendo già l'esatto numero di punti visibili (total, dalla pass A), gli
-    // array VTK per coordinate e colori vengono allocati UNA VOLTA alla
-    // dimensione finale: niente riallocazioni/push_back durante il riempimento.
-    auto coordArr = vtkSmartPointer<vtkFloatArray>::New();
-    coordArr->SetNumberOfComponents(3);
-    coordArr->SetNumberOfTuples(vn);
-    float* cp = coordArr->GetPointer(0);   // puntatore grezzo: si scrive direttamente nel buffer di VTK, senza passaggi intermedi
-
-    auto colArr = vtkSmartPointer<vtkUnsignedCharArray>::New();
-    colArr->SetNumberOfComponents(3);
-    colArr->SetName("Colors");
-    colArr->SetNumberOfTuples(vn);
-    unsigned char* rp = colArr->GetPointer(0);
+    // ── Output buffers: reused across rebuilds, grown when needed ────────────
+    // A regime un rebuild non alloca nulla: i buffer sono di LodManager (vedi
+    // coordBuf_ in LodManager.h) e gli array VTK creati più sotto si limitano
+    // a puntarci dentro.
+    // I colori sono RGBA (alfa sempre 255): è il formato in cui VTK li carica
+    // in GPU, e dandoglieli già così li usa direttamente; con tre componenti
+    // ne costruiva lui una copia a quattro ad ogni rebuild.
+    coordBuf_.ensure(target * 3);
+    colBuf_.ensure(target * 4);
+    float* const         coordBase = coordBuf_.data.get();
+    unsigned char* const colBase   = colBuf_.data.get();
 
     // ── Pass B: fill arrays, honouring mask and colour mode ───────────────────
-    // Seconda passata: qui si copiano davvero i punti (quelli non nascosti)
-    // nei due array, decidendo il colore di ciascuno in base alla priorità:
-    // etichetta (label) > mappa di densità > modalità corrente.
+    // Qui si copiano davvero i punti (quelli non nascosti) nei due array,
+    // decidendo il colore di ciascuno in base alla priorità:
+    // etichetta (label) > overlay > modalità corrente.
     const bool densMode = (colorMode_ == ColorMode::Density && densityMap_);
     const bool elevMode = (colorMode_ == ColorMode::Elevation);
 
@@ -1151,19 +1346,26 @@ size_t LodManager::rebuildCloud(const std::vector<NodeTake>& takes)
     // palette (single pass, decided per point like density) or a continuous
     // ramp — which needs the actual min/max of what ends up on screen before
     // any colour can be chosen, so those points get a placeholder now and are
-    // coloured in a second pass below once attrRunMin/attrRunMax are known.
+    // coloured in a second pass below once the range is known.
     // Falls back to false (plain RGB) when the loaded cloud isn't an OocCloud
     // or carries no attributes — attrCloud_ is null in that case.
     const bool attrMode       = (colorMode_ == ColorMode::Attribute && attrCloud_);
     const bool attrDiscrete   = attrMode && attrFieldIsDiscrete(attrField_);
     const bool attrContinuous = attrMode && !attrDiscrete;
 
+    // Where the field sits in a record depends only on (file, field): resolved
+    // once here instead of once per point.
+    const AttrDecoder attrDecode  = attrMode ? makeAttrDecoder(*attrCloud_, attrField_)
+                                             : AttrDecoder{};
+    const uint32_t    attrStride  = attrMode ? attrCloud_->attrStride() : 0u;
+    const AttrField   attrField   = attrField_;
+
     if (attrContinuous) {
         attrScratch_.assign(static_cast<size_t>(vn), 0.f);
-        attrHasScratch_.assign(static_cast<size_t>(vn), false);
+        attrHasScratch_.assign(static_cast<size_t>(vn), uint8_t{0});
     }
-    float attrRunMin =  std::numeric_limits<float>::infinity();
-    float attrRunMax = -std::numeric_limits<float>::infinity();
+    float* const   attrVal = attrContinuous ? attrScratch_.data()    : nullptr;
+    uint8_t* const attrHas = attrContinuous ? attrHasScratch_.data() : nullptr;
 
     // Elevation uses the GLOBAL extent (not the current view's), so the ramp
     // is stable as the camera moves — a point at a given height is always the
@@ -1171,203 +1373,266 @@ size_t LodManager::rebuildCloud(const std::vector<NodeTake>& takes)
     const float elevMin   = cloud_->globalBmin()[2];
     const float elevRange = cloud_->globalBmax()[2] - elevMin;
 
-    size_t outIdx = 0;   // running index into colArr / attrScratch_, across all slices
+    const PointMask*    mask    = pointMask_;
+    const ColorOverlay* overlay = overlay_.get();
+    const DensityMap*   dens    = densMode ? densityMap_ : nullptr;
+    const OocCloud*     attrSrc = attrCloud_;
 
-    for (const NodeSlice& slice : slices) {
-        if (slice.take == 0) continue;
-
-        const int idx = slice.idx;
-        uint32_t ptCount = 0;
-        const Point3f* pts = nodePoints(idx, ptCount);
-        if (!pts) continue;          // resolved between pass A and here (cannot
-                                     // happen today: both run in one UI-thread
-                                     // turn, but the slice would be stale)
-        const uint8_t* flags = pointMask_ ? pointMask_->nodeFlags(idx) : nullptr;
-        const bool hasMask   = flags != nullptr;
-        const size_t visible = slice.visible;
-        const size_t take    = slice.take;
-
-        // Per-node density colour (used when per-point data not yet available).
-        // Colore "di riserva" per l'intero nodo (usato finché la densità
-        // per-singolo-punto non è stata ancora calcolata in background).
-        std::array<uint8_t,3> nodeCol{};
-        const std::vector<float>* ppd = nullptr;
-        if (densMode) {
-            ppd     = densityMap_->pointDensities(idx);
-            nodeCol = densityMap_->colorize(densityMap_->densityForNode(idx));
-        }
-
-        // Node's attribute records, index-aligned with `pts` (attribute i
-        // belongs to point i — see OocCloud::loadNodeAttr). Zero-copy in the
-        // common case (mmap); attrFallbackBuf_ is only touched when it isn't.
-        const uint8_t* attrRecs   = nullptr;
-        uint32_t       attrStride = 0;
-        if (attrMode) {
-            attrStride = attrCloud_->attrStride();
-            attrRecs   = attrCloud_->nodeAttrView(idx);
-            if (!attrRecs && attrCloud_->loadNodeAttr(idx, attrFallbackBuf_)
-                          && !attrFallbackBuf_.empty())
-                attrRecs = attrFallbackBuf_.data();
-        }
-
-        // Overlay entries of this node. Both emission paths below visit point
-        // indices in increasing order, so a forward cursor finds every hit.
-        // The cursor advances by galloping (exponential probe + binary search),
-        // not one entry at a time: in interact mode only a few hundred points
-        // of a node are drawn, spread over [0, ptCount), and a linear cursor
-        // would still walk every overlay entry of the node each frame — after
-        // a large AI-classify run that is millions of entries per rebuild, so
-        // frame cost tracked the overlay size instead of the point budget.
-        // Galloping costs O(1) per point when drawn points are dense and
-        // O(log gap) when they are sparse.
-        const ColorOverlay::NodeEntries* ovNode = nullptr;
-        if (overlay_) {
-            auto it = overlay_->byNode.find(idx);
-            if (it != overlay_->byNode.end() && !it->second.idx.empty())
-                ovNode = &it->second;
-        }
-        size_t ovPos = 0;
-        auto overlayColour = [&](size_t j) -> const std::array<uint8_t, 3>* {
-            if (!ovNode) return nullptr;
-            const auto& ids = ovNode->idx;
-            const size_t n  = ids.size();
-            if (ovPos < n && ids[ovPos] < j) {
-                // Invariant: ids[lo] < j and (hi >= n or ids[hi] >= j).
-                size_t lo = ovPos, step = 1, hi = lo + 1;
-                while (hi < n && ids[hi] < j) { lo = hi; step <<= 1; hi = lo + step; }
-                ovPos = static_cast<size_t>(
-                    std::lower_bound(ids.begin() + lo + 1, ids.begin() + std::min(hi, n),
-                                     static_cast<uint32_t>(j)) - ids.begin());
+    // ── Chunks: runs of consecutive slices, ~kChunkPts points each ───────────
+    // Un nodo è l'unità minima (il suo tratto di output è contiguo); nodi
+    // piccoli vengono raggruppati perché un task per nodo costerebbe più del
+    // lavoro che fa.
+    static constexpr size_t kChunkPts       = 48'000;
+    static constexpr size_t kParallelMinPts = 150'000;   // sotto: un solo thread
+    std::vector<std::pair<size_t, size_t>> chunks;       // [first, last) in `slices`
+    {
+        const size_t chunkPts = (target >= kParallelMinPts) ? kChunkPts : target + 1;
+        size_t first = 0, acc = 0;
+        for (size_t i = 0; i < slices.size(); ++i) {
+            acc += slices[i].take;
+            if (acc >= chunkPts) {
+                chunks.emplace_back(first, i + 1);
+                first = i + 1;
+                acc = 0;
             }
-            if (ovPos < n && ids[ovPos] == j)
-                return &overlay_->palette[ovNode->colour[ovPos]];
-            return nullptr;
-        };
+        }
+        if (first < slices.size()) chunks.emplace_back(first, slices.size());
+    }
 
-        // ── Emissione di un singolo punto ────────────────────────────────────
-        // Isolata in una lambda perché i due percorsi qui sotto (con e senza
-        // PointMask) scelgono in modo diverso QUALI punti disegnare, ma li
-        // scrivono negli array VTK esattamente allo stesso modo.
-        auto emitPoint = [&](size_t j, uint8_t flag) {
-            const Point3f& p = pts[j];
-            *cp++ = p.x; *cp++ = p.y; *cp++ = p.z;
+    // Range of the continuous attribute actually on screen, per chunk (merged
+    // after the join).
+    struct MinMax { float lo, hi; };
+    std::vector<MinMax> chunkRange(chunks.size(),
+        MinMax{  std::numeric_limits<float>::infinity(),
+                -std::numeric_limits<float>::infinity() });
 
-            if (flag & kFlagHasLabel) {
-                // Label colour overrides everything else.
-                // Un punto etichettato dall'utente (bottone "Label…") mostra
-                // sempre il colore dell'etichetta, a prescindere dalla modalità.
-                const LabelDef& ld = pointMask_->label(flagLabelId(flag));
-                *rp++ = ld.r; *rp++ = ld.g; *rp++ = ld.b;
-            } else if (const auto* oc = overlayColour(j)) {
-                // Overlay (e.g. AI class) colour, below user labels.
-                *rp++ = (*oc)[0]; *rp++ = (*oc)[1]; *rp++ = (*oc)[2];
-            } else if (densMode) {
+    auto fillChunk = [&](int ci) {
+        std::vector<uint8_t> attrFallback;   // one node's records when not mmap'd
+        MinMax range = chunkRange[static_cast<size_t>(ci)];
+
+        for (size_t si = chunks[static_cast<size_t>(ci)].first;
+             si < chunks[static_cast<size_t>(ci)].second; ++si) {
+            const DrawSlice& slice = slices[si];
+            if (slice.take == 0) continue;
+
+            const int      idx = slice.idx;
+            const Point3f* pts = slice.pts;
+            float*         cp  = coordBase + slice.out * 3;
+            unsigned char* rp  = colBase   + slice.out * 4;
+            size_t         o   = slice.out;   // output index (attrVal / attrHas)
+
+            // Per-node density colour (used when per-point data not yet available).
+            // Colore "di riserva" per l'intero nodo (usato finché la densità
+            // per-singolo-punto non è stata ancora calcolata in background).
+            std::array<uint8_t,3> nodeCol{};
+            const std::vector<float>* ppd = nullptr;
+            if (dens) {
+                ppd     = dens->pointDensities(idx);
+                nodeCol = dens->colorize(dens->densityForNode(idx));
+                // Per-point densities are index-aligned with the node's points;
+                // a block of any other length cannot be trusted per point.
+                if (ppd && ppd->size() < slice.count) ppd = nullptr;
+            }
+
+            // Node's attribute records, index-aligned with `pts` (attribute i
+            // belongs to point i — see OocCloud::loadNodeAttr). Zero-copy in the
+            // common case (mmap); attrFallback is only touched when it isn't.
+            const uint8_t* attrRecs = nullptr;
+            if (attrMode) {
+                attrRecs = attrSrc->nodeAttrView(idx);
+                if (!attrRecs && attrSrc->loadNodeAttr(idx, attrFallback)
+                              && !attrFallback.empty())
+                    attrRecs = attrFallback.data();
+            }
+
+            // Overlay entries of this node. Points are visited in increasing
+            // index order, so a forward cursor finds every hit.
+            // The cursor advances by galloping (exponential probe + binary search),
+            // not one entry at a time: in interact mode only a few hundred points
+            // of a node are drawn, spread over [0, count), and a linear cursor
+            // would still walk every overlay entry of the node each frame — after
+            // a large AI-classify run that is millions of entries per rebuild, so
+            // frame cost tracked the overlay size instead of the point budget.
+            // Galloping costs O(1) per point when drawn points are dense and
+            // O(log gap) when they are sparse.
+            const ColorOverlay::NodeEntries* ovNode = nullptr;
+            if (overlay) {
+                auto it = overlay->byNode.find(idx);
+                if (it != overlay->byNode.end() && !it->second.idx.empty())
+                    ovNode = &it->second;
+            }
+            size_t ovPos = 0;
+            auto overlayColour = [&](uint32_t j) -> const std::array<uint8_t, 3>* {
+                const auto& ids = ovNode->idx;
+                const size_t n  = ids.size();
+                if (ovPos < n && ids[ovPos] < j) {
+                    // Invariant: ids[lo] < j and (hi >= n or ids[hi] >= j).
+                    size_t lo = ovPos, step = 1, hi = lo + 1;
+                    while (hi < n && ids[hi] < j) { lo = hi; step <<= 1; hi = lo + step; }
+                    ovPos = static_cast<size_t>(
+                        std::lower_bound(ids.begin() + static_cast<ptrdiff_t>(lo + 1),
+                                         ids.begin() + static_cast<ptrdiff_t>(std::min(hi, n)),
+                                         j) - ids.begin());
+                }
+                if (ovPos < n && ids[ovPos] == j)
+                    return &overlay->palette[ovNode->colour[ovPos]];
+                return nullptr;
+            };
+
+            // ── Emissione ────────────────────────────────────────────────────
+            // `base` colora un punto secondo la modalità corrente; qui sopra le
+            // si antepongono etichetta e overlay, che hanno la precedenza. La
+            // modalità è scelta UNA volta per nodo (lo switch qui sotto), non
+            // una volta per punto: ogni ramo istanzia il proprio ciclo.
+            auto run = [&](auto&& base) {
+                // Cursori locali: restano nei registri per tutto il ciclo.
+                float*         c  = cp;
+                unsigned char* r  = rp;
+                size_t         at = o;
+                forEachDrawn(slice, [&](uint32_t j, uint8_t flag) {
+                    const Point3f& p = pts[j];
+                    c[0] = p.x; c[1] = p.y; c[2] = p.z;
+                    c += 3;
+
+                    if (flag & kFlagHasLabel) {
+                        // Label colour overrides everything else.
+                        // Un punto etichettato dall'utente (bottone "Label…") mostra
+                        // sempre il colore dell'etichetta, a prescindere dalla modalità.
+                        const LabelDef& ld = mask->label(flagLabelId(flag));
+                        r[0] = ld.r; r[1] = ld.g; r[2] = ld.b;
+                    } else if (const auto* oc = ovNode ? overlayColour(j) : nullptr) {
+                        // Overlay (e.g. AI class) colour, below user labels.
+                        r[0] = (*oc)[0]; r[1] = (*oc)[1]; r[2] = (*oc)[2];
+                    } else {
+                        base(j, p, r, at);
+                    }
+                    r[3] = 255;
+                    r += 4;
+                    ++at;
+                });
+                cp = c; rp = r; o = at;
+            };
+
+            if (dens) {
                 // Colore per densità: usa il valore per-punto se già
                 // calcolato (ppd), altrimenti il colore medio del nodo intero.
-                std::array<uint8_t,3> col = ppd
-                    ? densityMap_->colorize((*ppd)[j])
-                    : nodeCol;
-                *rp++ = col[0]; *rp++ = col[1]; *rp++ = col[2];
+                if (ppd) {
+                    const float* pd = ppd->data();
+                    run([&](uint32_t j, const Point3f&, unsigned char* c, size_t) {
+                        const std::array<uint8_t,3> col = dens->colorize(pd[j]);
+                        c[0] = col[0]; c[1] = col[1]; c[2] = col[2];
+                    });
+                } else {
+                    run([&](uint32_t, const Point3f&, unsigned char* c, size_t) {
+                        c[0] = nodeCol[0]; c[1] = nodeCol[1]; c[2] = nodeCol[2];
+                    });
+                }
             } else if (attrDiscrete && attrRecs) {
-                const int64_t v = static_cast<int64_t>(decodeAttrScalar(
-                    *attrCloud_, attrRecs + static_cast<size_t>(j) * attrStride, attrField_));
-                uint8_t ar, ag, ab;
-                discreteFieldColor(attrField_, v, ar, ag, ab);
-                *rp++ = ar; *rp++ = ag; *rp++ = ab;
+                run([&](uint32_t j, const Point3f&, unsigned char* c, size_t) {
+                    const int64_t v = static_cast<int64_t>(
+                        attrDecode(attrRecs + static_cast<size_t>(j) * attrStride));
+                    uint8_t ar, ag, ab;
+                    discreteFieldColor(attrField, v, ar, ag, ab);
+                    c[0] = ar; c[1] = ag; c[2] = ab;
+                });
             } else if (attrContinuous && attrRecs) {
-                // Coloured in the second pass below, once attrRunMin/Max are
-                // known; the placeholder keeps colArr fully initialised in the
-                // meantime (this frame's actor is never shown half-written).
-                const float v = static_cast<float>(decodeAttrScalar(
-                    *attrCloud_, attrRecs + static_cast<size_t>(j) * attrStride, attrField_));
-                attrScratch_[outIdx]    = v;
-                attrHasScratch_[outIdx] = true;
-                attrRunMin = std::min(attrRunMin, v);
-                attrRunMax = std::max(attrRunMax, v);
-                *rp++ = 0; *rp++ = 0; *rp++ = 0;
+                // Coloured in the second pass below, once the on-screen range
+                // is known; the placeholder keeps colArr fully initialised in
+                // the meantime (this frame's actor is never shown half-written).
+                run([&](uint32_t j, const Point3f&, unsigned char* c, size_t at) {
+                    const float v = static_cast<float>(
+                        attrDecode(attrRecs + static_cast<size_t>(j) * attrStride));
+                    attrVal[at] = v;
+                    attrHas[at] = 1;
+                    range.lo = std::min(range.lo, v);
+                    range.hi = std::max(range.hi, v);
+                    c[0] = 0; c[1] = 0; c[2] = 0;
+                });
             } else if (elevMode) {
                 // Recolour by height, independent of whatever is baked into
                 // p.r/p.g/p.b — same blue→green→red ramp used at import for
                 // files that arrived with no colour at all.
-                const float t = (elevRange > 0) ? (p.z - elevMin) / elevRange : 0.5f;
-                uint8_t er, eg, eb;
-                CloudReader::colorFromElevation(t, er, eg, eb);
-                *rp++ = er; *rp++ = eg; *rp++ = eb;
+                run([&](uint32_t, const Point3f& p, unsigned char* c, size_t) {
+                    const float t = (elevRange > 0) ? (p.z - elevMin) / elevRange : 0.5f;
+                    uint8_t er, eg, eb;
+                    CloudReader::colorFromElevation(t, er, eg, eb);
+                    c[0] = er; c[1] = eg; c[2] = eb;
+                });
             } else {
                 // Caso normale: il colore RGB originale letto dal file sorgente
                 // (o, per un file senza colore, la stessa rampa applicata una
                 // volta sola all'import — vedi Elevation sopra per la versione
                 // ricalcolata live).
-                *rp++ = p.r; *rp++ = p.g; *rp++ = p.b;
+                run([](uint32_t, const Point3f& p, unsigned char* c, size_t) {
+                    c[0] = p.r; c[1] = p.g; c[2] = p.b;
+                });
             }
-            ++outIdx;
-        };
 
-        if (!hasMask) {
-            // ── Percorso veloce: costo proporzionale ai punti DISEGNATI ──────
-            // Senza maschera si sa già in partenza quali indici tenere: il
-            // k-esimo punto conservato è quello di indice (k·ptCount)/take,
-            // cioè lo stesso sottocampione uniforme che otterrebbe il filtro
-            // Bresenham, ma senza scorrere tutto il nodo per scartarne la
-            // maggior parte. È ciò che rende il costo di un frame
-            // proporzionale a quanto si disegna e non a quanto il taglio
-            // CONTIENE: con un budget di 300k punti su un taglio che ne
-            // contiene 20 milioni, la differenza è di due ordini di grandezza
-            // ed è esattamente ciò che si vedeva come scatti durante il drag.
-            for (size_t k = 0; k < take; ++k)
-                emitPoint((k * ptCount) / take, 0u);
-        } else {
-            // ── Percorso con maschera ────────────────────────────────────────
-            // Qui i punti visibili non sono noti a priori (dipendono dai flag
-            // punto per punto), quindi il nodo va scorso tutto e
-            // l'assottigliamento si fa al volo, stile Bresenham: dei `visible`
-            // punti non nascosti se ne tengono esattamente `take`, distribuiti
-            // in modo regolare sul nodo invece che presi in testa — un prefisso
-            // seguirebbe l'ordine di scansione del file, che è spazialmente
-            // correlato, e produrrebbe strisce invece di un sottocampione
-            // uniforme.
-            size_t seenVisible = 0;
-            for (size_t j = 0; j < ptCount; ++j) {
-                const uint8_t flag = flags[j];
-
-                // Il punto nascosto viene semplicemente saltato: non finisce
-                // mai negli array VTK, quindi non arriva alla GPU e non viene
-                // disegnato (non è un trucco di trasparenza: proprio non
-                // esiste nella geometria di questo frame).
-                if (flag & kFlagHidden) continue;
-
-                const size_t nextVisible = seenVisible + 1;
-                const bool keepPoint = (take >= visible)
-                    || ((nextVisible * take) / visible != (seenVisible * take) / visible);
-                seenVisible = nextVisible;
-                if (!keepPoint) continue;
-
-                emitPoint(j, flag);
+            // Every slot of this node's run must hold a real point: the buffers
+            // are reused and never cleared, so a slot left unwritten would show
+            // whatever an earlier frame put there. That can only happen if the
+            // mask's hidden count and its flags ever disagreed; repeating a
+            // point is invisible, a stale one is not.
+            for (const size_t end = slice.out + slice.take; o < end; ++o) {
+                const bool have = o > slice.out;
+                const float*         sc = have ? cp - 3 : &pts[0].x;
+                const unsigned char  sr[3] = { have ? rp[-4] : pts[0].r,
+                                               have ? rp[-3] : pts[0].g,
+                                               have ? rp[-2] : pts[0].b };
+                cp[0] = sc[0]; cp[1] = sc[1]; cp[2] = sc[2];
+                rp[0] = sr[0]; rp[1] = sr[1]; rp[2] = sr[2]; rp[3] = 255;
+                cp += 3; rp += 4;
             }
         }
-    }
+        chunkRange[static_cast<size_t>(ci)] = range;
+    };
+
+    parallelFor(&fillPool_, static_cast<int>(chunks.size()), fillChunk);
 
     // ── Pass B2: colour the deferred continuous-attribute points ─────────────
     //   Runs only when attrContinuous actually produced deferred points; a
     //   render with zero visible points, or one where every point was label-
-    //   overridden, leaves attrRunMin > attrRunMax and this loop does nothing.
-    if (attrContinuous && attrRunMin <= attrRunMax) {
-        const float lo    = attrRunMin;
-        const float range = (attrRunMax > lo) ? (attrRunMax - lo) : 1.f;
-        unsigned char* base = colArr->GetPointer(0);
-        for (vtkIdType k = 0; k < vn; ++k) {
-            const size_t ki = static_cast<size_t>(k);
-            if (!attrHasScratch_[ki]) continue;   // label-coloured; leave as is
-            const float t = (attrScratch_[ki] - lo) / range;
-            uint8_t ar, ag, ab;
-            CloudReader::colorFromElevation(std::clamp(t, 0.f, 1.f), ar, ag, ab);
-            base[k*3 + 0] = ar; base[k*3 + 1] = ag; base[k*3 + 2] = ab;
+    //   overridden, leaves lo > hi and this pass does nothing.
+    if (attrContinuous) {
+        float attrRunMin =  std::numeric_limits<float>::infinity();
+        float attrRunMax = -std::numeric_limits<float>::infinity();
+        for (const MinMax& r : chunkRange) {
+            attrRunMin = std::min(attrRunMin, r.lo);
+            attrRunMax = std::max(attrRunMax, r.hi);
+        }
+        if (attrRunMin <= attrRunMax) {
+            const float lo    = attrRunMin;
+            const float range = (attrRunMax > lo) ? (attrRunMax - lo) : 1.f;
+            static constexpr size_t kBlock = 65'536;
+            const size_t nTot   = static_cast<size_t>(vn);
+            const int    blocks = static_cast<int>((nTot + kBlock - 1) / kBlock);
+            parallelFor(&fillPool_, blocks, [&](int b) {
+                const size_t k0 = static_cast<size_t>(b) * kBlock;
+                const size_t k1 = std::min(nTot, k0 + kBlock);
+                for (size_t k = k0; k < k1; ++k) {
+                    if (!attrHas[k]) continue;   // label-coloured; leave as is
+                    const float t = (attrVal[k] - lo) / range;
+                    uint8_t ar, ag, ab;
+                    CloudReader::colorFromElevation(std::clamp(t, 0.f, 1.f), ar, ag, ab);
+                    colBase[k*4 + 0] = ar; colBase[k*4 + 1] = ag; colBase[k*4 + 2] = ab;
+                }
+            });
         }
     }
 
-    // ── vtkPoints (zero-copy hand-off) ────────────────────────────────────────
-    // Gli array riempiti sopra vengono passati a vtkPoints per riferimento
-    // (nessuna copia): coordArr è già nel formato che VTK si aspetta.
+    // ── VTK arrays: thin wrappers over the buffers above (no copy) ────────────
+    // save = 1: VTK non possiede né libera questa memoria. Gli oggetti array
+    // sono nuovi ad ogni rebuild (costano nulla), così il mapper vede dati
+    // nuovi senza dover ragionare sui tempi di modifica.
+    auto coordArr = vtkSmartPointer<vtkFloatArray>::New();
+    coordArr->SetNumberOfComponents(3);
+    coordArr->SetArray(coordBase, vn * 3, 1);
+
+    auto colArr = vtkSmartPointer<vtkUnsignedCharArray>::New();
+    colArr->SetNumberOfComponents(4);
+    colArr->SetName("Colors");
+    colArr->SetArray(colBase, vn * 4, 1);
+
     auto vpts = vtkSmartPointer<vtkPoints>::New();
     vpts->SetData(coordArr);
 
@@ -1376,14 +1641,23 @@ size_t LodManager::rebuildCloud(const std::vector<NodeTake>& takes)
     // enorme su milioni di punti), si crea UNA sola cella "poly-vertex" che
     // dice a VTK "disegna i punti con indice 0,1,2,...,N-1 come singoli
     // vertici": stesso risultato visivo, frazione del costo.
-    auto conn = vtkSmartPointer<vtkIdTypeArray>::New();
-    conn->SetNumberOfTuples(vn);
-    std::iota(conn->GetPointer(0), conn->GetPointer(0) + vn, vtkIdType(0));
+    // La connettività è sempre la sequenza identità: resta valida per qualunque
+    // N non superiore a quanto già scritto, quindi si riscrive solo quando il
+    // buffer cresce (e a 32 bit: il budget massimo sta ben sotto 2^31).
+    if (connBuf_.ensure(target)) connFilled_ = 0;
+    if (connFilled_ < target) {
+        int32_t* cptr = connBuf_.data.get();
+        std::iota(cptr + connFilled_, cptr + connBuf_.capacity,
+                  static_cast<int32_t>(connFilled_));
+        connFilled_ = connBuf_.capacity;
+    }
+    auto conn = vtkSmartPointer<vtkTypeInt32Array>::New();
+    conn->SetArray(connBuf_.data.get(), vn, 1);
 
-    auto offsets = vtkSmartPointer<vtkIdTypeArray>::New();
+    auto offsets = vtkSmartPointer<vtkTypeInt32Array>::New();
     offsets->SetNumberOfTuples(2);
     offsets->SetValue(0, 0);
-    offsets->SetValue(1, vn);
+    offsets->SetValue(1, static_cast<vtkTypeInt32>(vn));
 
     auto verts = vtkSmartPointer<vtkCellArray>::New();
     verts->SetData(offsets, conn);
@@ -1393,6 +1667,29 @@ size_t LodManager::rebuildCloud(const std::vector<NodeTake>& takes)
     poly->SetPoints(vpts);
     poly->SetVerts(verts);
     poly->GetPointData()->SetScalars(colArr);
+
+    // ── Bounds and ranges VTK would otherwise scan the points for ────────────
+    // (see CloudActor / seedComponentRanges above). Union of the drawn nodes'
+    // boxes; done last, after nothing modifies the arrays any more.
+    {
+        double b[6] = {  std::numeric_limits<double>::max(), -std::numeric_limits<double>::max(),
+                         std::numeric_limits<double>::max(), -std::numeric_limits<double>::max(),
+                         std::numeric_limits<double>::max(), -std::numeric_limits<double>::max() };
+        for (const DrawSlice& slice : slices) {
+            if (slice.take == 0) continue;
+            const NodeDesc& nd = cloud_->node(slice.idx);
+            for (int c = 0; c < 3; ++c) {
+                b[2*c]     = std::min(b[2*c],     static_cast<double>(nd.bmin[c]));
+                b[2*c + 1] = std::max(b[2*c + 1], static_cast<double>(nd.bmax[c]));
+            }
+        }
+        if (b[0] <= b[1]) {
+            static_cast<CloudActor*>(actor_.Get())->SetKnownBounds(b);
+            seedComponentRanges(coordArr, b);
+            const double colRange[8] = { 0, 255, 0, 255, 0, 255, 255, 255 };
+            seedComponentRanges(colArr, colRange);
+        }
+    }
 
     // Sostituisce l'input del mapper_ (sempre lo stesso oggetto, creato nel
     // costruttore): al prossimo Render() la GPU disegnerà questa nuova
@@ -1738,35 +2035,75 @@ void LodManager::preloadTopLevels(int maxLevel)
         frontier = std::move(next);
     }
 
-    // Every read is started before the first one is waited on: resolving the
-    // nodes one at a time would otherwise keep a single fault in flight.
-    for (int idx : order)
-        if (!ready_.count(idx)) cloud_->prefetchNode(idx);
+    // The nodes are resolved concurrently on the node-load pool, with this
+    // thread taking part and waiting for all of them — it IS the blocking
+    // preload the first frame waits for, but nothing says it has to be serial:
+    // on a cold file each node is a read that blocks its reader (and the
+    // read-ahead hint itself blocks its caller for about a millisecond per
+    // node — see startPrefetch), and on a compressed backend each one is a
+    // chunk to decode.
+    order.erase(std::remove_if(order.begin(), order.end(),
+                               [this](int idx) { return isReady(idx); }),
+                order.end());
+    using DataPtr = std::shared_ptr<std::vector<Point3f>>;
+    std::vector<DataPtr> loaded(order.size());
+    ICloudSource* cloud    = cloud_;
+    const bool    zeroCopy = zeroCopy_;
 
-    for (int idx : order) {
-        if (ready_.count(idx)) continue;
-        if (zeroCopy_) {
-            // Nothing to materialise: warm the pages so the first
-            // frame does not fault on them, and record the node as
-            // resolved. This runs on the UI thread by design — it IS
-            // the blocking preload the first frame waits for.
-            uint32_t n = cloud_->nodeDataCount(idx);
-            warmPages(cloud_->nodeDataView(idx), n);
-            ready_.insert(idx);
+    parallelFor(&nodeLoadPool_, static_cast<int>(order.size()), [&](int k) {
+        const int idx = order[static_cast<size_t>(k)];
+        if (zeroCopy) {
+            // Nothing to materialise: warm the pages so the first frame does
+            // not fault on them.
+            warmPages(cloud->nodeDataView(idx), cloud->nodeDataCount(idx));
         } else {
             auto data = std::make_shared<std::vector<Point3f>>();
-            if (cloud_->loadNodeData(idx, *data) && !data->empty())
-                cache_[idx] = data;
-            // ready_ anche per un nodo vuoto, come fa onNodeReady():
-            // "risolto" e "ha punti" sono due cose diverse, e lasciarlo
-            // fuori lo farebbe ri-accodare a ogni frame da updateScene
-            // per un caricamento che tornerà sempre vuoto.
-            ready_.insert(idx);
+            if (cloud->loadNodeData(idx, *data) && !data->empty())
+                loaded[static_cast<size_t>(k)] = std::move(data);
         }
+    });
+
+    for (size_t k = 0; k < order.size(); ++k) {
+        const int idx = order[k];
+        if (loaded[k]) cache_[idx] = std::move(loaded[k]);
+        // kReady anche per un nodo vuoto, come fa onNodeReady():
+        // "risolto" e "ha punti" sono due cose diverse, e lasciarlo
+        // fuori lo farebbe ri-accodare a ogni frame da updateScene
+        // per un caricamento che tornerà sempre vuoto.
+        nodeState_[static_cast<size_t>(idx)] = kReady;
     }
 }
 
 // ── Async node loading ────────────────────────────────────────────────────────
+
+// ── Read-ahead for a wave of loads ───────────────────────────────────────────
+//   The pool runs a few dozen loads at a time and each blocks on its own page
+//   faults, so without a hint the disk would see only that many requests out
+//   of a queue up to kMaxConcurrent deep (see ICloudSource::prefetchNode).
+//
+//   The hints are issued from the pool, not from the caller. A read-ahead
+//   request on a mapping is not free for whoever makes it: measured on this
+//   project's files (macOS, madvise WILLNEED on an 800 KB node), it returns
+//   after 0.8–1 ms when the pages are not mapped yet. Issued inline from
+//   updateScene() that was up to a full second of UI thread — per wave of a
+//   thousand nodes, exactly when the camera has just stopped and the first
+//   sharp frame is due. Spread over a few pool tasks (queued ahead of the
+//   loads) it costs the UI nothing, and still reaches the disk before the
+//   loads that depend on it; nearest-first order is kept within each task.
+void LodManager::startPrefetch()
+{
+    if (pendingPrefetch_.empty()) return;
+    auto nodes = std::make_shared<const std::vector<int>>(std::move(pendingPrefetch_));
+    pendingPrefetch_.clear();
+
+    ICloudSource* cloud = cloud_;
+    const size_t  n     = nodes->size();
+    const size_t  tasks = std::min<size_t>(4, n);
+    for (size_t t = 0; t < tasks; ++t)
+        nodeLoadPool_.start([cloud, nodes, t, tasks, n] {
+            for (size_t i = t; i < n; i += tasks) cloud->prefetchNode((*nodes)[i]);
+        }, /*priority=*/1);
+}
 
 // Avvia il caricamento (in background, sul thread pool di Qt) del payload
 // punti di un nodo non ancora in cache. Chiamata da updateScene() per ogni
@@ -1779,14 +2116,14 @@ void LodManager::enqueueLoad(int nodeIdx)
     // viene accodato ora: verrà semplicemente richiesto di nuovo al prossimo
     // updateScene() (la sua area resta nel frattempo mostrata tramite
     // l'antenato-placeholder gestito in updateScene).
-    if (static_cast<int>(loading_.size()) >= kMaxConcurrent) return;
+    if (loadingCount_ >= kMaxConcurrent) return;
 
-    loading_.insert(nodeIdx);
+    nodeState_[static_cast<size_t>(nodeIdx)] = kLoading;
+    ++loadingCount_;
     ICloudSource*   cloud = cloud_;
-    // Start the read now: the pool runs ~#cores loads at a time and each one
-    // blocks on its own page faults, so without this the disk would see only
-    // ~#cores requests out of a queue up to kMaxConcurrent deep.
-    cloud->prefetchNode(nodeIdx);
+    // The read-ahead hint for this node is issued by startPrefetch(), once
+    // updateScene() has queued the whole wave — not here: see there for why.
+    pendingPrefetch_.push_back(nodeIdx);
     // Capture current density map only if density mode is active; leaf nodes
     // compute per-point densities in the same background thread as the load.
     DensityMap* dm = (colorMode_ == ColorMode::Density) ? densityMap_ : nullptr;
@@ -1797,7 +2134,7 @@ void LodManager::enqueueLoad(int nodeIdx)
     // Quando il caricamento in background finisce, QFutureWatcher emette
     // "finished" sul thread UI (Qt garantisce che lo slot connesso giri sul
     // thread di this, cioè il thread principale): da qui si passa a
-    // onNodeReady, che tocca cache_/ready_ solo dal thread giusto.
+    // onNodeReady, che tocca cache_/nodeState_ solo dal thread giusto.
     connect(w, &QFutureWatcher<DataPtr>::finished,
             this, [this, nodeIdx, w]() {
                 DataPtr data = w->result();
@@ -1811,11 +2148,20 @@ void LodManager::enqueueLoad(int nodeIdx)
     // per-punto — così quando il risultato torna al thread UI è già pronto
     // all'uso, senza bloccare mai il rendering per quel calcolo.
     const bool zeroCopy = zeroCopy_;
+    // In attribute colour mode the rebuild also reads this node's attribute
+    // records (a separate region of the file): warm those too, or the UI
+    // thread would take their page faults in the middle of a frame.
+    const OocCloud* attrWarm = (colorMode_ == ColorMode::Attribute) ? attrCloud_ : nullptr;
     // Runs on nodeLoadPool_, not the global pool: this task is dominated by
     // warmPages()'s page faults (or, in the fallback regime, loadNodeData()'s
     // blocking read), both page-fault-wait bound — see nodeLoadPool_'s
     // declaration in LodManager.h.
-    w->setFuture(QtConcurrent::run(&nodeLoadPool_, [cloud, nodeIdx, dm, zeroCopy]() -> DataPtr {
+    w->setFuture(QtConcurrent::run(&nodeLoadPool_, [cloud, nodeIdx, dm, zeroCopy, attrWarm]() -> DataPtr {
+        if (attrWarm) {
+            if (const uint8_t* recs = attrWarm->nodeAttrView(nodeIdx))
+                warmBytes(recs, static_cast<size_t>(cloud->nodeDataCount(nodeIdx))
+                                * attrWarm->attrStride());
+        }
         if (zeroCopy) {
             // No materialisation: the payload is already in the mapping, in
             // the runtime layout. All this task owes the UI thread is resident
@@ -1827,7 +2173,7 @@ void LodManager::enqueueLoad(int nodeIdx)
                 const NodeDesc& nd = cloud->node(nodeIdx);
                 dm->computeLeafPoints(nodeIdx, view, n, nd.bmin, nd.bmax);
             }
-            return nullptr;   // onNodeReady() marks ready_ regardless
+            return nullptr;   // onNodeReady() marks the node ready regardless
         }
 
         auto data = std::make_shared<std::vector<Point3f>>();
@@ -1850,7 +2196,7 @@ void LodManager::enqueueLoad(int nodeIdx)
 void LodManager::onNodeReady(int nodeIdx,
                               std::shared_ptr<std::vector<Point3f>> data)
 {
-    loading_.erase(nodeIdx);
+    if (nodeState_[static_cast<size_t>(nodeIdx)] == kLoading) --loadingCount_;
 
     // In the zero-copy regime `data` is always null: the task materialised
     // nothing, it only warmed the pages. Nothing to store.
@@ -1865,7 +2211,7 @@ void LodManager::onNodeReady(int nodeIdx,
     // rebuildCloud salta i nodi per cui nodePoints() non rende punti, quindi un
     // nodo davvero vuoto (questo octree ne ha) semplicemente non disegna nulla,
     // che è corretto: nel suo volume non ci sono punti.
-    ready_.insert(nodeIdx);
+    nodeState_[static_cast<size_t>(nodeIdx)] = kReady;
 
     // Il timer va riarmato SEMPRE, anche quando non è arrivato nulla di
     // disegnabile. È il timer che richiama updateScene(), ed è updateScene()
@@ -1877,18 +2223,40 @@ void LodManager::onNodeReady(int nodeIdx,
     // sull'antenato grossolano finché non si muove la camera (che rigenera
     // l'evento). È esattamente il sintomo "una tile meno densa delle vicine
     // che spostando la scena scompare".
-    if (!batchTimer_->isActive())
-        batchTimer_->start();
+    //
+    // Quando questo era l'ultimo caricamento in volo non c'è più niente da
+    // aspettare: si mostra il risultato appena lo consente la distanza minima
+    // dal refresh precedente, invece di lasciar scadere l'intero intervallo.
+    int wait = batchIntervalMs_;
+    if (loadingCount_ == 0) {
+        const qint64 since = batchClock_.isValid() ? batchClock_.elapsed()
+                                                   : qint64{batchIntervalMs_};
+        wait = static_cast<int>(std::clamp<qint64>(batchIntervalMs_ - since, 0, batchIntervalMs_));
+    }
+    if (!batchTimer_->isActive() || batchTimer_->remainingTime() > wait)
+        batchTimer_->start(wait);
 }
 
 // Scade batchTimer_ (16ms dopo il primo nodo arrivato in un batch): a questo
 // punto si richiama updateScene(), che rivaluta la selezione e — trovando
-// ora questi nodi in ready_ — li sostituirà ai placeholder-antenati usati
+// ora questi nodi pronti — li sostituirà ai placeholder-antenati usati
 // fino a questo momento, poi si chiede a VTK di ridisegnare.
+//
+// L'intervallo fra un refresh e il successivo si adatta a quanto il refresh
+// stesso è costato: a budget alto ricostruire e ridisegnare può richiedere più
+// dei 16 ms di base, e farlo a ripetizione mentre una vista si sta ancora
+// caricando non lascerebbe al thread della UI il tempo di servire l'input
+// (un nuovo drag partirebbe a scatti). Tenendo l'intervallo ad almeno il
+// doppio del costo, il refinement occupa al più un terzo del thread.
 void LodManager::onBatchTimeout()
 {
+    QElapsedTimer cost;
+    cost.start();
     updateScene();
     renderer_->GetRenderWindow()->Render();
+    batchIntervalMs_ = static_cast<int>(
+        std::clamp<qint64>(cost.elapsed() * 2, kBatchMinMs, kBatchMaxMs));
+    batchClock_.start();
 }
 
 // ── Color mode ───────────────────────────────────────────────────────────────
@@ -1912,7 +2280,7 @@ void LodManager::setColorMode(ColorMode m, DensityMap* dm)
     // ── Density-only warm-up below; every other mode returns above ───────────
 
     // Collect already-resolved leaf nodes that don't have per-point data yet.
-    // Iterating ready_ rather than cache_ covers both regimes: in the zero-copy
+    // Iterating the resolved nodes rather than cache_ covers both regimes: in the zero-copy
     // one cache_ is empty by design, and iterating it would silently find no
     // work to do — leaving every visible leaf on the coarse per-node colour.
     //
@@ -1921,7 +2289,8 @@ void LodManager::setColorMode(ColorMode m, DensityMap* dm)
     // null and the task reads the mapping, which outlives the task anyway.
     using Job = std::pair<int, std::shared_ptr<std::vector<Point3f>>>;
     std::vector<Job> jobs;
-    for (int nodeIdx : ready_) {
+    for (int nodeIdx = 0; nodeIdx < cloud_->nodeCount(); ++nodeIdx) {
+        if (!isReady(nodeIdx))                       continue;   // not resolved yet
         if (cloud_->node(nodeIdx).childMask != 0)    continue;   // not a leaf
         if (dm->pointDensities(nodeIdx))             continue;   // already done
         if (zeroCopy_) {
@@ -1990,11 +2359,12 @@ const Point3f* LodManager::nodePoints(int nodeIdx, uint32_t& countOut) const
     countOut = 0;
 
     if (zeroCopy_) {
-        // ready_ is the authority on whether the pages have been warmed. The
+        // nodeState_ is the authority on whether the pages have been warmed. The
         // view itself would be readable at any time, but reading it before the
         // background task has faulted it in would stall the UI thread on page
         // faults — exactly what the async load exists to avoid.
-        if (!ready_.count(nodeIdx)) return nullptr;
+        if (nodeIdx < 0 || nodeIdx >= static_cast<int>(nodeState_.size())
+            || !isReady(nodeIdx)) return nullptr;
         if (const Point3f* v = cloud_->nodeDataView(nodeIdx)) {
             countOut = cloud_->nodeDataCount(nodeIdx);
             return countOut ? v : nullptr;
@@ -2012,7 +2382,7 @@ const Point3f* LodManager::nodePoints(int nodeIdx, uint32_t& countOut) const
 bool LodManager::nodeHasPoints(int nodeIdx) const
 {
     if (zeroCopy_)
-        return ready_.count(nodeIdx) != 0 && cloud_->nodeDataCount(nodeIdx) > 0;
+        return isReady(nodeIdx) && cloud_->nodeDataCount(nodeIdx) > 0;
 
     auto it = cache_.find(nodeIdx);
     return it != cache_.end() && !it->second->empty();

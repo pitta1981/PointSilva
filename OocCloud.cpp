@@ -1044,8 +1044,8 @@ bool OocCloud::buildRange(const PtsView& src, const PtsView& dst,
         // Parameters are ordinary variables in OpenMP clauses, including on
         // MSVC, where captured variables are treated as closure members.
         auto spawnChildren = [&](int taskLevel, std::atomic<bool>* taskOk) {
-            for (auto& childRef : children) {
-                ChildWork* cw = &childRef;
+            for (int c = 0; c < nChildren; ++c) {
+                ChildWork* cw = &children[c];
                 // Sotto leafMax il figlio sarà una foglia: scrive i suoi punti
                 // e basta, lavoro troppo breve perché valga il costo di
                 // schedulare un task. Si ricorre inline.
@@ -2402,10 +2402,54 @@ bool OocCloud::load(const QString& path)
         }
     }
 
+    // Size of the file as it is now, for the checks below (tellg after a
+    // seek to the end; the stream is done with after this).
+    f.clear();
+    f.seekg(0, std::ios::end);
+    const uint64_t fileBytes = f ? static_cast<uint64_t>(f.tellg()) : 0;
     f.close();
 
         // At this point, nodes_ is a compact on-disk mirror in RAM:
         // each descriptor has child topology + bbox + point blob location.
+
+    // ── Validate the node table before anything dereferences it ──────────────
+    //   Every consumer indexes nodes_ by childIdx and reads pointCount points
+    //   at dataOffset straight out of the mapping, with no further checks —
+    //   that is what makes access cheap. So a truncated copy, an interrupted
+    //   import or a damaged table has to be caught here, once: past this
+    //   point it would be a crash (or silently wrong geometry) in whichever
+    //   tool happened to touch the bad node first.
+    {
+        const int64_t n = static_cast<int64_t>(hdr_.nodeCount);
+        for (int64_t i = 0; i < n; ++i) {
+            const NodeDesc& nd = nodes_[static_cast<size_t>(i)];
+            const uint64_t bytes = static_cast<uint64_t>(nd.pointCount) * sizeof(Point3f);
+            if (nd.pointCount != 0
+                && (fileBytes == 0 || nd.dataOffset > fileBytes || bytes > fileBytes - nd.dataOffset)) {
+                qWarning() << path << "is truncated or corrupt: node" << i
+                           << "places" << nd.pointCount << "points at offset" << nd.dataOffset
+                           << "but the file is" << fileBytes << "bytes long";
+                nodes_.clear(); attrNodes_.clear(); parentOf_.clear();
+                return false;
+            }
+            for (int c = 0; c < 8; ++c) {
+                const int32_t ch = nd.childIdx[c];
+                // A child index must name another node; any negative value
+                // means "no child". (The root is nobody's child, so 0 is never
+                // valid: followed, it would send every traversal round in circles.)
+                if (ch >= 0 && (ch == 0 || ch >= n || ch == i)) {
+                    qWarning() << path << "has a corrupt node table: node" << i
+                               << "names child" << ch << "of" << n << "nodes";
+                    nodes_.clear(); attrNodes_.clear(); parentOf_.clear();
+                    return false;
+                }
+            }
+        }
+        if (n == 0) {
+            qWarning() << path << "contains no nodes";
+            return false;
+        }
+    }
 
     // ── Build parent-index map (O(N), ~150 KB for 38 k nodes) ───────────────
     // parentOf_[child] = parent enables constant-time upward traversal.

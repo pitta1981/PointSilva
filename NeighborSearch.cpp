@@ -67,7 +67,7 @@ void NeighborSearch::findKNearest(float x, float y, float z, int k)
             [this, self, watcher]() {
                 if (self) {
                     running_ = false;
-                    emit queryComplete(watcher->result());
+                    emit queryComplete(watcher->future().takeResult());
                 }
                 watcher->deleteLater();
             });
@@ -194,7 +194,7 @@ void NeighborSearch::findInRadius(float x, float y, float z, float radius)
             [this, self, watcher]() {
                 if (self) {
                     running_ = false;
-                    emit queryComplete(watcher->result());
+                    emit queryComplete(watcher->future().takeResult());
                 }
                 watcher->deleteLater();
             });

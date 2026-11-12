@@ -98,6 +98,11 @@ CloudStats CloudStats::compute(const ICloudSource& cloud)
     std::vector<double>  intensitySample;
     if (wantIntensity) intensitySample.reserve(kMinSample);
 
+    // Field location resolved once, not once per point (see AttrDecoder).
+    const AttrDecoder intensityOf = wantIntensity
+        ? makeAttrDecoder(*ooc, AttrField::Intensity) : AttrDecoder{};
+    const size_t attrStride = wantIntensity ? ooc->attrStride() : 0;
+
     for (int i = 0; i < cloud.nodeCount(); ++i) {
         const NodeDesc& nd = cloud.node(i);
         if (nd.level < 0 || nd.level > st.maxLevel || nd.pointCount == 0) continue;
@@ -117,7 +122,7 @@ CloudStats CloudStats::compute(const ICloudSource& cloud)
             ++st.hist[B][pts[k].b];
             if (attrs)
                 intensitySample.push_back(
-                    decodeAttrScalar(*ooc, attrs + size_t(k) * ooc->attrStride(), AttrField::Intensity));
+                    intensityOf(attrs + size_t(k) * attrStride));
         }
         st.sampled += nd.pointCount;
     }

@@ -12,15 +12,37 @@ void DensityMap::compute(const ICloudSource& cloud)
     const int N = cloud.nodeCount();
 
     // subtreePts[i] = node i's own points + all descendants' points.
-    // Depth-first allocation guarantees parent_idx < child_idx, so iterating
-    // in reverse is a valid bottom-up aggregation pass.
+    // Aggregated bottom-up by LEVEL (deepest first), which is valid whatever
+    // order the backend numbered its nodes in. Iterating indices in reverse
+    // would only be correct if every parent had a lower index than its
+    // children — true of the in-memory OOC1 builder, but not something the
+    // other backends (or a future builder) promise.
     std::vector<uint64_t> sub(static_cast<size_t>(N));
-    for (int i = 0; i < N; ++i)
+    int maxLevel = 0;
+    for (int i = 0; i < N; ++i) {
         sub[static_cast<size_t>(i)] = cloud.node(i).pointCount;
-    for (int i = N - 1; i >= 1; --i) {
-        int p = cloud.parentOf(i);
-        if (p >= 0)
-            sub[static_cast<size_t>(p)] += sub[static_cast<size_t>(i)];
+        maxLevel = std::max(maxLevel, cloud.node(i).level);
+    }
+    {
+        // Counting sort of the node indices by level.
+        std::vector<int> start(static_cast<size_t>(maxLevel) + 2, 0);
+        for (int i = 0; i < N; ++i) {
+            const int lv = std::clamp(cloud.node(i).level, 0, maxLevel);
+            ++start[static_cast<size_t>(lv) + 1];
+        }
+        for (size_t l = 1; l < start.size(); ++l) start[l] += start[l - 1];
+        std::vector<int> order(static_cast<size_t>(N));
+        std::vector<int> cursor(start.begin(), start.end() - 1);
+        for (int i = 0; i < N; ++i) {
+            const int lv = std::clamp(cloud.node(i).level, 0, maxLevel);
+            order[static_cast<size_t>(cursor[static_cast<size_t>(lv)]++)] = i;
+        }
+        for (int k = N - 1; k >= 0; --k) {
+            const int i = order[static_cast<size_t>(k)];
+            const int p = cloud.parentOf(i);
+            if (p >= 0)
+                sub[static_cast<size_t>(p)] += sub[static_cast<size_t>(i)];
+        }
     }
 
     nodeDensity_.resize(static_cast<size_t>(N));
@@ -43,6 +65,17 @@ void DensityMap::compute(const ICloudSource& cloud)
 
     minVal_ = (mn == std::numeric_limits<float>::max()) ? 0.f : mn;
     maxVal_ = mx;
+    updateLogRange();
+}
+
+// The colormap is logarithmic; its two end points depend only on the range, so
+// they are taken once here rather than on every colorize() call (which runs
+// once per drawn point in density mode).
+void DensityMap::updateLogRange()
+{
+    logValid_ = (maxVal_ > minVal_ && minVal_ > 0.f);
+    logMin_   = logValid_ ? std::log(minVal_) : 0.f;
+    logMax_   = logValid_ ? std::log(maxVal_) : 0.f;
 }
 
 // ── Phase 2: per-point density via voxel hash-grid ───────────────────────────
@@ -154,12 +187,18 @@ bool DensityMap::load(const QString& path)
     if (f.read(reinterpret_cast<char*>(&N),  sizeof(N))  != sizeof(N))  return false;
     if (f.read(reinterpret_cast<char*>(&mn), sizeof(mn)) != sizeof(mn)) return false;
     if (f.read(reinterpret_cast<char*>(&mx), sizeof(mx)) != sizeof(mx)) return false;
+    // The count comes from the file: check it against the file's own size
+    // before allocating on its word.
+    if (static_cast<qint64>(N) * static_cast<qint64>(sizeof(float))
+            != f.size() - f.pos())
+        return false;
     nodeDensity_.resize(N);
     const qint64 expected = static_cast<qint64>(N) * sizeof(float);
     if (f.read(reinterpret_cast<char*>(nodeDensity_.data()), expected) != expected) {
         nodeDensity_.clear(); return false;
     }
     minVal_ = mn; maxVal_ = mx;
+    updateLogRange();
     return true;
 }
 
@@ -168,10 +207,10 @@ bool DensityMap::load(const QString& path)
 std::array<uint8_t, 3> DensityMap::colorize(float density) const
 {
     float t = 0.f;
-    if (maxVal_ > minVal_ && density > 0.f && minVal_ > 0.f) {
+    if (logValid_ && density > 0.f) {
         const float lval = std::log(std::max(density, minVal_));
-        const float lmin = std::log(minVal_);
-        const float lmax = std::log(maxVal_);
+        const float lmin = logMin_;
+        const float lmax = logMax_;
         if (lmax > lmin)
             t = (lval - lmin) / (lmax - lmin);
         if (t < 0.f) t = 0.f;
