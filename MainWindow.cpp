@@ -82,11 +82,16 @@ private:
 #include <QFormLayout>
 #include <QMessageBox>
 #include <QCheckBox>
+#include <QComboBox>
 #include <QFrame>
 #include <cmath>
 #include <cstring>
 #include "CloudReader.h"
+#include "RustImporter.h"
+#include "FlowProgressDialog.h"
 #include "CloudWriter.h"
+#include "SourceCombo.h"
+#include "ViewGizmo.h"
 
 namespace {
 
@@ -178,10 +183,16 @@ bool askOocBuildParams(QWidget* parent, OocBuildParams& params,
                            .arg(f.join(", ")).arg(src.attrStride);
                 break;
             }
+            case OocAttrSchema::Multi:
+                what = QString("each file's own records (padded to %1 B/point) and "
+                               "headers, plus which file every point came from")
+                           .arg(src.attrStride);
+                break;
             default: what = "per-point attributes"; break;
         }
         fidelity->setText("✔ Lossless import: " + what +
-                          " will be stored and can be exported back.");
+                          " will be stored and can be exported back"
+                          + (src.schema == OocAttrSchema::Multi ? " (one source at a time)." : "."));
     } else {
         fidelity->setText(
             "⚠ Geometry and colour only. This source cannot be read losslessly "
@@ -273,6 +284,10 @@ MainWindow::MainWindow(const QString& oocPath, QWidget* parent)
     setupKPConvPanel();
 #endif
     setupMenuBar();
+    // setupVtk() refreshed the "Color by" menu before it existed: do it again,
+    // or the attribute entries (Source file included) stay hidden for the file
+    // this window was opened with.
+    refreshColorByMenu();
 
     // Debounce timer: when the camera stops moving, do a full-quality update.
     // Timer "single shot" riarmato ad ogni InteractionEvent (vedi cbInteract
@@ -300,6 +315,11 @@ MainWindow::~MainWindow()
     // members (cloud_ last) be destroyed. Left to the implicit member order,
     // a selection or classification still running when the window closes
     // would keep reading a cloud that no longer exists.
+    // The camera observer points back at this window: it must go before it does.
+    if (cameraObserverTag_ && renderer_)
+        renderer_->GetActiveCamera()->RemoveObserver(cameraObserverTag_);
+    cameraObserverTag_ = 0;
+    viewGizmo_ = nullptr;
     lodMgr_.reset();          // waits for its own node loads
     lassoSel_.reset();
     planeSel_.reset();
@@ -361,6 +381,36 @@ void MainWindow::setupVtk(const QString& oocPath)
         onLassoDrawn(pts, mods);
     };
     vtkWidget_->installEventFilter(this);   // resize overlay with the widget
+
+    // ── View gizmo (Qt overlay, bottom-left) ─────────────────────────────────
+    //   Created after the lasso overlay so it sits above it; its round shape
+    //   leaves the rest of the view to the trackball.
+    viewGizmo_ = new ViewGizmo(vtkWidget_);
+    placeViewGizmo();
+    connect(viewGizmo_, &ViewGizmo::dragStarted, this, &MainWindow::onCameraInteractionStart);
+    connect(viewGizmo_, &ViewGizmo::rotateRequested, this, [this](int axis, double rad) {
+        rotateViewAbout(axis, rad);
+    });
+    connect(viewGizmo_, &ViewGizmo::translateRequested, this, [this](int axis, double px) {
+        moveViewAlong(axis, px);
+    });
+    connect(viewGizmo_, &ViewGizmo::alignRequested, this, [this](int axis) {
+        onCameraInteractionStart();
+        lookAlongAxis(axis);
+    });
+    connect(viewGizmo_, &ViewGizmo::dragFinished, this, &MainWindow::onCameraStill);
+
+    // Keep it drawn from the camera however the camera is moved (trackball,
+    // wheel, "Previous view", fit…): one observer on the camera itself.
+    {
+        auto cb = vtkSmartPointer<vtkCallbackCommand>::New();
+        cb->SetCallback([](vtkObject*, unsigned long, void* cd, void*) {
+            reinterpret_cast<MainWindow*>(cd)->syncViewGizmo();
+        });
+        cb->SetClientData(this);
+        cameraObserverTag_ = renderer_->GetActiveCamera()->AddObserver(vtkCommand::ModifiedEvent, cb);
+        syncViewGizmo();
+    }
 
     // Lasso overlay is a pure Qt layer in front of VTK:
     // - drawing and polygon acquisition are done in widget space,
@@ -459,6 +509,7 @@ void MainWindow::setupVtk(const QString& oocPath)
     // (vedi updateScene() più sotto e onCameraInteracting/onCameraStill).
     lodMgr_   = std::make_unique<LodManager>(cloud_.get(), renderer_, this);
     refreshColorByMenu();   // enable the attribute fields THIS file carries
+    refreshSourcePanel();   // colour / visibility / lock of each merged source
 
     // Selettori di query (lazo/piano): NON disegnano nulla direttamente, ma
     // interrogano cloud_ in modo asincrono e producono un SelectionResult
@@ -911,6 +962,27 @@ void MainWindow::setupToolbar()
     statusLabel_ = new QLabel("  Loading...");
     statusLabel_->setMinimumWidth(400);
     tb->addWidget(statusLabel_);
+
+    // Merged sources: id / colour / visibility / lock of each scan. Shown only
+    // for a multi-source file — see refreshSourcePanel().
+    sourceCombo_ = new SourceCombo;
+    sourceComboAct_ = tb->addWidget(sourceCombo_);
+    sourceComboAct_->setVisible(false);
+    connect(sourceCombo_, &SourceCombo::colorByRequested, this, [this](bool on) {
+        // Through the menu actions, so menu and panel can never disagree.
+        if (on) {
+            for (auto& e : colorByAttrActs_)
+                if (e.field == AttrField::SourceFile && e.action->isEnabled()) { e.action->trigger(); return; }
+        } else if (colorByRgbAct_) {
+            colorByRgbAct_->trigger();
+        }
+    });
+    // setupVtk() ran first and already built the state of the file given on
+    // the command line, before this combo existed.
+    if (sourceState_) {
+        sourceCombo_->setState(sourceState_);
+        sourceComboAct_->setVisible(true);
+    }
 }
 
 // ── Camera event handlers ─────────────────────────────────────────────────────
@@ -986,6 +1058,113 @@ void MainWindow::onCameraInteractionStart()
         viewHistory_.erase(viewHistory_.begin());
 
     if (prevViewBtn_) prevViewBtn_->setEnabled(true);
+}
+
+// ── View gizmo ───────────────────────────────────────────────────────────────
+
+void MainWindow::placeViewGizmo()
+{
+    if (!viewGizmo_ || !vtkWidget_) return;
+    constexpr int kMargin = 12;
+    viewGizmo_->move(kMargin, std::max(0, vtkWidget_->height() - viewGizmo_->height() - kMargin));
+    viewGizmo_->raise();
+}
+
+void MainWindow::syncViewGizmo()
+{
+    if (!viewGizmo_ || !renderer_) return;
+    auto* cam = renderer_->GetActiveCamera();
+    double pos[3], foc[3], up[3];
+    cam->GetPosition(pos);
+    cam->GetFocalPoint(foc);
+    cam->GetViewUp(up);
+
+    double d[3] = { pos[0] - foc[0], pos[1] - foc[1], pos[2] - foc[2] };   // scene → viewer
+    const double dl = std::sqrt(d[0]*d[0] + d[1]*d[1] + d[2]*d[2]);
+    if (dl < 1e-12) return;
+    for (double& v : d) v /= dl;
+
+    // right = up × toViewer, then up re-derived so the frame is orthonormal.
+    double r[3] = { up[1]*d[2] - up[2]*d[1], up[2]*d[0] - up[0]*d[2], up[0]*d[1] - up[1]*d[0] };
+    const double rl = std::sqrt(r[0]*r[0] + r[1]*r[1] + r[2]*r[2]);
+    if (rl < 1e-12) return;
+    for (double& v : r) v /= rl;
+    const double u[3] = { d[1]*r[2] - d[2]*r[1], d[2]*r[0] - d[0]*r[2], d[0]*r[1] - d[1]*r[0] };
+
+    viewGizmo_->setView(r, u, d);
+}
+
+void MainWindow::rotateViewAbout(int axis, double radians)
+{
+    if (axis < 0 || axis > 2 || !lodMgr_) return;
+    auto* cam = renderer_->GetActiveCamera();
+    double pos[3], foc[3], up[3];
+    cam->GetPosition(pos);
+    cam->GetFocalPoint(foc);
+    cam->GetViewUp(up);
+
+    // The scene turns by +radians about the axis, which is the camera turning
+    // by -radians around the same axis through the focal point (Rodrigues).
+    const double phi = -radians, c = std::cos(phi), s = std::sin(phi);
+    double k[3] = { 0, 0, 0 }; k[axis] = 1;
+    auto rot = [&](const double v[3], double out[3]) {
+        const double kxv[3] = { k[1]*v[2] - k[2]*v[1], k[2]*v[0] - k[0]*v[2], k[0]*v[1] - k[1]*v[0] };
+        const double kv = k[0]*v[0] + k[1]*v[1] + k[2]*v[2];
+        for (int i = 0; i < 3; ++i) out[i] = v[i]*c + kxv[i]*s + k[i]*kv*(1 - c);
+    };
+    const double rel[3] = { pos[0]-foc[0], pos[1]-foc[1], pos[2]-foc[2] };
+    double relR[3], upR[3];
+    rot(rel, relR);
+    rot(up, upR);
+    cam->SetPosition(foc[0] + relR[0], foc[1] + relR[1], foc[2] + relR[2]);
+    cam->SetViewUp(upR);
+    cam->OrthogonalizeViewUp();
+    renderer_->ResetCameraClippingRange();
+    onCameraInteracting();
+}
+
+void MainWindow::moveViewAlong(int axis, double pixels)
+{
+    if (axis < 0 || axis > 2 || !lodMgr_) return;
+    auto* cam = renderer_->GetActiveCamera();
+    double pos[3], foc[3];
+    cam->GetPosition(pos);
+    cam->GetFocalPoint(foc);
+
+    // World units per screen pixel at the focal distance.
+    const double dist = std::sqrt((pos[0]-foc[0])*(pos[0]-foc[0]) + (pos[1]-foc[1])*(pos[1]-foc[1])
+                                + (pos[2]-foc[2])*(pos[2]-foc[2]));
+    const double h    = std::max(1, vtkWidget_->height());
+    const double wpp  = 2.0 * dist * std::tan(cam->GetViewAngle() * 0.5 * 3.14159265358979323846 / 180.0) / h;
+
+    // The scene follows the mouse, so the camera goes the other way.
+    const double shift = -pixels * wpp;
+    pos[axis] += shift;
+    foc[axis] += shift;
+    cam->SetPosition(pos);
+    cam->SetFocalPoint(foc);
+    renderer_->ResetCameraClippingRange();
+    onCameraInteracting();
+}
+
+void MainWindow::lookAlongAxis(int axis)
+{
+    if (axis < 0 || axis > 2 || !lodMgr_) return;
+    auto* cam = renderer_->GetActiveCamera();
+    double pos[3], foc[3];
+    cam->GetPosition(pos);
+    cam->GetFocalPoint(foc);
+    const double dist = std::sqrt((pos[0]-foc[0])*(pos[0]-foc[0]) + (pos[1]-foc[1])*(pos[1]-foc[1])
+                                + (pos[2]-foc[2])*(pos[2]-foc[2]));
+
+    double np[3] = { foc[0], foc[1], foc[2] };
+    np[axis] += dist;
+    cam->SetPosition(np);
+    // Z up, except when looking along Z itself: then Y is up.
+    if (axis == 2) cam->SetViewUp(0, 1, 0); else cam->SetViewUp(0, 0, 1);
+    cam->OrthogonalizeViewUp();
+    renderer_->ResetCameraClippingRange();
+    onCameraStill();
 }
 
 void MainWindow::onPreviousViewClicked()
@@ -1100,6 +1279,7 @@ void MainWindow::onOctreeBoxesToggled(bool on)
 void MainWindow::onLassoToggled(bool on)
 {
     lassoOverlay_->setActive(on);
+    if (on && viewGizmo_) viewGizmo_->raise();   // stays usable while lassoing
     updateStatus(on ? QStringLiteral("  ✏ Draw lasso  (use ⊕/⊖ buttons or Shift/Alt to combine with existing selection)...") : QString());
 }
 
@@ -1110,6 +1290,7 @@ bool MainWindow::eventFilter(QObject* obj, QEvent* ev)
 {
     if (obj == vtkWidget_ && ev->type() == QEvent::Resize) {
         if (lassoOverlay_) lassoOverlay_->setGeometry(vtkWidget_->rect());
+        placeViewGizmo();
         // Il primo Resize "vero" (dimensione reale, non lo 0x0 visto dal
         // costruttore) è ciò che sblocca il guard in updateScene(): senza
         // questo, la vista resta quasi vuota finché non arriva un evento di
@@ -1302,6 +1483,7 @@ void MainWindow::onPlanePick(QPointF pos, Qt::KeyboardModifiers mods)
 
 void MainWindow::onPlaneSelectionComplete(SelectionResult result)
 {
+    restrictToVisible(result);
     const SelectionMode mode = pendingPlaneMode_;
     switch (mode) {
         case SelectionMode::New:      lastSelection_ = std::move(result); break;
@@ -1559,6 +1741,7 @@ MainWindow::SelectionMode MainWindow::currentMode(Qt::KeyboardModifiers mods) co
 
 void MainWindow::onSelectionComplete(SelectionResult result)
 {
+    restrictToVisible(result);   // sources that are off are not selectable
     const SelectionMode mode = pendingLassoMode_;
     switch (mode) {
         case SelectionMode::New:      lastSelection_ = std::move(result); break;
@@ -1839,13 +2022,22 @@ void MainWindow::saveMask()
 void MainWindow::onHideSelection()
 {
     if (!pointMask_ || lastSelection_.byNode.empty()) return;
+    const uint64_t locked = skipLocked(lastSelection_);
+    if (lastSelection_.byNode.empty()) {
+        clearHighlight();
+        if (hideBtn_)  hideBtn_->setEnabled(false);
+        if (labelBtn_) labelBtn_->setEnabled(false);
+        updateStatus(QString("  🔒 Nothing hidden: all %1 selected pts belong to locked sources.").arg(locked));
+        return;
+    }
     pointMask_->applyFlags(lastSelection_, kFlagHidden);
     clearHighlight();
     lastSelection_ = {};
     if (hideBtn_)  hideBtn_->setEnabled(false);
     if (labelBtn_) labelBtn_->setEnabled(false);
     saveMask();
-    updateStatus(QString("  👁 Points hidden and saved to sidecar."));
+    updateStatus(locked ? QString("  👁 Points hidden and saved to sidecar (%1 pts of locked sources left untouched).").arg(locked)
+                        : QString("  👁 Points hidden and saved to sidecar."));
 }
 
 void MainWindow::onLabelSelection()
@@ -1860,6 +2052,15 @@ void MainWindow::onLabelSelection()
                                          QLineEdit::Normal, {}, &ok);
     name = name.trimmed();
     if (!ok || name.isEmpty()) return;
+
+    const uint64_t locked = skipLocked(lastSelection_);
+    if (lastSelection_.byNode.empty()) {
+        clearHighlight();
+        if (hideBtn_)  hideBtn_->setEnabled(false);
+        if (labelBtn_) labelBtn_->setEnabled(false);
+        updateStatus(QString("  🔒 Nothing labelled: all %1 selected pts belong to locked sources.").arg(locked));
+        return;
+    }
 
     // A name already in use means "more points of that same class": reuse its
     // slot and colour. Without this every Label click consumed one of the 64
@@ -1901,20 +2102,42 @@ void MainWindow::onLabelSelection()
     updateStatus(QString(existing ? "  🏷 Added %1 pts to \"%2\"."
                                   : "  🏷 Labeled %1 pts as \"%2\".")
                      .arg(labelled)
-                     .arg(name));
+                     .arg(name)
+                 + (locked ? QString(" (%1 pts of locked sources left untouched)").arg(locked)
+                           : QString()));
 }
 
 void MainWindow::onUnhideAll()
 {
     if (!pointMask_) return;
-    pointMask_->clearAll();
+
+    // Locked sources keep their flags: clear point by point instead of wiping
+    // the mask. (clearAll() stays the fast path when nothing is locked.)
+    uint64_t kept = 0;
+    const SourceMask sm = sourceState_ ? sourceState_->mask() : SourceMask{};
+    if (sm.anyLocked() && cloud_) {
+        SelectionResult flagged;
+        for (int ni = 0; ni < cloud_->nodeCount(); ++ni) {
+            const uint8_t* fl = pointMask_->nodeFlags(ni);
+            if (!fl) continue;
+            const uint32_t n = cloud_->node(ni).pointCount;
+            auto& v = flagged.byNode[ni];
+            for (uint32_t j = 0; j < n; ++j) if (fl[j]) v.push_back(j);
+            flagged.totalSelected += v.size();
+            if (v.empty()) flagged.byNode.erase(ni);
+        }
+        kept = restrictSelection(*cloud_, flagged, sm.locked);   // flagged points that stay
+        pointMask_->clearFlags(flagged, 0x00);
+    } else {
+        pointMask_->clearAll();
+    }
     clearHighlight();
     lastSelection_ = {};
     if (hideBtn_)      hideBtn_->setEnabled(false);
     if (labelBtn_)     labelBtn_->setEnabled(false);
-    if (unhideAllBtn_) unhideAllBtn_->setEnabled(false);
     saveMask();
-    updateStatus("  ↺ All flags cleared.");
+    updateStatus(kept ? QString("  ↺ Flags cleared (%1 pts of locked sources left untouched).").arg(kept)
+                      : QString("  ↺ All flags cleared."));
 }
 
 // ── Noise filter ──────────────────────────────────────────────────────────────
@@ -1933,6 +2156,7 @@ void MainWindow::onNoiseClicked()
 void MainWindow::onNoiseDetectionComplete(SelectionResult result)
 {
     noiseBtn_->setEnabled(true);
+    restrictToVisible(result);
     if (result.byNode.empty()) {
         updateStatus("  ✔ No anomalous points detected.");
         return;
@@ -2117,6 +2341,7 @@ void MainWindow::onTressDetectionComplete(SelectionResult result, TressStats sta
 {
     tressBtn_->setEnabled(true);
     lastTressStats_ = stats;
+    restrictToVisible(result);
 
     // Always show the tally: on a miss it says which threshold to loosen, and
     // on a hit it says how much was thrown away to get there.
@@ -2220,7 +2445,7 @@ void MainWindow::onKPConvClassificationComplete(std::vector<SelectionResult> per
     if (kpconvBtn_) kpconvBtn_->setEnabled(true);
 
     uint64_t total = 0;
-    for (auto& sr : perClass) total += sr.totalSelected;
+    for (auto& sr : perClass) { restrictToVisible(sr); total += sr.totalSelected; }
     if (total == 0) {
         updateStatus("  ⚠ AI classify: no points classified.");
         return;
@@ -2502,6 +2727,7 @@ void MainWindow::useCheckedKPConvAsSelection()
             if (!names.contains(item->text(0))) names << item->text(0);
         }
     }
+    restrictToVisible(sel);   // a source switched off since the run stays out
     if (sel.totalSelected == 0) {
         updateStatus("  ⚠ AI classify: no class ticked.");
         return;
@@ -2565,6 +2791,14 @@ void MainWindow::setupMenuBar()
         ", Potree 2.0 (metadata.json) or Potree 1.x (cloud.js) — "
         "no import needed"
     );
+
+    auto* mergeAct = fileMenu->addAction("Import && &merge clouds…",
+                                          QKeySequence("Ctrl+Shift+O"),
+                                          this, &MainWindow::onMergeFiles);
+    mergeAct->setToolTip("Combine several .las / .e57 files into one .ooc to view "
+                         "them together; every point remembers which file it came "
+                         "from (Color by → Source file, per-source export)");
+    mergeAct->setEnabled(RustImporter::compiledIn());
 
     fileMenu->addSeparator();
 
@@ -2685,10 +2919,16 @@ void MainWindow::onColorByTriggered(QAction* act)
         lodMgr_->setColorMode(LodManager::ColorMode::Rgb);
     } else if (kind == 1) {
         lodMgr_->setColorMode(LodManager::ColorMode::Elevation);
+    } else if (static_cast<AttrField>(act->property("attrField").toInt()) == AttrField::SourceFile) {
+        // Not the attribute path: the source id is already in every point, and
+        // the colours are the user's (SourceCombo), not the fixed palette.
+        lodMgr_->setColorMode(LodManager::ColorMode::Source);
     } else {
         lodMgr_->setAttributeColorMode(
             static_cast<AttrField>(act->property("attrField").toInt()));
     }
+    if (sourceCombo_)
+        sourceCombo_->setColorByActive(lodMgr_->colorMode() == LodManager::ColorMode::Source);
     lodMgr_->updateScene();
     renderWin_->Render();
 }
@@ -2707,6 +2947,95 @@ void MainWindow::refreshColorByMenu()
     // The LodManager just (re)created for this cloud_ always starts at
     // ColorMode::Rgb — reflect that rather than re-issuing a redundant call.
     if (colorByRgbAct_) colorByRgbAct_->setChecked(true);
+    if (sourceCombo_)   sourceCombo_->setColorByActive(false);
+
+    // A merged file is opened coloured by scan: telling the scans apart is
+    // what merging them is for, and the colour is one click away from RGB.
+    if (ooc && ooc->isMultiSource() && lodMgr_) {
+        for (auto& e : colorByAttrActs_) {
+            if (e.field != AttrField::SourceFile || !e.action->isEnabled()) continue;
+            e.action->setChecked(true);
+            lodMgr_->setColorMode(LodManager::ColorMode::Source);
+            if (sourceCombo_) sourceCombo_->setColorByActive(true);
+            break;
+        }
+    }
+}
+
+// ── Merged sources: colour / visibility / lock ───────────────────────────────
+
+void MainWindow::refreshSourcePanel()
+{
+    if (sourceCombo_) sourceCombo_->setState(nullptr);
+    delete sourceState_;
+    sourceState_ = nullptr;
+
+    auto* ooc = cloud_ ? dynamic_cast<OocCloud*>(cloud_.get()) : nullptr;
+    const bool multi = ooc && ooc->isMultiSource();
+    if (sourceComboAct_) sourceComboAct_->setVisible(multi);
+    if (!multi || !lodMgr_) return;
+
+    sourceState_ = new SourceState(this);
+    for (const auto& d : ooc->sources()) sourceState_->addSource(d.id, d.file);
+    const QString sidecar = cloudPath_ + ".ooc1sources";
+    sourceState_->load(sidecar);
+    if (sourceCombo_) sourceCombo_->setState(sourceState_);
+
+    SourceState* st = sourceState_;
+    lodMgr_->setSourceVisibility(st->mask().visible);
+    lodMgr_->setSourcePalette(st->palette());
+
+    auto redraw = [this]() {
+        if (!lodMgr_) return;
+        lodMgr_->updateScene();
+        renderWin_->Render();
+    };
+
+    connect(st, &SourceState::changed, this, [st, sidecar]() { st->save(sidecar); });
+
+    connect(st, &SourceState::colorsChanged, this, [this, st, redraw]() {
+        if (!lodMgr_) return;
+        lodMgr_->setSourcePalette(st->palette());
+        // Picking a colour only means something in the mode that shows it.
+        if (lodMgr_->colorMode() != LodManager::ColorMode::Source) {
+            for (auto& e : colorByAttrActs_)
+                if (e.field == AttrField::SourceFile && e.action->isEnabled()) {
+                    e.action->trigger();    // → onColorByTriggered: Source mode + redraw
+                    return;
+                }
+        }
+        redraw();
+    });
+
+    connect(st, &SourceState::visibilityChanged, this, [this, st, redraw]() {
+        if (!lodMgr_) return;
+        lodMgr_->setSourceVisibility(st->mask().visible);
+        // A selection made before a source went off must not keep its points.
+        if (!lastSelection_.byNode.empty()) {
+            const uint64_t dropped = restrictToVisible(lastSelection_);
+            if (dropped) {
+                const bool any = !lastSelection_.byNode.empty();
+                if (hideBtn_)  hideBtn_->setEnabled(any);
+                if (labelBtn_) labelBtn_->setEnabled(any);
+                if (any) highlightSelection(lastSelection_); else clearHighlight();
+            }
+        }
+        updateStatus(QString("  👁 %1 / %2 sources visible")
+                         .arg(st->visibleCount()).arg(st->count()));
+        redraw();
+    });
+}
+
+uint64_t MainWindow::restrictToVisible(SelectionResult& sel)
+{
+    if (!sourceState_ || !cloud_ || sel.byNode.empty()) return 0;
+    return restrictSelection(*cloud_, sel, sourceState_->mask().hiddenSet());
+}
+
+uint64_t MainWindow::skipLocked(SelectionResult& sel)
+{
+    if (!sourceState_ || !cloud_ || sel.byNode.empty()) return 0;
+    return restrictSelection(*cloud_, sel, sourceState_->mask().locked);
 }
 
 // ── onExportCloud ────────────────────────────────────────────────────────────
@@ -2729,9 +3058,22 @@ void MainWindow::onExportCloud()
         return;
     }
 
-    const bool las = CloudWriter::canExportLas(*ooc);
-    const bool e57 = CloudWriter::canExportE57(*ooc);
-    if (!las && !e57) {
+    // A merged file is exported one source at a time, each back to its own
+    // format: the dialog then starts with a choice of source.
+    const bool multi = ooc->attrSchema() == OocAttrSchema::Multi;
+    if (multi) {
+        bool any = false;
+        for (const auto& d : ooc->sources())
+            any |= CloudWriter::canExportLas(*ooc, d.id) || CloudWriter::canExportE57(*ooc, d.id);
+        if (!any) {
+            QMessageBox::warning(this, "Cannot export",
+                                 ooc->isMultiSource()
+                                     ? "None of the merged sources can be written back to its "
+                                       "original format."
+                                     : CloudWriter::describeExportability(*ooc));
+            return;
+        }
+    } else if (!CloudWriter::canExportLas(*ooc) && !CloudWriter::canExportE57(*ooc)) {
         QMessageBox::warning(this, "Cannot export",
                              CloudWriter::describeExportability(*ooc));
         return;
@@ -2741,16 +3083,66 @@ void MainWindow::onExportCloud()
     QDialog dlg(this);
     dlg.setWindowTitle("Export cloud");
 
-    auto* what = new QLabel(CloudWriter::describeExportability(*ooc), &dlg);
+    QComboBox* srcCombo = nullptr;
+    if (multi) {
+        srcCombo = new QComboBox(&dlg);
+        for (const auto& d : ooc->sources()) {
+            const bool ok = CloudWriter::canExportLas(*ooc, d.id) || CloudWriter::canExportE57(*ooc, d.id);
+            srcCombo->addItem(QString("%1 — %2 points%3")
+                                  .arg(d.file).arg(d.pointCount)
+                                  .arg(ok ? "" : " (not exportable)"),
+                              d.id);
+        }
+    }
+    auto currentSource = [&]() { return srcCombo ? srcCombo->currentData().toInt() : -1; };
+    auto sourceHasIndex = [&]() {
+        if (!multi) return ooc->hasSourceIndex();
+        const OocSourceDesc* d = ooc->source(currentSource());
+        return d && d->hasSourceIndex;
+    };
+
+    auto* what = new QLabel(&dlg);
     what->setWordWrap(true);
 
     auto* orderBox = new QCheckBox("Restore original record order", &dlg);
-    orderBox->setChecked(ooc->hasSourceIndex());
-    orderBox->setEnabled(ooc->hasSourceIndex());
-    if (!ooc->hasSourceIndex())
-        orderBox->setToolTip("Unavailable: this file was imported without a "
-                             "source index. Re-import with the option enabled "
-                             "to make record order reproducible.");
+    auto refresh = [&] {
+        what->setText(CloudWriter::describeExportability(*ooc, currentSource()));
+        const bool idx = sourceHasIndex();
+        orderBox->setChecked(idx);
+        orderBox->setEnabled(idx);
+        orderBox->setToolTip(idx ? QString()
+                                 : "Unavailable: imported without a source index. "
+                                   "Re-import with the option enabled to make record "
+                                   "order reproducible.");
+    };
+    refresh();
+    if (srcCombo)
+        QObject::connect(srcCombo, QOverload<int>::of(&QComboBox::currentIndexChanged),
+                         &dlg, [&](int) { refresh(); });
+
+    auto* buttons = new QDialogButtonBox(
+        QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dlg);
+    QObject::connect(buttons, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+    QObject::connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+
+    auto* lay = new QVBoxLayout(&dlg);
+    if (srcCombo) {
+        lay->addWidget(new QLabel("Source to export:", &dlg));
+        lay->addWidget(srcCombo);
+    }
+    lay->addWidget(what);
+    lay->addWidget(orderBox);
+    lay->addWidget(buttons);
+    if (dlg.exec() != QDialog::Accepted) return;
+
+    const int  sourceId = currentSource();
+    const bool las = CloudWriter::canExportLas(*ooc, sourceId);
+    const bool e57 = CloudWriter::canExportE57(*ooc, sourceId);
+    if (!las && !e57) {
+        QMessageBox::warning(this, "Cannot export",
+                             CloudWriter::describeExportability(*ooc, sourceId));
+        return;
+    }
 
     QStringList filters;
     if (las) {
@@ -2761,19 +3153,10 @@ void MainWindow::onExportCloud()
     }
     if (e57) filters << "E57 point cloud (*.e57)";
 
-    auto* buttons = new QDialogButtonBox(
-        QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dlg);
-    QObject::connect(buttons, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
-    QObject::connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
-
-    auto* lay = new QVBoxLayout(&dlg);
-    lay->addWidget(what);
-    lay->addWidget(orderBox);
-    lay->addWidget(buttons);
-    if (dlg.exec() != QDialog::Accepted) return;
-
     // ── Destination ──────────────────────────────────────────────────────────
-    const QString base = QFileInfo(ooc->sourcePath()).completeBaseName();
+    const OocSourceDesc* chosenSrc = ooc->source(sourceId);
+    const QString base = chosenSrc ? QFileInfo(chosenSrc->file).completeBaseName()
+                                   : QFileInfo(ooc->sourcePath()).completeBaseName();
     QString selected;
     QString outPath = QFileDialog::getSaveFileName(
         this, "Export cloud",
@@ -2801,6 +3184,7 @@ void MainWindow::onExportCloud()
 
     ExportOptions opts;
     opts.preserveOrder = orderBox->isChecked();
+    opts.sourceId      = sourceId;
 
     std::atomic<int> pct{0};
     opts.progress = [&pct](int p) { pct.store(p, std::memory_order_relaxed); };
@@ -2943,7 +3327,7 @@ void MainWindow::onOpenFile()
 {
     QString filter =
         "Point clouds (*.ooc *.las *.laz"
-#ifdef HAVE_E57
+#if defined(HAVE_E57) || defined(HAVE_RUST_IMPORTER)
         " *.e57"
 #endif
         " metadata.json cloud.js);;"
@@ -2952,7 +3336,7 @@ void MainWindow::onOpenFile()
         ";;COPC (*.laz *.copc.laz)"
 #endif
         ";;LAS (*.las)"
-#ifdef HAVE_E57
+#if defined(HAVE_E57) || defined(HAVE_RUST_IMPORTER)
         ";;E57 (*.e57)"
 #endif
 #ifdef HAVE_PDAL
@@ -2962,9 +3346,17 @@ void MainWindow::onOpenFile()
         ";;Potree 1.x (cloud.js)"
     ;
 
-    QString chosen = QFileDialog::getOpenFileName(
-        this, "Open point cloud", {}, filter);
-    if (chosen.isEmpty()) return;
+    // Several files may be selected: .las/.e57 files picked together are
+    // merged into one multi-source .ooc instead of being opened one by one.
+    const QStringList picked = QFileDialog::getOpenFileNames(
+        this, "Open point cloud (select several .las/.e57 to merge them)", {}, filter);
+    if (picked.isEmpty()) return;
+    if (picked.size() > 1) {
+        const QString merged = mergeCloudsWithDialogs(this, picked);
+        if (!merged.isEmpty()) openCloud(merged);
+        return;
+    }
+    QString chosen = picked.first();
 
     QString ext = QFileInfo(chosen).suffix().toLower();
     QString oocPath;
@@ -2974,7 +3366,7 @@ void MainWindow::onOpenFile()
         // own hierarchy is used as the LOD structure — the whole reason to
         // support COPC is that this branch costs nothing at all.
         oocPath = chosen;
-    } else if (CloudReader::canRead(chosen)) {
+    } else if (CloudReader::canRead(chosen) || RustImporter::handles(chosen)) {
         // Convert raw file to .ooc with a progress dialog
         QString dest = QFileInfo(chosen).path() + "/" +
                        QFileInfo(chosen).completeBaseName() + ".ooc";
@@ -2993,7 +3385,32 @@ void MainWindow::onOpenFile()
             //   Cancelling the dialog cancels the import: silently falling
             //   back to defaults would produce a file the user did not ask for.
             // ── Peek at file header to decide read strategy ──────────────────
-            BboxInfo bbox = CloudReader::peekBbox(chosen);
+            // .las/.e57 go through the Rust importer unless OOC_IMPORTER=cpp
+            // (see RustImporter.h); it probes the file itself, so the dialog
+            // below is fed from its summary rather than from CloudReader.
+            const bool useRust = RustImporter::shouldUse(chosen);
+            BboxInfo bbox;
+            OocSourceInfo src;
+            // Header reads (an E57's XML and embedded images, a file on a
+            // slow cloud-synced folder) can take seconds. Off the UI thread,
+            // behind the "working" animation, so the app never just sits
+            // there looking dead between the file dialog and the next step.
+            QString probeErr;
+            bool probeOk = true;
+            runWithFlow(this, "Opening " + QFileInfo(chosen).fileName(),
+                        "Reading file headers…", [&] {
+                if (useRust) {
+                    probeOk = RustImporter::probe(chosen, src, bbox, &probeErr);
+                } else {
+                    bbox = CloudReader::peekBbox(chosen);
+                    src  = CloudReader::probeSource(chosen);
+                }
+            }, 150, nullptr, kProbeShare);
+            if (!probeOk) {
+                QMessageBox::critical(this, "Import error",
+                    probeErr.isEmpty() ? "Cannot read the file header" : probeErr);
+                return;
+            }
 
             // ── What the source knows about itself ───────────────────────────
             //   Probed BEFORE the dialog so it can report exactly what this
@@ -3001,7 +3418,6 @@ void MainWindow::onOpenFile()
             //   the builder afterwards — one description, three consumers, so
             //   the stride the reader emits and the stride the file declares
             //   cannot disagree.
-            OocSourceInfo src = CloudReader::probeSource(chosen);
 
             OocBuildParams params;
             if (!askOocBuildParams(this, params, src, bbox.estimatedPoints)) return;
@@ -3015,22 +3431,34 @@ void MainWindow::onOpenFile()
                 static_cast<uint32_t>(sizeof(Point3f)) + src.attrRecordStride();
             bool useStreaming = CloudReader::shouldUseStreaming(bbox, bytesPerPoint);
 
-            QProgressDialog dlg(
-                "Reading " + QFileInfo(chosen).fileName() + "…",
-                "Cancel", 0, 100, this);
+            FlowProgressDialog dlg("Importing " + QFileInfo(chosen).fileName(), this);
+            dlg.setLabelText(useRust ? QString("Reading file headers…") : QString("Reading points…"));
+            dlg.setValue(-1);
             dlg.setWindowModality(Qt::WindowModal);
-            dlg.setMinimumDuration(0);
             dlg.show();
             QApplication::processEvents();
 
             std::atomic<int64_t> readPts{0}, totalPts{1};
             std::atomic<bool>    inBuildPhase{false};
+            ImportProgress       rustProgress(kProbeShare);
             QString err; bool ok = false;
 
+            std::atomic<bool> cancelRust{false};
             QFuture<void> fut = QtConcurrent::run([&] {
                 OocCloud tmpCloud;
 
-                if (useStreaming) {
+                if (useRust) {
+                    // Streaming decided above, with the same rule, so the
+                    // progress labels below stay right for either importer.
+                    ok = RustImporter::importFile(chosen, dest, params, src.storeSourceIndex,
+                        useStreaming ? RustImporter::Mode::Streaming
+                                     : RustImporter::Mode::InMemory,
+                        [&](int64_t done, int64_t total) {
+                            rustProgress.onProgress(done, total);
+                            return !cancelRust.load();
+                        }, nullptr, nullptr, &err,
+                        [&](const QString& p) { rustProgress.onPhase(p); });
+                } else if (useStreaming) {
                     // Single-pass streaming build: bins into sector temp files,
                     // then builds each sector in-memory.
                     auto readerFn = [&](OocCloud::BatchCb cb, QString* e) {
@@ -3073,22 +3501,22 @@ void MainWindow::onOpenFile()
 
             while (fut.isRunning()) {
                 QApplication::processEvents(QEventLoop::AllEvents, 30);
-                if (dlg.wasCanceled()) { fut.waitForFinished(); return; }
-                if (inBuildPhase.load()) {
+                // Cancelling is a request the worker honours when it next
+                // checks; the dialog stays up, animated, saying so, meanwhile.
+                if (dlg.wasCanceled()) cancelRust.store(true);
+                if (useRust) {
+                    rustProgress.update(dlg);
+                } else if (inBuildPhase.load()) {
                     dlg.setLabelText("Building octree…");
-                    dlg.setValue(85);
-                } else if (useStreaming) {
-                    dlg.setLabelText("Streaming & building…");
-                    auto tot = totalPts.load();
-                    dlg.setValue(tot > 0 ? int(readPts.load() * 95 / tot) : 0);
                 } else {
-                    // Keep UI responsive and provide coarse progress estimate
-                    // from consumed points before actual octree sort/build.
-                    auto tot = totalPts.load();
-                    dlg.setValue(tot > 0 ? int(readPts.load() * 80 / tot) : 0);
+                    dlg.setLabelText(useStreaming ? "Streaming & building…" : "Reading points…");
                 }
+                if (useRust) { /* update() above set both bars */ }
+                else if (inBuildPhase.load()) dlg.setValue(-1);   // no percentage here
+                else dlg.setProgress(readPts.load(), totalPts.load());
             }
             fut.waitForFinished();
+            if (dlg.wasCanceled()) return;
 
             if (!ok) {
                 QMessageBox::critical(this, "Import error",
@@ -3106,6 +3534,125 @@ void MainWindow::onOpenFile()
     }
 
     openCloud(oocPath);
+}
+
+// ── onMergeFiles ──────────────────────────────────────────────────────────────
+//   Several .las / .e57 files → one multi-source .ooc, so they can be viewed
+//   together while every point keeps track of the file it came from (Color
+//   by → Source file; File → Export writes one source back). Rust importer
+//   only: the merge lives in rust/ooc_import/src/merge.rs.
+QString mergeCloudsWithDialogs(QWidget* parent, const QStringList& chosen)
+{
+    if (!RustImporter::compiledIn()) {
+        QMessageBox::warning(parent, "Merge", "This build has no Rust importer.");
+        return {};
+    }
+    for (const QString& c : chosen) {
+        if (!RustImporter::handles(c)) {
+            QMessageBox::warning(parent, "Merge",
+                QString("Only .las and .e57 files can be merged; %1 is not one.\n\n"
+                        "Select several .las/.e57 files to merge them, or a single "
+                        "file of any supported kind to open it.")
+                    .arg(QFileInfo(c).fileName()));
+            return {};
+        }
+    }
+
+    const QFileInfo first(chosen.first());
+    QString dest = QFileDialog::getSaveFileName(
+        parent, QString("Save the merge of %1 files as").arg(chosen.size()),
+        first.path() + "/" + first.completeBaseName() + "_merged.ooc",
+        "OOC octree (*.ooc)");
+    if (dest.isEmpty()) return {};
+    if (QFileInfo(dest).suffix().toLower() != "ooc") dest += ".ooc";
+    for (const QString& c : chosen) {
+        if (QFileInfo(c).absoluteFilePath() == QFileInfo(dest).absoluteFilePath()) {
+            QMessageBox::warning(parent, "Merge", "The output cannot be one of the sources.");
+            return {};
+        }
+    }
+
+    // Probing N files (E57 XML and images in each) can take a while: off the
+    // UI thread, behind the "working" animation.
+    RustImporter::MergeProbe mp;
+    QString probeErr;
+    bool probeOk = false;
+    FlowStage probeStage;
+    runWithFlow(parent, QString("Merging %1 files").arg(chosen.size()),
+                "Reading file headers…", [&] {
+        probeStage.total = static_cast<int>(chosen.size());
+        probeOk = RustImporter::probeMerge(chosen, false, mp, &probeErr,
+            [&](int done, int) { probeStage.done = done; });
+    }, 150, &probeStage, kProbeShare);
+    if (!probeOk) {
+        QMessageBox::critical(parent, "Merge error", probeErr);
+        return {};
+    }
+
+    OocBuildParams params;
+    OocSourceInfo combined = mp.combined;
+    if (!askOocBuildParams(parent, params, combined, mp.estimatedPoints)) return {};
+
+    const uint32_t bytesPerPoint =
+        static_cast<uint32_t>(sizeof(Point3f)) + combined.attrRecordStride();
+    BboxInfo total;
+    total.valid           = true;
+    total.estimatedPoints = mp.estimatedPoints;
+    const bool useStreaming = CloudReader::shouldUseStreaming(total, bytesPerPoint);
+
+    FlowProgressDialog dlg(QString("Merging %1 files").arg(chosen.size()), parent);
+    dlg.setLabelText("Reading file headers…");
+    dlg.setValue(-1);
+    dlg.setWindowModality(parent ? Qt::WindowModal : Qt::ApplicationModal);
+    dlg.show();
+    QApplication::processEvents();
+
+    ImportProgress       progress(kProbeShare);
+    std::atomic<bool>    cancel{false};
+    QString err;
+    bool ok = false;
+    QFuture<void> fut = QtConcurrent::run([&] {
+        ok = RustImporter::mergeFiles(chosen, dest, params, combined.storeSourceIndex,
+            useStreaming ? RustImporter::Mode::Streaming : RustImporter::Mode::InMemory,
+            [&](int64_t d, int64_t t) {
+                progress.onProgress(d, t);
+                return !cancel.load();
+            }, nullptr, nullptr, &err,
+            [&](const QString& p) { progress.onPhase(p); });
+    });
+    while (fut.isRunning()) {
+        QApplication::processEvents(QEventLoop::AllEvents, 30);
+        if (dlg.wasCanceled()) cancel.store(true);
+        progress.update(dlg);
+    }
+    fut.waitForFinished();
+    if (dlg.wasCanceled()) return {};
+    if (!ok) {
+        QMessageBox::critical(parent, "Merge error", err.isEmpty() ? "Unknown error" : err);
+        return {};
+    }
+    dlg.setValue(100);
+    return dest;
+}
+
+void MainWindow::onMergeFiles()
+{
+    if (!RustImporter::compiledIn()) {
+        QMessageBox::warning(this, "Merge", "This build has no Rust importer.");
+        return;
+    }
+    const QStringList chosen = QFileDialog::getOpenFileNames(
+        this, "Select the point clouds to merge (⌘-click or Shift-click for several)", {},
+        "LAS / E57 (*.las *.e57);;LAS (*.las);;E57 (*.e57)");
+    if (chosen.isEmpty()) return;
+    if (chosen.size() == 1) {
+        auto btn = QMessageBox::question(this, "Merge",
+            "Only one file selected. Import it as a merged file anyway?\n"
+            "(File → Open imports a single file normally.)");
+        if (btn != QMessageBox::Yes) return;
+    }
+    const QString dest = mergeCloudsWithDialogs(this, chosen);
+    if (!dest.isEmpty()) openCloud(dest);
 }
 
 // ── fitCamera ─────────────────────────────────────────────────────────────────
@@ -3188,6 +3735,7 @@ void MainWindow::openCloud(const QString& oocPath)
     // Recreate all subsystems for the new cloud
     lodMgr_   = std::make_unique<LodManager>(cloud_.get(), renderer_, this);
     refreshColorByMenu();   // enable the attribute fields THIS file carries
+    refreshSourcePanel();
     // Il LodManager è nuovo: gli si ripropaga lo stato del toggle dell'overlay.
     if (octreeBoxBtn_ && octreeBoxBtn_->isChecked())
         lodMgr_->setShowNodeBoxes(true);

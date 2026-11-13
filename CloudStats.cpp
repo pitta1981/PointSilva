@@ -101,7 +101,6 @@ CloudStats CloudStats::compute(const ICloudSource& cloud)
     // Field location resolved once, not once per point (see AttrDecoder).
     const AttrDecoder intensityOf = wantIntensity
         ? makeAttrDecoder(*ooc, AttrField::Intensity) : AttrDecoder{};
-    const size_t attrStride = wantIntensity ? ooc->attrStride() : 0;
 
     for (int i = 0; i < cloud.nodeCount(); ++i) {
         const NodeDesc& nd = cloud.node(i);
@@ -111,18 +110,18 @@ CloudStats CloudStats::compute(const ICloudSource& cloud)
             if (!cloud.loadNodeData(i, buf)) continue;
             pts = buf.data();
         }
-        const uint8_t* attrs = nullptr;
+        OocAttrRecords attrs;   // fixed stride, or per-source runs (merged file)
         if (wantIntensity) {
-            attrs = ooc->nodeAttrView(i);
-            if (!attrs && ooc->loadNodeAttr(i, attrBuf)) attrs = attrBuf.data();
+            const uint8_t* block = ooc->nodeAttrView(i);
+            if (!block && ooc->loadNodeAttr(i, attrBuf)) block = attrBuf.data();
+            if (block) attrs = ooc->attrRecords(i, block);
         }
         for (uint32_t k = 0; k < nd.pointCount; ++k) {
             ++st.hist[R][pts[k].r];
             ++st.hist[G][pts[k].g];
             ++st.hist[B][pts[k].b];
-            if (attrs)
-                intensitySample.push_back(
-                    intensityOf(attrs + size_t(k) * attrStride));
+            if (attrs.valid())
+                intensitySample.push_back(intensityOf(attrs[k]));
         }
         st.sampled += nd.pointCount;
     }

@@ -3,6 +3,8 @@
 #include <QString>
 #include <cstdint>
 #include <cstring>
+#include <memory>
+#include <vector>
 
 // ─────────────────────────────────────────────────────────────────────────────
 //  AttrColoring — colouring the view by a per-point attribute
@@ -32,6 +34,7 @@ enum class AttrField {
     PointSourceId,       // LAS only
     Nir,                 // LAS point formats 8 / 10 only
     ScanIndex,           // E57 only — which scan a point came from
+    SourceFile,          // multi-source files only — which merged file a point came from
 };
 
 // Fixed, UI-stable order: the menu is built by iterating this.
@@ -41,6 +44,7 @@ inline constexpr AttrField kAllAttrFields[] = {
     AttrField::ScanAngle,       AttrField::GpsTime,
     AttrField::UserData,        AttrField::PointSourceId,
     AttrField::Nir,             AttrField::ScanIndex,
+    AttrField::SourceFile,
 };
 
 QString attrFieldLabel(AttrField f);     // menu text, e.g. "Classification"
@@ -65,13 +69,19 @@ bool attrFieldAvailable(const OocCloud& cloud, AttrField f);
 //
 //   A default-constructed decoder, and the one built for a field the file does
 //   not carry, yield 0 for every record.
+//
+//   Multi-source files: one decoder per source (the same field sits at a
+//   different place in a LAS and an E57 record, or is absent), picked per
+//   record by the u16 source id at its front and applied to the source's own
+//   record behind the Multi header.
 struct AttrDecoder {
-    enum class Kind : uint8_t { None, U8, I8, U16, I16Scaled, F64, Bits };
+    enum class Kind : uint8_t { None, U8, I8, U16, I16Scaled, F64, Bits, Multi };
     Kind     kind   = Kind::None;
     uint8_t  shift  = 0;        // Bits: value = (byte >> shift) & mask
     uint8_t  mask   = 0;
     uint32_t offset = 0;        // byte offset inside the record
     double   scale  = 1.0;      // I16Scaled
+    std::shared_ptr<const std::vector<AttrDecoder>> perSource;   // Multi
 
     double operator()(const uint8_t* rec) const {
         const uint8_t* p = rec + offset;
@@ -82,6 +92,11 @@ struct AttrDecoder {
             case Kind::I16Scaled: { int16_t v; std::memcpy(&v, p, 2); return v * scale; }
             case Kind::F64:  { double v; std::memcpy(&v, p, 8); return v; }
             case Kind::Bits: return (*p >> shift) & mask;
+            case Kind::Multi: {
+                uint16_t id; std::memcpy(&id, rec, 2);
+                return id < perSource->size()
+                    ? (*perSource)[id](rec + kOocMultiRecordHeader) : 0.0;
+            }
             case Kind::None: break;
         }
         return 0.0;
@@ -90,7 +105,7 @@ struct AttrDecoder {
 AttrDecoder makeAttrDecoder(const OocCloud& cloud, AttrField f);
 
 // Decodes field `f` out of one raw attribute record belonging to `cloud`.
-// `rec` must point at cloud.attrStride() bytes in the layout cloud.attrSchema()
+// `rec` must point at one record (see OocCloud::attrRecords) in the layout cloud.attrSchema()
 // describes (the source LAS point record for RawLas, the packed canonical
 // record for CanonicalE57 — see OocFormat.h). Returns 0 for a field the file
 // does not carry; callers colouring a whole file should check

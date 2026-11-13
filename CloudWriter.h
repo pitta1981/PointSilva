@@ -34,6 +34,11 @@
 //               they are preserved in the .ooc but not understood here.
 //
 //   Both exports are memory-bounded: nothing accumulates the whole cloud.
+//
+//   A multi-source (merged) file is exported one source at a time: each
+//   source's records carry its own LAS record / canonical E57 record behind a
+//   small header, and its own metadata blobs, so writing one source back is
+//   the single-source export restricted to that source's points.
 
 struct ExportOptions {
     // Restore the original record order using the stored source index. Ignored
@@ -44,6 +49,11 @@ struct ExportOptions {
     // LAS only: write .laz instead. Compression is a second pass over an
     // uncompressed intermediate, so it costs one extra file of temporary disk.
     bool compress = false;
+
+    // Multi-source (merged) files: which source to write back, in its own
+    // format, with its own header/scan metadata and only its own points.
+    // -1 for an ordinary file. See OocCloud::sources().
+    int sourceId = -1;
 
     // Called with 0..100. May be null. Called from the calling thread.
     std::function<void(int)> progress;
@@ -56,12 +66,14 @@ public:
     //   Asked before offering the action, so the UI can disable an export that
     //   this particular file cannot support rather than failing after the user
     //   has picked a filename.
-    static bool canExportLas(const OocCloud& cloud);
-    static bool canExportE57(const OocCloud& cloud);
+    //   `sourceId` selects one source of a multi-source file (-1 otherwise);
+    //   a merged file as a whole cannot be exported, only its sources.
+    static bool canExportLas(const OocCloud& cloud, int sourceId = -1);
+    static bool canExportE57(const OocCloud& cloud, int sourceId = -1);
 
-    // One line explaining what this cloud can and cannot be exported to, and
-    // why. Shown in the export dialog.
-    static QString describeExportability(const OocCloud& cloud);
+    // One line explaining what this cloud (or this source of it) can and
+    // cannot be exported to, and why. Shown in the export dialog.
+    static QString describeExportability(const OocCloud& cloud, int sourceId = -1);
 
     // ── Exports ──────────────────────────────────────────────────────────────
     static bool exportLas(const OocCloud& cloud, const QString& outPath,

@@ -64,6 +64,9 @@ set(SOURCES
     CloudWriter.cpp
     E57Metadata.cpp
     AttrColoring.cpp
+    SourceState.cpp
+    SourceCombo.cpp
+    ViewGizmo.cpp
     InteractorStyle.cpp
     LodManager.cpp
     LassoSelector.cpp
@@ -74,6 +77,8 @@ set(SOURCES
     CloudStats.cpp
     BuildMetrics.cpp
     SpillWriter.cpp
+    RustImporter.cpp
+    FlowProgressDialog.cpp
     NoiseFilter.cpp
     TressDetector.cpp
     MainWindow.cpp
@@ -126,7 +131,7 @@ if(_copc_lib)
 endif()
 
 if(APPLE)
-    list(APPEND SOURCES MacTrackpad.mm)
+    list(APPEND SOURCES MacTrackpad.mm MacApp.mm)
 endif()
 
 add_executable(OocViewer ${SOURCES})
@@ -266,6 +271,66 @@ else()
     message(STATUS "PDAL support: NO  (install PDAL to enable .laz reading)")
 endif()
 
+# ── Optional: memory-safe Rust importer (LAS / E57 → OOC1) ───────────────────
+# rust/ooc_import re-implements the LAS and E57 readers and the OOC1 v3 writer
+# (in-memory and streaming octree build) in Rust, behind a small C ABI. It is
+# built by cargo as a static library and linked in; RustImporter.cpp is the
+# C++ side. At run time it is the default for .las/.e57 and can be switched
+# off with OOC_IMPORTER=cpp or --importer cpp; LAZ always uses the C++ path.
+option(OOC_RUST_IMPORTER "Build the memory-safe Rust LAS/E57 importer" ON)
+set(_rust_importer FALSE)
+if(OOC_RUST_IMPORTER)
+    find_program(CARGO_EXECUTABLE cargo HINTS "$ENV{HOME}/.cargo/bin" /opt/homebrew/bin /usr/local/bin)
+    if(CARGO_EXECUTABLE)
+        set(_rs_dir        "${CMAKE_CURRENT_SOURCE_DIR}/rust/ooc_import")
+        set(_rs_target_dir "${CMAKE_BINARY_DIR}/rust-target")
+        if(CMAKE_BUILD_TYPE STREQUAL "Debug")
+            set(_rs_profile debug)
+            set(_rs_flags "")
+        else()
+            set(_rs_profile release)
+            set(_rs_flags "--release")
+        endif()
+        if(MSVC)
+            set(_rs_lib "${_rs_target_dir}/${_rs_profile}/ooc_import.lib")
+        else()
+            set(_rs_lib "${_rs_target_dir}/${_rs_profile}/libooc_import.a")
+        endif()
+        set(_rs_env "CARGO_TARGET_DIR=${_rs_target_dir}")
+        if(APPLE AND CMAKE_OSX_DEPLOYMENT_TARGET)
+            list(APPEND _rs_env "MACOSX_DEPLOYMENT_TARGET=${CMAKE_OSX_DEPLOYMENT_TARGET}")
+        endif()
+        file(GLOB_RECURSE _rs_sources CONFIGURE_DEPENDS "${_rs_dir}/src/*.rs")
+        add_custom_command(
+            OUTPUT  "${_rs_lib}"
+            COMMAND ${CMAKE_COMMAND} -E env --unset=MAKEFLAGS --unset=MFLAGS ${_rs_env}
+                    "${CARGO_EXECUTABLE}" build ${_rs_flags} --lib
+                    --manifest-path "${_rs_dir}/Cargo.toml"
+            DEPENDS ${_rs_sources} "${_rs_dir}/Cargo.toml" "${_rs_dir}/Cargo.lock"
+            COMMENT "Building the Rust importer (cargo ${_rs_profile})"
+            USES_TERMINAL
+            VERBATIM)
+        add_custom_target(ooc_import_rs DEPENDS "${_rs_lib}")
+        add_dependencies(OocViewer ooc_import_rs)
+        target_include_directories(OocViewer PRIVATE "${_rs_dir}/include")
+        target_link_libraries(OocViewer PRIVATE "${_rs_lib}")
+        if(APPLE)
+            target_link_libraries(OocViewer PRIVATE iconv)
+        elseif(WIN32)
+            target_link_libraries(OocViewer PRIVATE ws2_32 userenv ntdll bcrypt advapi32)
+        else()
+            target_link_libraries(OocViewer PRIVATE dl m)
+        endif()
+        target_compile_definitions(OocViewer PRIVATE HAVE_RUST_IMPORTER)
+        set(_rust_importer TRUE)
+        message(STATUS "Rust importer: YES (${CARGO_EXECUTABLE}, ${_rs_profile})")
+    else()
+        message(STATUS "Rust importer: NO  (cargo not found — https://rustup.rs)")
+    endif()
+else()
+    message(STATUS "Rust importer: OFF")
+endif()
+
 if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
     include(cmake/DeployMsvc.cmake)
 endif()
@@ -273,6 +338,9 @@ endif()
 message(STATUS "")
 message(STATUS "  Formats supported (import / export):")
 message(STATUS "    .las  : YES / YES  (direct reader, no extra deps; lossless)")
+if(_rust_importer)
+message(STATUS "    .las/.e57 import: Rust importer by default (OOC_IMPORTER=cpp for C++)")
+endif()
 if(E57Format_FOUND)
 message(STATUS "    .e57  : YES / YES  (lossless: scans, poses, images, XML)")
 else()

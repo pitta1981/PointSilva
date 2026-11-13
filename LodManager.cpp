@@ -271,6 +271,8 @@ LodManager::LodManager(ICloudSource* cloud, vtkRenderer* renderer, QObject* pare
 
     nodeState_.assign(static_cast<size_t>(cloud_->nodeCount()), uint8_t{kUnresolved});
     takeScratch_.assign(static_cast<size_t>(cloud_->nodeCount()), 0u);
+    srcRuns_.resize(static_cast<size_t>(cloud_->nodeCount()));
+    for (auto& c : srcPalette_) c = { 128, 128, 128 };
 
     // Decided once: a backend either has a live mapping for the whole session
     // or never gets one. Everything downstream branches on this instead of
@@ -1178,6 +1180,10 @@ struct DrawSlice {
     uint32_t       visible;    // … of which not hidden
     uint32_t       take;       // … of which drawn this frame (≤ visible)
     size_t         out;        // index of its first output point
+    // Only when some source is switched off AND this node holds points of it:
+    // the index ranges that belong to sources still on. `count` / `visible`
+    // already refer to those ranges alone. nullptr = the whole node.
+    const std::vector<std::pair<uint32_t, uint32_t>>* ranges = nullptr;
 };
 
 // (Not named "emit": that is a Qt macro, and it expands to nothing.)
@@ -1186,6 +1192,27 @@ inline void forEachDrawn(const DrawSlice& s, Put&& put)
 {
     const uint32_t take = s.take;
     if (take == 0) return;
+
+    if (s.ranges) {
+        // Some of the node belongs to a source that is off: same Bresenham walk
+        // as the hidden-points case below, restricted to the ranges that stay.
+        const uint32_t visible = s.visible;
+        uint32_t rem = 0, emitted = 0;
+        for (const auto& rg : *s.ranges) {
+            for (uint32_t j = rg.first; j < rg.second && emitted < take; ++j) {
+                const uint8_t flag = s.flags ? s.flags[j] : uint8_t{0};
+                if (flag & kFlagHidden) continue;
+                rem += take;
+                if (rem >= visible) {
+                    rem -= visible;
+                    put(j, flag);
+                    ++emitted;
+                }
+            }
+            if (emitted >= take) break;
+        }
+        return;
+    }
 
     if (s.visible == s.count) {
         // No hidden point: the k-th drawn point is ⌊k·count / take⌋. Stepped
@@ -1277,6 +1304,10 @@ size_t LodManager::rebuildCloud(const std::vector<NodeTake>& takes)
     size_t total = 0;
     std::vector<DrawSlice> slices;
     slices.reserve(takes.size());
+    // Kept ranges of the nodes cut by a source filter. Slices point into it,
+    // so it must never reallocate while they are alive.
+    std::vector<std::vector<std::pair<uint32_t, uint32_t>>> keptStore;
+    keptStore.reserve(takes.size());
 
     for (const NodeTake& t : takes) {
         if (t.take == 0) continue;
@@ -1289,12 +1320,43 @@ size_t LodManager::rebuildCloud(const std::vector<NodeTake>& takes)
         // The flag array has one entry per point of the node's DESCRIPTOR; a
         // payload that decoded to more points than that must not index past it.
         if (flags) nRaw = std::min(nRaw, cloud_->node(t.idx).pointCount);
-        const uint32_t hidden = flags ? std::min(pointMask_->hiddenCount(t.idx), nRaw) : 0u;
-        const uint32_t n      = nRaw - hidden;
+        uint32_t hidden = flags ? std::min(pointMask_->hiddenCount(t.idx), nRaw) : 0u;
+        uint32_t n      = nRaw - hidden;
+
+        // ── Sources switched off ─────────────────────────────────────────────
+        // Narrow the node to the runs of sources still on. A node made only of
+        // sources that are off drops out here (n == 0), a mixed one gets its
+        // kept ranges; a node whose points all stay is left untouched.
+        const std::vector<std::pair<uint32_t, uint32_t>>* ranges = nullptr;
+        if (srcFiltering_) {
+            const auto runs = sourceRunsOf(t.idx, pts, nRaw);
+            auto& kept = keptStore.emplace_back();
+            uint32_t keptCount = 0;
+            for (const SrcRun& r : *runs) {
+                if (r.first >= nRaw) break;
+                if (!SourceMask::test(srcVisible_, r.src)) continue;
+                const uint32_t e = std::min(r.end, nRaw);
+                if (!kept.empty() && kept.back().second == r.first) kept.back().second = e;
+                else kept.emplace_back(r.first, e);
+                keptCount += e - r.first;
+            }
+            if (keptCount == 0) { keptStore.pop_back(); continue; }
+            if (keptCount == nRaw) {
+                keptStore.pop_back();      // nothing of this node is off
+            } else {
+                ranges = &kept;
+                hidden = 0;
+                if (flags && pointMask_->hiddenCount(t.idx) > 0)
+                    for (const auto& rg : kept)
+                        for (uint32_t j = rg.first; j < rg.second; ++j)
+                            hidden += (flags[j] & kFlagHidden) ? 1u : 0u;
+                n = keptCount - hidden;
+            }
+        }
         if (n == 0) continue;
 
         const uint32_t take = std::min(t.take, n);
-        slices.push_back(DrawSlice{ t.idx, pts, flags, nRaw, n, take, 0 });
+        slices.push_back(DrawSlice{ t.idx, pts, flags, nRaw, n, take, 0, ranges });
         total += take;
     }
     if (total == 0) return 0;   // tutto nascosto/vuoto: niente da disegnare
@@ -1341,6 +1403,9 @@ size_t LodManager::rebuildCloud(const std::vector<NodeTake>& takes)
     // etichetta (label) > overlay > modalità corrente.
     const bool densMode = (colorMode_ == ColorMode::Density && densityMap_);
     const bool elevMode = (colorMode_ == ColorMode::Elevation);
+    const bool srcMode  = (colorMode_ == ColorMode::Source && attrCloud_
+                           && attrCloud_->isMultiSource());
+    const auto& srcPal  = srcPalette_;
 
     // Attribute mode: split by whether the field gets a fixed categorical
     // palette (single pass, decided per point like density) or a continuous
@@ -1357,7 +1422,6 @@ size_t LodManager::rebuildCloud(const std::vector<NodeTake>& takes)
     // once here instead of once per point.
     const AttrDecoder attrDecode  = attrMode ? makeAttrDecoder(*attrCloud_, attrField_)
                                              : AttrDecoder{};
-    const uint32_t    attrStride  = attrMode ? attrCloud_->attrStride() : 0u;
     const AttrField   attrField   = attrField_;
 
     if (attrContinuous) {
@@ -1437,12 +1501,15 @@ size_t LodManager::rebuildCloud(const std::vector<NodeTake>& takes)
             // Node's attribute records, index-aligned with `pts` (attribute i
             // belongs to point i — see OocCloud::loadNodeAttr). Zero-copy in the
             // common case (mmap); attrFallback is only touched when it isn't.
-            const uint8_t* attrRecs = nullptr;
+            //   Indexed through OocAttrRecords: a fixed stride for ordinary
+            //   files, per-source runs for a multi-source one.
+            OocAttrRecords attrRecs;
             if (attrMode) {
-                attrRecs = attrSrc->nodeAttrView(idx);
-                if (!attrRecs && attrSrc->loadNodeAttr(idx, attrFallback)
-                              && !attrFallback.empty())
-                    attrRecs = attrFallback.data();
+                const uint8_t* block = attrSrc->nodeAttrView(idx);
+                if (!block && attrSrc->loadNodeAttr(idx, attrFallback)
+                           && !attrFallback.empty())
+                    block = attrFallback.data();
+                if (block) attrRecs = attrSrc->attrRecords(idx, block);
             }
 
             // Overlay entries of this node. Points are visited in increasing
@@ -1527,26 +1594,31 @@ size_t LodManager::rebuildCloud(const std::vector<NodeTake>& takes)
                         c[0] = nodeCol[0]; c[1] = nodeCol[1]; c[2] = nodeCol[2];
                     });
                 }
-            } else if (attrDiscrete && attrRecs) {
+            } else if (attrDiscrete && attrRecs.valid()) {
                 run([&](uint32_t j, const Point3f&, unsigned char* c, size_t) {
-                    const int64_t v = static_cast<int64_t>(
-                        attrDecode(attrRecs + static_cast<size_t>(j) * attrStride));
+                    const int64_t v = static_cast<int64_t>(attrDecode(attrRecs[j]));
                     uint8_t ar, ag, ab;
                     discreteFieldColor(attrField, v, ar, ag, ab);
                     c[0] = ar; c[1] = ag; c[2] = ab;
                 });
-            } else if (attrContinuous && attrRecs) {
+            } else if (attrContinuous && attrRecs.valid()) {
                 // Coloured in the second pass below, once the on-screen range
                 // is known; the placeholder keeps colArr fully initialised in
                 // the meantime (this frame's actor is never shown half-written).
                 run([&](uint32_t j, const Point3f&, unsigned char* c, size_t at) {
-                    const float v = static_cast<float>(
-                        attrDecode(attrRecs + static_cast<size_t>(j) * attrStride));
+                    const float v = static_cast<float>(attrDecode(attrRecs[j]));
                     attrVal[at] = v;
                     attrHas[at] = 1;
                     range.lo = std::min(range.lo, v);
                     range.hi = std::max(range.hi, v);
                     c[0] = 0; c[1] = 0; c[2] = 0;
+                });
+            } else if (srcMode) {
+                // One user-chosen colour per source file, straight from the
+                // source id every point carries in pad.
+                run([&](uint32_t, const Point3f& p, unsigned char* c, size_t) {
+                    const auto& col = srcPal[p.pad];
+                    c[0] = col[0]; c[1] = col[1]; c[2] = col[2];
                 });
             } else if (elevMode) {
                 // Recolour by height, independent of whatever is baked into
@@ -1994,6 +2066,37 @@ void LodManager::maskChanged()
     lastSignature_.clear();   // force rebuild on next updateScene()
 }
 
+void LodManager::setSourceVisibility(const SourceMask::Bits& visible)
+{
+    srcVisible_ = visible;
+    bool all = true;
+    for (uint64_t w : visible) all &= (w == ~0ull);
+    srcFiltering_ = !all && attrCloud_ && attrCloud_->isMultiSource();
+    lastSignature_.clear();   // force rebuild on next updateScene()
+}
+
+void LodManager::setSourcePalette(const std::array<std::array<uint8_t, 3>, 256>& palette)
+{
+    srcPalette_ = palette;
+    lastSignature_.clear();
+}
+
+std::shared_ptr<const LodManager::SrcRuns>
+LodManager::sourceRunsOf(int nodeIdx, const Point3f* pts, uint32_t n)
+{
+    auto& slot = srcRuns_[static_cast<size_t>(nodeIdx)];
+    if (slot && (slot->empty() ? n == 0 : slot->back().end == n)) return slot;
+    auto runs = std::make_shared<SrcRuns>();
+    for (uint32_t j = 0; j < n;) {
+        uint32_t k = j + 1;
+        while (k < n && pts[k].pad == pts[j].pad) ++k;
+        runs->push_back({ j, k, pts[j].pad });
+        j = k;
+    }
+    slot = std::move(runs);
+    return slot;
+}
+
 void LodManager::setColorOverlay(std::shared_ptr<const ColorOverlay> overlay)
 {
     overlay_ = std::move(overlay);
@@ -2159,8 +2262,7 @@ void LodManager::enqueueLoad(int nodeIdx)
     w->setFuture(QtConcurrent::run(&nodeLoadPool_, [cloud, nodeIdx, dm, zeroCopy, attrWarm]() -> DataPtr {
         if (attrWarm) {
             if (const uint8_t* recs = attrWarm->nodeAttrView(nodeIdx))
-                warmBytes(recs, static_cast<size_t>(cloud->nodeDataCount(nodeIdx))
-                                * attrWarm->attrStride());
+                warmBytes(recs, static_cast<size_t>(attrWarm->nodeAttrBytes(nodeIdx)));
         }
         if (zeroCopy) {
             // No materialisation: the payload is already in the mapping, in

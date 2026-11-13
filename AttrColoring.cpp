@@ -119,6 +119,7 @@ QString attrFieldLabel(AttrField f)
         case AttrField::PointSourceId:   return QObject::tr("Point source ID");
         case AttrField::Nir:             return QObject::tr("Near-infrared (NIR)");
         case AttrField::ScanIndex:       return QObject::tr("Scan index");
+        case AttrField::SourceFile:      return QObject::tr("Source file");
     }
     return {};
 }
@@ -152,6 +153,9 @@ QString attrFieldTooltip(AttrField f)
         case AttrField::ScanIndex:
             return QObject::tr("Which E57 scan the point came from, shown as a fixed "
                                "colour per scan.");
+        case AttrField::SourceFile:
+            return QObject::tr("Which of the merged files the point came from, shown "
+                               "as a fixed colour per file.");
     }
     return {};
 }
@@ -163,17 +167,19 @@ bool attrFieldIsDiscrete(AttrField f)
         case AttrField::ReturnNumber:
         case AttrField::NumberOfReturns:
         case AttrField::ScanIndex:
+        case AttrField::SourceFile:
             return true;
         default:
             return false;
     }
 }
 
-bool attrFieldAvailable(const OocCloud& cloud, AttrField f)
+// Field availability for one record layout (a whole single-source file, or
+// one source of a multi-source file).
+static bool fieldAvailableFor(OocAttrSchema schema, uint32_t lasFormat, uint32_t canonMask,
+                              AttrField f)
 {
-    if (!cloud.hasAttributes()) return false;
-
-    if (cloud.attrSchema() == OocAttrSchema::RawLas) {
+    if (schema == OocAttrSchema::RawLas) {
         switch (f) {
             case AttrField::Intensity:
             case AttrField::Classification:
@@ -183,14 +189,15 @@ bool attrFieldAvailable(const OocCloud& cloud, AttrField f)
             case AttrField::UserData:
             case AttrField::PointSourceId:
                 return true;
-            case AttrField::GpsTime: return lasHasGpsTime(cloud.lasPointFormat());
-            case AttrField::Nir:     return lasHasNir(cloud.lasPointFormat());
-            case AttrField::ScanIndex: return false;
+            case AttrField::GpsTime: return lasHasGpsTime(lasFormat);
+            case AttrField::Nir:     return lasHasNir(lasFormat);
+            case AttrField::ScanIndex:
+            case AttrField::SourceFile: return false;
         }
     }
 
-    if (cloud.attrSchema() == OocAttrSchema::CanonicalE57) {
-        const uint32_t m = cloud.canonFieldMask();
+    if (schema == OocAttrSchema::CanonicalE57) {
+        const uint32_t m = canonMask;
         switch (f) {
             case AttrField::Intensity: return (m & E57F_Intensity) != 0;
             case AttrField::GpsTime:   return (m & E57F_TimeStamp) != 0;
@@ -206,7 +213,24 @@ bool attrFieldAvailable(const OocCloud& cloud, AttrField f)
     return false;
 }
 
-AttrDecoder makeAttrDecoder(const OocCloud& cloud, AttrField f)
+bool attrFieldAvailable(const OocCloud& cloud, AttrField f)
+{
+    if (!cloud.hasAttributes()) return false;
+
+    if (cloud.attrSchema() == OocAttrSchema::Multi) {
+        if (!cloud.isMultiSource()) return false;
+        if (f == AttrField::SourceFile) return true;
+        // Offered when ANY source carries it; the others decode as 0.
+        for (const auto& d : cloud.sources())
+            if (fieldAvailableFor(d.schema, d.lasPointFormat, d.canonFieldMask, f)) return true;
+        return false;
+    }
+    return fieldAvailableFor(cloud.attrSchema(), cloud.lasPointFormat(),
+                             cloud.canonFieldMask(), f);
+}
+
+static AttrDecoder makeDecoderFor(OocAttrSchema schema, uint32_t lasFormat, uint32_t canonMask,
+                                  AttrField f)
 {
     using Kind = AttrDecoder::Kind;
     AttrDecoder d;
@@ -216,8 +240,8 @@ AttrDecoder makeAttrDecoder(const OocCloud& cloud, AttrField f)
         d.offset = static_cast<uint32_t>(off);
     };
 
-    if (cloud.attrSchema() == OocAttrSchema::RawLas) {
-        const uint32_t fmt = cloud.lasPointFormat();
+    if (schema == OocAttrSchema::RawLas) {
+        const uint32_t fmt = lasFormat;
         const bool legacy  = isLegacyLasFormat(fmt);
 
         switch (f) {
@@ -255,8 +279,8 @@ AttrDecoder makeAttrDecoder(const OocCloud& cloud, AttrField f)
         return d;
     }
 
-    if (cloud.attrSchema() == OocAttrSchema::CanonicalE57) {
-        const uint32_t mask = cloud.canonFieldMask();
+    if (schema == OocAttrSchema::CanonicalE57) {
+        const uint32_t mask = canonMask;
         switch (f) {
             case AttrField::Intensity:
                 at(Kind::F64, oocE57FieldOffset(mask, E57F_Intensity));
@@ -281,6 +305,31 @@ AttrDecoder makeAttrDecoder(const OocCloud& cloud, AttrField f)
         return d;
     }
 
+    return d;
+}
+
+AttrDecoder makeAttrDecoder(const OocCloud& cloud, AttrField f)
+{
+    if (cloud.attrSchema() != OocAttrSchema::Multi)
+        return makeDecoderFor(cloud.attrSchema(), cloud.lasPointFormat(),
+                              cloud.canonFieldMask(), f);
+
+    AttrDecoder d;
+    if (!cloud.isMultiSource()) return d;
+    if (f == AttrField::SourceFile) {
+        d.kind   = AttrDecoder::Kind::U16;     // the source id itself, at offset 0
+        d.offset = 0;
+        return d;
+    }
+    auto subs = std::make_shared<std::vector<AttrDecoder>>();
+    bool any = false;
+    for (const auto& s : cloud.sources()) {
+        subs->push_back(makeDecoderFor(s.schema, s.lasPointFormat, s.canonFieldMask, f));
+        any |= subs->back().kind != AttrDecoder::Kind::None;
+    }
+    if (!any) return d;
+    d.kind      = AttrDecoder::Kind::Multi;
+    d.perSource = std::move(subs);
     return d;
 }
 

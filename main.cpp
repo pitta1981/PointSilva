@@ -5,6 +5,11 @@
 #include "CloudReader.h"
 #include "CloudWriter.h"
 #include "MainWindow.h"
+#include "FlowProgressDialog.h"
+#include "RustImporter.h"
+#ifdef __APPLE__
+#include "MacApp.h"
+#endif
 #include <QApplication>
 #include <QTextStream>
 #include <QSurfaceFormat>
@@ -89,18 +94,69 @@ QString importWithProgress(const QString& srcPath, QWidget* parent,
     // così l'attesa dell'utente non finisce nei tempi; vive fino al termine del
     // thread di lavoro, che ne marca le fasi.
     BuildMetrics metrics;
+
+    // ── Rust importer (default for .las / .e57) ──────────────────────────────
+    //   Same file, same dialog, same report: only the code doing the reading
+    //   and the writing differs. It picks streaming vs in-memory itself, with
+    //   the same rule as CloudReader::shouldUseStreaming below.
+    if (RustImporter::shouldUse(srcPath)) {
+        FlowProgressDialog dlg("Importing " + QFileInfo(srcPath).fileName(), parent);
+        dlg.setLabelText("Reading file headers…");
+        dlg.setValue(-1);
+        dlg.setWindowModality(Qt::ApplicationModal);
+        dlg.show();
+        QApplication::processEvents();
+
+        ImportProgress       progress;
+        std::atomic<bool>    cancel{false};
+        QString err; bool ok = false;
+        RustImporter::Result res;
+        QFuture<void> fut = QtConcurrent::run([&] {
+            ok = RustImporter::importFile(srcPath, oocPath, OocBuildParams{},
+                preserveSourceOrder, RustImporter::Mode::Auto,
+                [&](int64_t done, int64_t total) {
+                    progress.onProgress(done, total);
+                    return !cancel.load();
+                }, &metrics, &res, &err,
+                [&](const QString& p) { progress.onPhase(p); });
+        });
+        while (fut.isRunning()) {
+            QApplication::processEvents(QEventLoop::AllEvents, 30);
+            if (dlg.wasCanceled()) cancel.store(true);   // keeps animating until the worker stops
+            progress.update(dlg);
+        }
+        fut.waitForFinished();
+        metrics.finish();
+        if (dlg.wasCanceled()) return {};
+        if (!ok) {
+            QMessageBox::critical(parent, "Import error", err.isEmpty() ? "Unknown error" : err);
+            return {};
+        }
+        dlg.setValue(100);
+        QTextStream(stdout) << "imported " << QFileInfo(srcPath).fileName() << " ["
+                            << (res.streaming ? "streaming" : "in-memory") << ", rust]\n\n"
+                            << metrics.report() << Qt::flush;
+        return oocPath;
+    }
+
     BuildMetrics::mark(&metrics, "probe source");
 
     // Legge solo l'header del file (bounding box + conteggio punti stimato),
     // senza caricare i punti veri e propri: operazione quasi istantanea anche
     // su file multi-GB. Serve a decidere la strategia di lettura sotto.
-    BboxInfo bbox = CloudReader::peekBbox(srcPath);
+    BboxInfo bbox;
 
     // Header-only probe of everything the source knows about itself: origin,
     // per-point attribute schema, and the metadata blobs (LAS header/VLRs,
     // E57 XML and scan table) that make the resulting .ooc exportable. Cheap
     // on any file size, and shared unchanged by the reader and the builder.
-    OocSourceInfo src = CloudReader::probeSource(srcPath, preserveSourceOrder);
+    OocSourceInfo src;
+    // Header reads of an E57 (XML, embedded images) can take seconds: done off
+    // the UI thread behind the "working" animation rather than frozen.
+    runWithFlow(parent, "Opening " + QFileInfo(srcPath).fileName(), "Reading file headers…", [&] {
+        bbox = CloudReader::peekBbox(srcPath);
+        src  = CloudReader::probeSource(srcPath, preserveSourceOrder);
+    }, 150, nullptr, kProbeShare);
 
     // Confronta la RAM necessaria per tenere tutti i punti in memoria
     // (nPunti * sizeof(Point3f), 16 byte a punto) con la memoria disponibile
@@ -116,11 +172,10 @@ QString importWithProgress(const QString& srcPath, QWidget* parent,
 
     // Dialog di progresso modale (blocca l'interazione col resto della UI
     // finché l'import non finisce o l'utente preme Cancel).
-    QProgressDialog dlg(
-        "Reading " + QFileInfo(srcPath).fileName() + "…",
-        "Cancel", 0, 100, parent);
+    FlowProgressDialog dlg("Importing " + QFileInfo(srcPath).fileName(), parent);
+    dlg.setLabelText("Reading points…");
+    dlg.setValue(-1);
     dlg.setWindowModality(Qt::ApplicationModal);
-    dlg.setMinimumDuration(0);
     dlg.show();
     QApplication::processEvents();   // forza il primo repaint del dialog
 
@@ -195,27 +250,19 @@ QString importWithProgress(const QString& srcPath, QWidget* parent,
     // aggiorna la barra di progresso in base alla fase corrente.
     while (fut.isRunning()) {
         QApplication::processEvents(QEventLoop::AllEvents, 30);   // 30 ms di respiro alla UI
-        if (dlg.wasCanceled()) { fut.waitForFinished(); return {}; }  // annullato dall'utente
+        // Cancel: il lavoro C++ non si interrompe a metà, quindi il dialog
+        // resta (animato, "Cancelling…") finché il thread non finisce.
         if (inBuildPhase.load()) {
-            // Costruzione octree in corso (solo ramo non-streaming): non c'è
-            // un progresso granulare, si mostra una percentuale fissa.
             dlg.setLabelText("Building octree…");
-            dlg.setValue(85);
-        } else if (useStreaming) {
-            // Streaming: lettura e costruzione procedono insieme, quindi la
-            // barra arriva solo fino al 95% (il resto è il flush finale).
-            dlg.setLabelText("Streaming & building…");
-            auto tot = totalPts.load();
-            dlg.setValue(tot > 0 ? int(readPts.load() * 95 / tot) : 0);
+            dlg.setValue(-1);                    // nessuna percentuale in questa fase
         } else {
-            // Non-streaming, fase di sola lettura: arriva fino all'80%,
-            // il restante 20% è la build che segue.
-            auto tot = totalPts.load();
-            dlg.setValue(tot > 0 ? int(readPts.load() * 80 / tot) : 0);
+            dlg.setLabelText(useStreaming ? "Streaming & building…" : "Reading points…");
+            dlg.setProgress(readPts.load(), totalPts.load());
         }
     }
     fut.waitForFinished();   // per sicurezza: assicura la join del thread
     metrics.finish();
+    if (dlg.wasCanceled()) return {};
 
     if (!ok) {
         // Import fallito (errore di lettura o di build): mostra il motivo
@@ -300,7 +347,8 @@ static int runImportMode(const QString& srcPath, QString dest,
         dest = QFileInfo(src).path() + "/" +
                QFileInfo(src).completeBaseName() + ".ooc";
 
-    if (!CloudReader::canRead(src)) {
+    const bool useRust = RustImporter::shouldUse(src);
+    if (!useRust && !CloudReader::canRead(src)) {
         err << "import: unsupported source format: " << src << "\n";
         return 1;
     }
@@ -315,12 +363,38 @@ static int runImportMode(const QString& srcPath, QString dest,
     // Started before the header probe so that cost is accounted for too; the
     // "imported … in N ms" figure below still starts after it, as it always has.
     BuildMetrics metrics;
-    BuildMetrics::mark(&metrics, "probe source");
-    const OocSourceInfo srcInfo = CloudReader::probeSource(src, preserveSourceOrder);
-
     const auto t0 = std::chrono::steady_clock::now();
     QString e;
     bool ok = false;
+
+    if (useRust) {
+        // Same call shape as the C++ branch below: in-memory unless
+        // --streaming, so the two importers can be compared mode for mode.
+        RustImporter::Result res;
+        ok = RustImporter::importFile(src, dest, params, preserveSourceOrder,
+                forceStreaming ? RustImporter::Mode::Streaming
+                               : RustImporter::Mode::InMemory,
+                {}, &metrics, &res, &e);
+        metrics.finish();
+        const double ms = std::chrono::duration<double, std::milli>(
+                              std::chrono::steady_clock::now() - t0).count();
+        if (!ok) {
+            err << "import: " << (e.isEmpty() ? "failed" : e) << "\n";
+            return 1;
+        }
+        out << QString("imported %1 → %2 in %3 ms (%4 MB) "
+                       "[%5, rust, internalMax=%6 leafMax=%7 maxLevel=%8]\n")
+                   .arg(QFileInfo(src).fileName(), QFileInfo(dest).fileName())
+                   .arg(ms, 0, 'f', 1)
+                   .arg(QFileInfo(dest).size() / (1024.0 * 1024.0), 0, 'f', 1)
+                   .arg(res.streaming ? "streaming" : "in-memory")
+                   .arg(params.internalMax).arg(params.leafMax).arg(params.maxLevel);
+        out << "\n" << metrics.report();
+        return 0;
+    }
+
+    BuildMetrics::mark(&metrics, "probe source");
+    const OocSourceInfo srcInfo = CloudReader::probeSource(src, preserveSourceOrder);
 
     if (forceStreaming) {
         // Same call shape the GUI uses for files too large to hold in RAM.
@@ -358,8 +432,52 @@ static int runImportMode(const QString& srcPath, QString dest,
                .arg(QFileInfo(src).fileName(), QFileInfo(dest).fileName())
                .arg(ms, 0, 'f', 1)
                .arg(QFileInfo(dest).size() / (1024.0 * 1024.0), 0, 'f', 1)
-               .arg(forceStreaming ? "streaming" : "in-memory")
+               .arg(forceStreaming ? "streaming, c++" : "in-memory, c++")
                .arg(params.internalMax).arg(params.leafMax).arg(params.maxLevel);
+    out << "\n" << metrics.report();
+    return 0;
+}
+
+// ── runMergeMode ──────────────────────────────────────────────────────────────
+//
+//   OocViewer --merge <out.ooc> <src1> <src2> ... [import options]
+//
+//   Several .las/.e57 files into one multi-source .ooc (Rust importer only):
+//   one octree, every point keeping its source id, every source exportable
+//   back on its own with --export --source N.
+static int runMergeMode(const QStringList& srcs, const QString& dest,
+                        const OocBuildParams& params, bool forceStreaming,
+                        bool preserveSourceOrder)
+{
+    QTextStream out(stdout), err(stderr);
+    if (!RustImporter::compiledIn()) {
+        err << "merge: this build has no Rust importer (CMake OOC_RUST_IMPORTER)\n";
+        return 1;
+    }
+    QString why;
+    if (!OocCloud::validateBuildParams(params, &why)) {
+        err << "merge: " << why << "\n";
+        return 2;
+    }
+    BuildMetrics metrics;
+    const auto t0 = std::chrono::steady_clock::now();
+    RustImporter::Result res;
+    QString e;
+    const bool ok = RustImporter::mergeFiles(srcs, dest, params, preserveSourceOrder,
+        forceStreaming ? RustImporter::Mode::Streaming : RustImporter::Mode::Auto,
+        {}, &metrics, &res, &e);
+    metrics.finish();
+    if (!ok) {
+        err << "merge: " << (e.isEmpty() ? "failed" : e) << "\n";
+        return 1;
+    }
+    const double ms = std::chrono::duration<double, std::milli>(
+                          std::chrono::steady_clock::now() - t0).count();
+    out << QString("merged %1 file(s) → %2: %3 points in %4 ms (%5 MB) [%6]\n")
+               .arg(srcs.size()).arg(QFileInfo(dest).fileName())
+               .arg(res.points).arg(ms, 0, 'f', 1)
+               .arg(QFileInfo(dest).size() / (1024.0 * 1024.0), 0, 'f', 1)
+               .arg(res.streaming ? "streaming" : "in-memory");
     out << "\n" << metrics.report();
     return 0;
 }
@@ -371,7 +489,7 @@ static int runImportMode(const QString& srcPath, QString dest,
 //   that has to be driven through a GUI is a round trip nobody runs, so it
 //   lives here as well as in the File menu.
 static int runExportMode(const QString& oocPath, QString dest,
-                         bool preserveOrder, bool quiet)
+                         bool preserveOrder, bool quiet, int sourceId)
 {
     QTextStream out(stdout), err(stderr);
 
@@ -381,24 +499,36 @@ static int runExportMode(const QString& oocPath, QString dest,
         return 1;
     }
 
+    if (cloud.attrSchema() == OocAttrSchema::Multi && !cloud.source(sourceId)) {
+        err << "export: " << QFileInfo(oocPath).fileName() << " merges "
+            << cloud.sourceCount() << " sources; pick one with --source N:\n";
+        for (const auto& d : cloud.sources())
+            err << "  " << d.id << "  " << d.file << "  (" << d.pointCount << " points)\n";
+        return 2;
+    }
+
     if (dest.isEmpty()) {
-        // Default to the format the file came from — the only choice that can
-        // be right without asking.
+        // Default to the format the file (or the chosen source) came from —
+        // the only choice that can be right without asking.
+        const OocSourceDesc* d = cloud.source(sourceId);
+        const OocSourceFormat fmt = d ? d->format : cloud.sourceFormat();
         const char* ext = "las";
-        switch (cloud.sourceFormat()) {
+        switch (fmt) {
             case OocSourceFormat::Laz: ext = "laz"; break;
             case OocSourceFormat::E57: ext = "e57"; break;
             default: break;
         }
-        dest = QFileInfo(oocPath).path() + "/" +
-               QFileInfo(oocPath).completeBaseName() + "_export." + ext;
+        const QString base = d ? QFileInfo(d->file).completeBaseName()
+                               : QFileInfo(oocPath).completeBaseName();
+        dest = QFileInfo(oocPath).path() + "/" + base + "_export." + ext;
     }
 
     if (!quiet)
-        out << "export: " << CloudWriter::describeExportability(cloud) << "\n";
+        out << "export: " << CloudWriter::describeExportability(cloud, sourceId) << "\n";
 
     ExportOptions opts;
     opts.preserveOrder = preserveOrder;
+    opts.sourceId      = sourceId;
 
     const auto t0 = std::chrono::steady_clock::now();
     QString e;
@@ -428,6 +558,31 @@ int main(int argc, char* argv[])
     QApplication app(argc, argv);
     app.setApplicationName("OocViewer");
 
+    // ── --importer rust|cpp ───────────────────────────────────────────────
+    //   Which implementation imports .las/.e57 (see RustImporter.h). Global so
+    //   it applies to --import, to a file passed on the command line and to
+    //   the File dialog alike; OOC_IMPORTER=rust|cpp does the same from the
+    //   environment.
+    {
+        const QStringList args = app.arguments();
+        const int at = args.indexOf("--importer");
+        if (at >= 0) {
+            const QString v = (at + 1 < args.size()) ? args[at + 1].toLower() : QString();
+            if (v == "rust") {
+                if (!RustImporter::compiledIn()) {
+                    QTextStream(stderr) << "--importer rust: this build has no Rust importer\n";
+                    return 2;
+                }
+                RustImporter::setPreferred(true);
+            } else if (v == "cpp" || v == "c++") {
+                RustImporter::setPreferred(false);
+            } else {
+                QTextStream(stderr) << "usage: --importer rust|cpp\n";
+                return 2;
+            }
+        }
+    }
+
     // ── Modalità import (headless) ────────────────────────────────────────
     {
         const QStringList args = app.arguments();
@@ -452,6 +607,7 @@ int main(int argc, char* argv[])
                 else if (a == "--max-level")    nextUInt(params.maxLevel);
                 else if (a == "--streaming")    streaming = true;
                 else if (a == "--preserve-order") preserveOrder = true;
+                else if (a == "--importer")     ++i;   // handled globally
                 else if (a.startsWith("--"))    { /* not ours: ignore */ }
                 else positional << a;
             }
@@ -460,7 +616,7 @@ int main(int argc, char* argv[])
                 QTextStream(stderr)
                     << "usage: OocViewer --import <source> [<out.ooc>]\n"
                        "                 [--internal-max N] [--leaf-max N] [--max-level N]\n"
-                       "                 [--streaming] [--preserve-order]\n"
+                       "                 [--streaming] [--preserve-order] [--importer rust|cpp]\n"
                        "\n"
                        "  --internal-max  points kept as the coarse sample at each internal\n"
                        "                  node (default " << params.internalMax << "). Lower values inflate the\n"
@@ -475,6 +631,9 @@ int main(int argc, char* argv[])
                        "  --preserve-order  store each point's index in the source file\n"
                        "                  (+8 bytes/point) so an export can reproduce the\n"
                        "                  original record order exactly. Off by default.\n"
+                       "  --importer      rust (default for .las/.e57 when compiled in) or cpp,\n"
+                       "                  the original C++ reader and builder. LAZ always uses\n"
+                       "                  the C++ path.\n"
                        "\n"
                        "  Per-point attributes and the source file's own header/CRS metadata\n"
                        "  are always preserved when the format allows it; --preserve-order only\n"
@@ -495,11 +654,13 @@ int main(int argc, char* argv[])
             QStringList positional;      // <in.ooc> [<out.las|.laz|.e57>]
             bool keepOrder = true;
             bool quiet     = false;
+            int  sourceId  = -1;
 
             for (int i = at + 1; i < args.size(); ++i) {
                 const QString& a = args[i];
                 if      (a == "--no-order") keepOrder = false;
                 else if (a == "--quiet")    quiet = true;
+                else if (a == "--source" && i + 1 < args.size()) sourceId = args[++i].toInt();
                 else if (a.startsWith("--")) { /* not ours: ignore */ }
                 else positional << a;
             }
@@ -507,7 +668,7 @@ int main(int argc, char* argv[])
             if (positional.isEmpty()) {
                 QTextStream(stderr)
                     << "usage: OocViewer --export <in.ooc> [<out.las|.laz|.e57>]\n"
-                       "                 [--no-order] [--quiet]\n"
+                       "                 [--no-order] [--quiet] [--source N]\n"
                        "\n"
                        "  The output format is taken from the extension; with no output\n"
                        "  path it defaults to the format the .ooc was imported from.\n"
@@ -516,12 +677,54 @@ int main(int argc, char* argv[])
                        "                  order. Faster (sequential instead of scattered\n"
                        "                  writes) and produces the same values in a different\n"
                        "                  record order.\n"
-                       "  --quiet         omit the fidelity summary line.\n";
+                       "  --quiet         omit the fidelity summary line.\n"
+                       "  --source N      merged (multi-source) files: export source N back to\n"
+                       "                  its own format; without it the sources are listed.\n";
                 return 2;
             }
             return runExportMode(positional[0],
                                  positional.size() > 1 ? positional[1] : QString(),
-                                 keepOrder, quiet);
+                                 keepOrder, quiet, sourceId);
+        }
+    }
+
+    // ── Modalità merge (headless) ─────────────────────────────────────────
+    {
+        const QStringList args = app.arguments();
+        const int at = args.indexOf("--merge");
+        if (at >= 0) {
+            OocBuildParams params;
+            QStringList    positional;  // <out.ooc> <src1> <src2> ...
+            bool           badFlag = false, streaming = false, preserveOrder = false;
+            for (int i = at + 1; i < args.size(); ++i) {
+                const QString& a = args[i];
+                auto nextUInt = [&](uint32_t& dst) {
+                    bool okNum = false;
+                    const uint32_t v = (i + 1 < args.size()) ? args[++i].toUInt(&okNum) : 0u;
+                    if (okNum) dst = v; else badFlag = true;
+                };
+                if      (a == "--internal-max")   nextUInt(params.internalMax);
+                else if (a == "--leaf-max")       nextUInt(params.leafMax);
+                else if (a == "--max-level")      nextUInt(params.maxLevel);
+                else if (a == "--streaming")      streaming = true;
+                else if (a == "--preserve-order") preserveOrder = true;
+                else if (a.startsWith("--"))      { /* not ours: ignore */ }
+                else positional << a;
+            }
+            if (badFlag || positional.size() < 2
+                || QFileInfo(positional[0]).suffix().toLower() != "ooc") {
+                QTextStream(stderr)
+                    << "usage: OocViewer --merge <out.ooc> <src1.las|.e57> [<src2> ...]\n"
+                       "                 [--internal-max N] [--leaf-max N] [--max-level N]\n"
+                       "                 [--streaming] [--preserve-order]\n"
+                       "\n"
+                       "  Merges LAS/E57 files into one .ooc whose points remember which file\n"
+                       "  they came from (View → Color by → Source file; --export --source N\n"
+                       "  writes one source back). The sources must share a coordinate system:\n"
+                       "  they are merged as given, without reprojection.\n";
+                return 2;
+            }
+            return runMergeMode(positional.mid(1), positional[0], params, streaming, preserveOrder);
         }
     }
 
@@ -600,13 +803,25 @@ int main(int argc, char* argv[])
     // un COPC/LAZ, che porta con sé la propria gerarchia).
     QString oocPath;
 
-    if (argc > 1) {
+    // The file to open: the first argument that is neither a flag nor the
+    // value of --importer.
+    QString arg;
+    {
+        const QStringList args = app.arguments();
+        for (int i = 1; i < args.size(); ++i) {
+            if (args[i] == "--importer") { ++i; continue; }
+            if (args[i].startsWith("--")) continue;
+            arg = args[i];
+            break;
+        }
+    }
+
+    if (!arg.isEmpty()) {
         // ── Percorso passato da riga di comando ──────────────────────────
-        QString arg = argv[1];
         if (isDirectlyViewable(arg)) {
             // Già indicizzato (.ooc) o COPC: nessun import necessario.
             oocPath = arg;
-        } else if (CloudReader::canRead(arg)) {
+        } else if (CloudReader::canRead(arg) || RustImporter::handles(arg)) {
             // Formato sorgente supportato (LAS/E57/LAZ): lo importa mostrando
             // il dialog di progresso e ottiene il .ooc risultante.
             oocPath = importWithProgress(arg, nullptr, false);
@@ -633,7 +848,7 @@ int main(int argc, char* argv[])
         // build (E57/LAZ compaiono solo se le relative librerie sono attive).
         QString filter =
             "Point clouds (*.ooc *.las *.laz"
-#ifdef HAVE_E57
+#if defined(HAVE_E57) || defined(HAVE_RUST_IMPORTER)
             " *.e57"
 #endif
             ");;"
@@ -642,7 +857,7 @@ int main(int argc, char* argv[])
             ";;COPC (*.laz *.copc.laz)"
 #endif
             ";;LAS (*.las)"
-#ifdef HAVE_E57
+#if defined(HAVE_E57) || defined(HAVE_RUST_IMPORTER)
             ";;E57 (*.e57)"
 #endif
 #ifdef HAVE_PDAL
@@ -650,16 +865,27 @@ int main(int argc, char* argv[])
 #endif
             ";;Synthetic demo (open to generate)";
 
-        // Dialog di Qt, non quello nativo: a questo punto l'app non ha ancora
-        // nessuna finestra, e lanciata da terminale (es. quello di VS Code)
-        // il pannello nativo di macOS non compare mai — runModal resta in
-        // attesa del servizio di sistema che lo disegna e l'app sembra
-        // avviata senza GUI. Quello di Qt è una finestra normale dell'app.
-        QString chosen = QFileDialog::getOpenFileName(
-            nullptr, "Open point cloud", {}, filter, nullptr,
-            QFileDialog::DontUseNativeDialog);
+        // Dialog nativo. A questo punto l'app non ha ancora nessuna finestra
+        // e, lanciata da terminale (es. quello di VS Code), parte come
+        // processo in background: il pannello nativo poteva non comparire
+        // mai. Per questo qui si usava il dialog di Qt, che però interroga il
+        // disco in modo sincrono e su cartelle cloud lente (OneDrive in
+        // sincronizzazione) andava in crash dentro Qt aprendo la tendina
+        // "Look in". Portare prima l'app in primo piano risolve il primo
+        // problema e permette di usare il pannello di sistema, che gestisce
+        // le cartelle cloud.
+#ifdef __APPLE__
+        macBringAppToFront();
+#endif
+        // Più file selezionati insieme (.las/.e57) = unione in un unico
+        // .ooc multi-sorgente, con gli stessi dialog della GUI.
+        const QStringList picked = QFileDialog::getOpenFileNames(
+            nullptr, "Open point cloud (select several .las/.e57 to merge them)", {}, filter);
+        const QString chosen = picked.isEmpty() ? QString() : picked.first();
 
-        if (chosen.isEmpty()) {
+        if (picked.size() > 1) {
+            oocPath = mergeCloudsWithDialogs(nullptr, picked);
+        } else if (chosen.isEmpty()) {
             // Utente ha annullato il dialog: invece di uscire, genera (se non
             // già presente) e apre una nuvola sintetica dimostrativa.
             oocPath = "demo.ooc";

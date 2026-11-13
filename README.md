@@ -68,16 +68,68 @@ encoding is libE57Format's to choose.
 | `.laz` | With laz-perf, lossless; PDAL fallback is geometry-only | With laz-perf |
 | `.e57` | When libE57Format is present (submodule, auto-built), lossless | When libE57Format is present |
 
+`.las` and `.e57` are imported by default by the **Rust importer**
+(`rust/ooc_import`, see [its README](rust/ooc_import/README.md)): a
+memory-safe re-implementation of the LAS/E57 readers and of the OOC1 writer
+that produces the same files as the C++ code. The C++ importer stays available
+with `--importer cpp` or `OOC_IMPORTER=cpp`, and always handles `.laz`.
+
+### Merging several clouds into one file
+
+Several `.las` / `.e57` files (mixed freely, up to 255) can be merged into
+**one** `.ooc` and viewed together — **File → Import & merge clouds…**
+(Ctrl+Shift+O) or `--merge`. Rust importer only.
+
+* All points share one octree, in one common frame (origin = centre of the
+  union of the sources' boxes). Sources are merged as given, **without
+  reprojection**: they must already share a coordinate system. The import
+  warns when the merged extent is so large that float32 render coordinates
+  lose millimetre resolution (typically: one source local, one georeferenced).
+* Every point keeps the id of its source file, in two places: the spare byte
+  of the 16-byte render point (`Point3f::pad`), and the first two bytes of its
+  attribute record. **View → Color by → Source file** colours by it.
+* The **Sources** drop-down in the toolbar (merged files only) lists every
+  source with its id, colour, visibility and lock. Colour: click the swatch
+  (the view switches to *Source file* colouring). Visibility: a source that is
+  off is not drawn and not selectable — lasso, surface, noise, tress and AI
+  results all keep only the sources that are on. Lock: a locked source stays
+  visible but Hide / Label / Unhide-all leave its points untouched. The state
+  is saved next to the cloud, in `<cloud>.ooc1sources`.
+  Limitation: tools that look at neighbourhoods (noise, AI classification)
+  still read the points of hidden sources as context; only their *results*
+  are restricted. The point budget is also still planned on whole nodes, so
+  with most sources off the view is correct but not denser.
+* Each source keeps its own record (raw LAS record / canonical E57 record) and
+  its own metadata (LAS header + VLRs, E57 XML, scans, images, CRS), so each
+  can be **exported back on its own**: File → Export cloud… asks which source,
+  or `--export merged.ooc out.las --source N`. With `--preserve-order` the
+  exported LAS is byte-identical to the original.
+* Each source's records keep their own size in the file: inside every node
+  the points are grouped by source and stored as one run per source, so a
+  LAS next to a field-rich E57 pays no padding (8 B/point of source header
+  on top of the record, plus 8 with `--preserve-order`). The render payload
+  stays 16 B/pt and is drawn exactly as any other file.
+
+Layout details: *Multi-source files* in [OocFormat.h](OocFormat.h) and
+[merge.rs](rust/ooc_import/src/merge.rs). `tests/check_merged_ooc.py` checks a
+merged file point by point against its sources.
+
 ## Command line
 
 ```bash
 OocViewer <file>                       # open (imports first if needed)
 
-OocViewer --import <src> [<out.ooc>] [--preserve-order]
+OocViewer --import <src> [<out.ooc>] [--preserve-order] [--streaming]
                                        # headless conversion to .ooc
 
-OocViewer --export <in.ooc> [<out.las|.laz|.e57>] [--no-order]
-                                       # write it back out
+OocViewer --importer rust|cpp ...      # which importer handles .las/.e57
+                                       # (also: OOC_IMPORTER=rust|cpp)
+
+OocViewer --export <in.ooc> [<out.las|.laz|.e57>] [--no-order] [--source N]
+                                       # write it back out (merged file: source N)
+
+OocViewer --merge <out.ooc> <src1> <src2> ... [--preserve-order] [--streaming]
+                                       # several .las/.e57 → one multi-source .ooc
 
 OocViewer --bench <file> [<file2>] \
           [--repeat N] [--threads N] [--budget N|0] \
@@ -97,6 +149,23 @@ cmp scan.las roundtrip.las          # identical
 In the GUI the same actions are **File → Open cloud…** and
 **File → Export cloud…** (Ctrl+E); the import dialog reports up front exactly
 what this build can preserve from the source you picked.
+
+## Navigating the view
+
+Besides the mouse trackball, the round **view gizmo** in the bottom-left corner
+of the 3-D view moves the camera by plane and by axis. It always shows the world
+axes as the camera sees them.
+
+* **Rings** (one per plane — XY, XZ, YZ): drag along a ring to rotate the view
+  in that plane, i.e. around the perpendicular axis, through the point the
+  camera looks at.
+* **Arrows** (X, Y, Z): drag an arrow to move the view along that axis.
+  Double-click an arrow tip to look at the scene from that axis.
+
+Both grab the scene: what is under the cursor follows it. Each gesture is one
+step of *Previous view*, and the cloud is drawn at interactive quality while it
+lasts, as with the trackball. Outside the round area the mouse reaches the view
+as usual.
 
 ## Colouring by attribute
 
@@ -183,6 +252,7 @@ fetched so far.
 | OpenMP | any | No (single-thread fallback) |
 | PDAL | any | No (enables `.laz` import) |
 | laz-perf | ≥ 3 | No (enables the COPC backend) |
+| Rust (cargo) | ≥ 1.82 | No (enables the memory-safe Rust importer; `brew install rust` or https://rustup.rs) |
 
 libE57Format (`.e57` support) and laz-perf (COPC support) are included as git
 submodules and built automatically — no manual installation needed.
@@ -371,6 +441,7 @@ to complete upstream source trees for the missing libraries.
 | Option | Default | Description |
 |--------|---------|-------------|
 | `OOC_ENABLE_OPENMP` | `ON` | Parallel acceleration for the OOC builder |
+| `OOC_RUST_IMPORTER` | `ON` | Build the Rust LAS/E57 importer when `cargo` is found |
 | `OOC_FETCH_DEPENDENCIES` | `ON` | Download/build missing Qt, VTK and Xerces |
 | `OOC_DEPS_ROOT` | `build/_deps` | Dependency sources, build trees and installations |
 | `OOC_DEPS_JOBS` | `2` | Parallel compilation jobs per dependency |

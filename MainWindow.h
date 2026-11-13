@@ -9,6 +9,7 @@
 #include "NoiseFilter.h"
 #include "TressDetector.h"
 #include "AttrColoring.h"
+#include "SourceState.h"
 #ifdef HAVE_ONNXRUNTIME
 #include "KPConvClassifier.h"
 #endif
@@ -36,6 +37,8 @@ class QActionGroup;
 class QDockWidget;
 class QTreeWidget;
 class QTreeWidgetItem;
+class SourceCombo;
+class ViewGizmo;
 
 class LodManager;
 class LassoOverlay;
@@ -50,6 +53,12 @@ class vtkGenericOpenGLRenderWindow;
 //     • PointCloudInteractorStyle for trackball + lasso capture
 //
 //   Launch: MainWindow win("path/to/cloud.ooc");  win.show();
+// Several .las/.e57 files → one multi-source .ooc, through the same dialogs
+// the GUI uses (output path, import options, progress). Returns the .ooc
+// path, or empty when cancelled or failed (the user has been told why).
+// Usable before any window exists (startup dialog in main.cpp).
+QString mergeCloudsWithDialogs(QWidget* parent, const QStringList& files);
+
 class MainWindow : public QMainWindow
 {
     Q_OBJECT
@@ -75,6 +84,7 @@ private slots:
     void onPlaneSelectionComplete(SelectionResult result);
     void clearHighlight();
     void onOpenFile();
+    void onMergeFiles();           // several LAS/E57 → one multi-source .ooc (Rust importer)
     void onShowStorageMetrics();   // backend efficiency panel (OOC1 vs COPC)
     void onExportCloud();          // write the cloud back out as LAS/LAZ/E57
     void onDensityToggled(bool on);
@@ -148,6 +158,18 @@ private:
     // Calling this while the previous cloud is open is safe.
     void openCloud(const QString& oocPath);
     void fitCamera();
+
+    // ── View gizmo (bottom-left): rotate by plane, move by axis ───────────────
+    //   The gizmo only reports mouse movement; these move the camera the same
+    //   way a trackball drag does (one undo step per gesture, interactive LOD
+    //   while moving, full quality on release).
+    void syncViewGizmo();                       // redraw it from the camera
+    void rotateViewAbout(int axis, double radians);   // scene turns about world axis
+    void moveViewAlong(int axis, double pixels);      // scene slides along world axis
+    void lookAlongAxis(int axis);                     // camera on +axis, looking at the focal point
+    void placeViewGizmo();
+    ViewGizmo*      viewGizmo_         = nullptr;
+    unsigned long   cameraObserverTag_ = 0;
 
     // Snapshot of the active camera, enough to restore rotate/pan/zoom
     // (no parallel projection anywhere in this app, so no ParallelScale).
@@ -237,6 +259,22 @@ private:
     QAction*         colorByDensityAct_  = nullptr;   // kept in sync with densityBtn_
     struct ColorByAttrAction { QAction* action; AttrField field; };
     std::vector<ColorByAttrAction> colorByAttrActs_;
+    // ── Merged sources (multi-source files only) ──────────────────────────────
+    //   One entry per scan: colour, visibility, lock. The combo in the toolbar
+    //   edits it; everything else only reads it:
+    //     colour      → LodManager's "Source file" colour mode
+    //     visibility  → LodManager skips the source, and no selection tool
+    //                   keeps its points (restrictToVisible)
+    //     lock        → hide / label / clear leave its points alone (skipLocked)
+    //   Persisted next to the cloud, in <cloud>.ooc1sources.
+    SourceState*     sourceState_        = nullptr;
+    SourceCombo*     sourceCombo_        = nullptr;
+    QAction*         sourceComboAct_     = nullptr;   // toolbar slot of the combo
+    void             refreshSourcePanel();            // (re)build for the loaded cloud_
+    // Drops from `sel` the points of sources that are switched off; returns how many.
+    uint64_t         restrictToVisible(SelectionResult& sel);
+    // Drops from `sel` the points of locked sources; returns how many.
+    uint64_t         skipLocked(SelectionResult& sel);
     // ── Mask action buttons ───────────────────────────────────────────────────
     QPushButton*     hideBtn_         = nullptr;   // hide lastSelection_
     QPushButton*     labelBtn_        = nullptr;   // label lastSelection_

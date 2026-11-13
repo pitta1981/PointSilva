@@ -80,6 +80,20 @@ namespace OocBlobTag {
     constexpr uint32_t Wkt       = oocTag('W','K','T',' ');  // CRS as WKT text
     constexpr uint32_t Manifest  = oocTag('S','R','C','M');  // JSON: source provenance
     constexpr uint32_t AttrSchema= oocTag('A','T','S','C');  // JSON: attribute layout
+
+    // ── Multi-source files (OocAttrSchema::Multi) ───────────────────────────
+    //   JSON list of the merged sources: file, format, per-source record
+    //   layout, own origin, point count, world box. Every other blob that
+    //   belongs to ONE source carries oocSourceBlobFlags(id, sub) as flags.
+    constexpr uint32_t SourceList= oocTag('S','R','C','L');
+}
+
+// Flags of a blob belonging to source `id` of a multi-source file: the blob's
+// own sub-index (e.g. an E57 image index) in the low 16 bits, id + 1 in the
+// high 16. File-wide blobs keep a zero high half, so the two never collide.
+inline uint32_t oocSourceBlobFlags(int id, uint32_t sub = 0)
+{
+    return (static_cast<uint32_t>(id + 1) << 16) | (sub & 0xFFFFu);
 }
 
 // ── Blob directory entry (32 B) ──────────────────────────────────────────────
@@ -107,7 +121,8 @@ struct OocBlob {
 struct NodeAttrDesc {
     uint64_t attrOffset;   // absolute byte offset of this node's attribute block
     uint32_t attrCount;    // == NodeDesc::pointCount; stored so the pair can be checked
-    uint32_t pad;
+    uint32_t blockBytes8;  // OocAttr_SourceRuns files: block size / 8 (blocks vary
+                           // in record size there); 0 in every other file
 };
 static_assert(sizeof(NodeAttrDesc) == 16, "attr table layout is on-disk");
 
@@ -116,6 +131,7 @@ enum class OocAttrSchema : uint32_t {
     None         = 0,   // v1/v2 behaviour: geometry + colour only
     RawLas       = 1,   // the source LAS point record, verbatim
     CanonicalE57 = 2,   // packed E57 fields, layout given by canonFieldMask
+    Multi        = 3,   // several merged sources — see "Multi-source files" below
 };
 
 enum class OocSourceFormat : uint32_t {
@@ -123,7 +139,45 @@ enum class OocSourceFormat : uint32_t {
     Las     = 1,
     Laz     = 2,
     E57     = 3,
+    Multi   = 4,        // merged from several sources (formats in the SRCL blob)
 };
+
+// ── Multi-source files ───────────────────────────────────────────────────────
+//
+//   Written by the Rust importer's merge (rust/ooc_import/src/merge.rs):
+//   several LAS / E57 files in one octree, in one common local frame, every
+//   point remembering which file it came from — twice, for two consumers:
+//
+//     • Point3f::pad = source id (OocHeader::sourceCount != 0). Free, and seen
+//       by anything that reads the render payload, without the attributes.
+//
+//     • the attribute record (OocAttrSchema::Multi):
+//
+//         [u16 source id][6 B zero][source's own record, pad to 8][u64 idx]?
+//          0               2        kOocMultiRecordHeader
+//
+//       The source's own record is exactly what a single-source import of
+//       that file stores (raw LAS record / canonical E57 record / nothing),
+//       so the tail of a Multi record can be handed to the single-source
+//       decoders and exporters unchanged. The optional u64 is the point's
+//       index in ITS source file.
+//
+//   Records therefore differ in size from source to source, and are NOT at
+//   a fixed stride (OocAttr_SourceRuns): each node's points are grouped by
+//   source, and its attribute block is
+//
+//       u32 runCount, u32 0
+//       runCount × { u16 source id, u16 0, u32 count }     (ascending source)
+//       the runs' records, run after run, each at its source's stride
+//
+//   whose size is NodeAttrDesc::blockBytes8 × 8. OocCloud::attrRecords()
+//   turns a block into index → record; nothing else should do the arithmetic.
+//   OocHeader::attrStride is then the LARGEST source stride, an upper bound.
+//
+//   Per-source layout and metadata live in the SRCL blob and in blobs flagged
+//   with oocSourceBlobFlags().
+static constexpr uint32_t kOocMultiRecordHeader = 8;
+static constexpr int      kOocMaxSources        = 255;   // id must fit Point3f::pad
 
 // ── Canonical E57 field set ──────────────────────────────────────────────────
 //
@@ -226,6 +280,10 @@ enum OocAttrFlag : uint32_t {
     // Off by default: 8 B/point is 8 GB on a billion-point cloud, and most
     // consumers never depend on order.
     OocAttr_SourceIndex = 1u << 0,
+
+    // Multi-source files: node attribute blocks are per-source runs of
+    // variable-size records (see "Multi-source files" above).
+    OocAttr_SourceRuns  = 1u << 1,
 };
 
 // ── On-disk headers ──────────────────────────────────────────────────────────
@@ -296,8 +354,10 @@ struct OocHeader {
     uint32_t sourceFormat;       // OocSourceFormat the file was imported from
     uint32_t sourcePointRecLen;  // LAS point record length (RawLas only)
     uint32_t sourcePointFormat;  // LAS point data record format (RawLas only)
+    uint32_t sourceCount;        // multi-source files: number of sources; 0 otherwise
+                                 // (was reservedV3[0], always written as 0)
 
-    uint32_t reservedV3[28];     // zero-filled; pads the header to 256 B
+    uint32_t reservedV3[27];     // zero-filled; pads the header to 256 B
 };
 static_assert(sizeof(OocHeader) == 256, "v3 header must stay 256 B (see reservedV3[])");
 

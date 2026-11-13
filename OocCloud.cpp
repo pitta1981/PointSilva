@@ -7,6 +7,9 @@
 #include <QTemporaryDir>
 #include <QFileInfo>
 #include <QFile>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -2302,6 +2305,7 @@ bool OocCloud::load(const QString& path)
     blobDir_.clear();
     blobCache_.clear();
     blobCached_.clear();
+    sources_.clear();
     origin_[0] = origin_[1] = origin_[2] = 0.0;
 
     if (prefix.version == 1) {
@@ -2466,6 +2470,8 @@ bool OocCloud::load(const QString& path)
     if (!mapFile(path))
         qWarning() << "mmap failed, falling back to per-call file I/O";
 
+    if (attrSchema() == OocAttrSchema::Multi) parseSourceList();
+
     qInfo() << "Loaded cloud:" << hdr_.totalPoints << "pts,"
             << hdr_.nodeCount << "nodes, v" << hdr_.version
             << "(internalMax=" << params_.internalMax
@@ -2501,7 +2507,8 @@ bool OocCloud::loadNodeAttr(int nodeIdx, std::vector<uint8_t>& out) const
     }
     if (ad.attrCount == 0) return true;
 
-    const size_t bytes = static_cast<size_t>(ad.attrCount) * hdr_.attrStride;
+    const size_t bytes = static_cast<size_t>(nodeAttrBytes(nodeIdx));
+    if (bytes == 0) return false;
     out.resize(bytes);
 
     if (mappedFile_) {
@@ -2525,14 +2532,107 @@ const uint8_t* OocCloud::nodeAttrView(int nodeIdx) const
 
     const NodeAttrDesc& ad = attrNodes_[static_cast<size_t>(nodeIdx)];
     if (ad.attrCount != nodes_[static_cast<size_t>(nodeIdx)].pointCount) return nullptr;
-    if (ad.attrOffset + static_cast<uint64_t>(ad.attrCount) * hdr_.attrStride > mappedSize_)
+    if (ad.attrOffset + nodeAttrBytes(nodeIdx) > mappedSize_)
         return nullptr;
 
     return reinterpret_cast<const uint8_t*>(
         static_cast<const char*>(mappedFile_) + ad.attrOffset);
 }
 
+uint64_t OocCloud::nodeAttrBytes(int nodeIdx) const
+{
+    if (nodeIdx < 0 || nodeIdx >= static_cast<int>(attrNodes_.size())) return 0;
+    const NodeAttrDesc& ad = attrNodes_[static_cast<size_t>(nodeIdx)];
+    return hasSourceRuns() ? static_cast<uint64_t>(ad.blockBytes8) * 8u
+                           : static_cast<uint64_t>(ad.attrCount) * hdr_.attrStride;
+}
+
+// ── OocCloud::attrRecords ────────────────────────────────────────────────────
+//   The one place that knows how a node block maps point index → record. For
+//   source runs everything the block says is checked against the source list
+//   and the node before it is believed: a run table that disagrees would
+//   otherwise send every decoder past the end of the block.
+OocAttrRecords OocCloud::attrRecords(int nodeIdx, const uint8_t* block) const
+{
+    OocAttrRecords r;
+    if (nodeIdx < 0 || nodeIdx >= static_cast<int>(attrNodes_.size())) return r;
+    const uint32_t n = nodes_[static_cast<size_t>(nodeIdx)].pointCount;
+    r.count_ = n;
+    r.base_  = block;
+    if (n == 0) { r.ok_ = true; return r; }
+    if (!block) return r;
+
+    if (!hasSourceRuns()) {
+        r.stride_ = hdr_.attrStride;
+        r.ok_     = r.stride_ != 0;
+        return r;
+    }
+    if (!isMultiSource()) return r;
+
+    const uint64_t bytes = nodeAttrBytes(nodeIdx);
+    if (bytes < 8) return r;
+    uint32_t runCount = 0;
+    std::memcpy(&runCount, block, 4);
+    if (runCount == 0 || runCount > static_cast<uint32_t>(sources_.size())
+        || 8u + 8u * static_cast<uint64_t>(runCount) > bytes)
+        return r;
+
+    uint64_t offset = 8u + 8u * runCount;
+    uint32_t first  = 0;
+    int      prev   = -1;
+    r.runs_.reserve(runCount);
+    for (uint32_t k = 0; k < runCount; ++k) {
+        uint16_t src = 0; uint32_t cnt = 0;
+        std::memcpy(&src, block + 8 + 8 * k, 2);
+        std::memcpy(&cnt, block + 8 + 8 * k + 4, 4);
+        if (static_cast<int>(src) <= prev || src >= sources_.size() || cnt == 0
+            || cnt > n - first)
+            return OocAttrRecords{};
+        prev = src;
+        OocAttrRecords::Run run;
+        run.first  = first;
+        run.end    = first + cnt;
+        run.stride = sources_[src].recordStride;
+        run.source = src;
+        run.offset = static_cast<size_t>(offset);
+        offset += static_cast<uint64_t>(cnt) * run.stride;
+        first  += cnt;
+        r.runs_.push_back(run);
+    }
+    if (first != n || offset != bytes) return OocAttrRecords{};
+    r.ok_ = true;
+    return r;
+}
+
 // ── OocCloud::blob / crsWkt ──────────────────────────────────────────────────
+
+QByteArray OocCloud::blobPayload(size_t i) const
+{
+    const OocBlobEntry& e = blobDir_[i];
+    if (blobCached_[i]) return blobCache_[i];
+    blobCached_[i] = true;   // set first: a failed read caches the emptiness
+                             // rather than retrying on every call
+
+    // 2 GiB is far past any legitimate metadata blob; a larger one means a
+    // corrupt directory, and allocating on its word would be the crash.
+    if (e.size == 0 || e.size > (1ull << 31)) return {};
+
+    if (mappedFile_ && e.offset + e.size <= mappedSize_) {
+        blobCache_[i] = QByteArray(
+            static_cast<const char*>(mappedFile_) + e.offset,
+            static_cast<qsizetype>(e.size));
+        return blobCache_[i];
+    }
+
+    std::ifstream f(path_.toStdString(), std::ios::binary);
+    if (!f) return {};
+    QByteArray data(static_cast<qsizetype>(e.size), Qt::Uninitialized);
+    f.seekg(static_cast<std::streamoff>(e.offset));
+    f.read(data.data(), static_cast<std::streamsize>(e.size));
+    if (!f) return {};
+    blobCache_[i] = std::move(data);
+    return blobCache_[i];
+}
 
 QByteArray OocCloud::blob(uint32_t tag, int flags) const
 {
@@ -2546,37 +2646,100 @@ QByteArray OocCloud::blob(uint32_t tag, int flags) const
         const OocBlobEntry& e = blobDir_[i];
         if (e.tag != tag) continue;
         if (flags >= 0 && e.flags != static_cast<uint32_t>(flags)) continue;
-
-        if (blobCached_[i]) return blobCache_[i];
-        blobCached_[i] = true;   // set first: a failed read caches the emptiness
-                                 // rather than retrying on every call
-
-        // 2 GiB is far past any legitimate metadata blob; a larger one means a
-        // corrupt directory, and allocating on its word would be the crash.
-        if (e.size == 0 || e.size > (1ull << 31)) return {};
-
-        if (mappedFile_ && e.offset + e.size <= mappedSize_) {
-            blobCache_[i] = QByteArray(
-                static_cast<const char*>(mappedFile_) + e.offset,
-                static_cast<qsizetype>(e.size));
-            return blobCache_[i];
-        }
-
-        std::ifstream f(path_.toStdString(), std::ios::binary);
-        if (!f) return {};
-        QByteArray data(static_cast<qsizetype>(e.size), Qt::Uninitialized);
-        f.seekg(static_cast<std::streamoff>(e.offset));
-        f.read(data.data(), static_cast<std::streamsize>(e.size));
-        if (!f) return {};
-        blobCache_[i] = std::move(data);
-        return blobCache_[i];
+        return blobPayload(i);
     }
     return {};
 }
 
+QByteArray OocCloud::sourceBlob(int id, uint32_t tag, int sub) const
+{
+    if (id < 0 || id >= kOocMaxSources) return {};
+    const uint32_t hi = static_cast<uint32_t>(id + 1);
+    for (size_t i = 0; i < blobDir_.size(); ++i) {
+        const OocBlobEntry& e = blobDir_[i];
+        if (e.tag != tag || (e.flags >> 16) != hi) continue;
+        if (sub >= 0 && (e.flags & 0xFFFFu) != static_cast<uint32_t>(sub)) continue;
+        return blobPayload(i);
+    }
+    return {};
+}
+
+QString OocCloud::sourceCrsWkt(int id) const
+{
+    return QString::fromUtf8(sourceBlob(id, OocBlobTag::Wkt));
+}
+
+// ── OocCloud::parseSourceList ────────────────────────────────────────────────
+//   The SRCL blob of a multi-source file. A file whose list is missing or
+//   inconsistent with the header still opens and draws; it just reports no
+//   sources, so nothing downstream reads Multi records with a guessed layout.
+void OocCloud::parseSourceList()
+{
+    sources_.clear();
+    const QJsonObject root = QJsonDocument::fromJson(blob(OocBlobTag::SourceList, 0)).object();
+    const QJsonArray arr = root.value("sources").toArray();
+    const uint32_t recordBytes = static_cast<uint32_t>(root.value("sourceRecordBytes").toInt(-1));
+    const bool layoutOk =
+        hasSourceRuns() && root.value("layout").toString() == "sourceRuns"
+        && root.value("sourceRecordOffset").toInt(-1) == static_cast<int>(kOocMultiRecordHeader)
+        && kOocMultiRecordHeader + recordBytes + (hasSourceIndex() ? 8u : 0u) == hdr_.attrStride;
+    if (arr.isEmpty() || arr.size() > kOocMaxSources || !layoutOk
+        || (hdr_.sourceCount != 0 && hdr_.sourceCount != static_cast<uint32_t>(arr.size()))) {
+        qWarning() << path_ << "is a multi-source file with a missing or inconsistent "
+                                "source list — per-source attributes will not be available";
+        return;
+    }
+
+    std::vector<OocSourceDesc> out;
+    out.reserve(static_cast<size_t>(arr.size()));
+    for (int i = 0; i < arr.size(); ++i) {
+        const QJsonObject o = arr[i].toObject();
+        OocSourceDesc d;
+        d.id             = i;
+        d.file           = o.value("file").toString();
+        d.path           = o.value("path").toString();
+        d.format         = static_cast<OocSourceFormat>(o.value("formatId").toInt());
+        d.schema         = static_cast<OocAttrSchema>(o.value("schemaId").toInt());
+        d.attrStride     = static_cast<uint32_t>(o.value("attrStride").toInt());
+        d.recordStride   = static_cast<uint32_t>(o.value("recordStride").toInt());
+        d.canonFieldMask = static_cast<uint32_t>(o.value("canonFieldMask").toInt());
+        d.lasRecordLen   = static_cast<uint32_t>(o.value("lasRecordLen").toInt());
+        d.lasPointFormat = static_cast<uint32_t>(o.value("lasPointFormat").toInt());
+        d.hasSourceIndex = o.value("hasSourceIndex").toBool() && hasSourceIndex();
+        d.hasCrs         = o.value("hasCrs").toBool();
+        d.pointCount     = static_cast<uint64_t>(o.value("pointCount").toDouble());
+        const QJsonArray og = o.value("ownOrigin").toArray();
+        const QJsonArray mn = o.value("bboxMin").toArray();
+        const QJsonArray mx = o.value("bboxMax").toArray();
+        for (int k = 0; k < 3; ++k) {
+            d.ownOrigin[k] = og.at(k).toDouble();
+            d.bboxMin[k]   = mn.at(k).toDouble();
+            d.bboxMax[k]   = mx.at(k).toDouble();
+        }
+        // A source record that would not fit the reserved space, or a schema
+        // this build does not know, would make every decoder read past it.
+        const bool known = d.schema == OocAttrSchema::None
+                        || d.schema == OocAttrSchema::RawLas
+                        || d.schema == OocAttrSchema::CanonicalE57;
+        const uint32_t expectStride = kOocMultiRecordHeader + ((d.attrStride + 7u) & ~7u)
+                                    + (hasSourceIndex() ? 8u : 0u);
+        if (!known || d.attrStride > recordBytes || d.recordStride != expectStride
+            || (d.schema == OocAttrSchema::RawLas && d.lasRecordLen != d.attrStride)) {
+            qWarning() << path_ << "source" << i << "declares an unusable record layout"
+                       << "— per-source attributes will not be available";
+            return;
+        }
+        out.push_back(std::move(d));
+    }
+    sources_ = std::move(out);
+    qInfo() << "Multi-source file:" << sources_.size() << "source(s)";
+}
+
 QString OocCloud::crsWkt() const
 {
-    return QString::fromUtf8(blob(OocBlobTag::Wkt));
+    // flags 0: the file-wide CRS. A multi-source file also stores one WKT per
+    // source (flagged with its id), which must not be mistaken for it.
+    return QString::fromUtf8(blob(OocBlobTag::Wkt, 0));
 }
 
 // ── OocCloud::loadNodeData ───────────────────────────────────────────────────
@@ -2658,6 +2821,17 @@ QString OocCloud::formatDetails() const
                     if (hdr_.canonFieldMask & (1u << b)) fields << oocE57FieldName(b);
                 attrs = QString("E57 canonical [%1], %2 B/pt")
                             .arg(fields.join(' ')).arg(hdr_.attrStride);
+                break;
+            }
+            case OocAttrSchema::Multi: {
+                QStringList fmts;
+                for (const auto& d : sources_)
+                    fmts << (d.format == OocSourceFormat::E57 ? "E57" : "LAS");
+                // Records vary by source: report the file's real average.
+                attrs = QString("%1 merged sources [%2], %3 B/pt on average")
+                            .arg(sources_.size()).arg(fmts.join(' '))
+                            .arg(hdr_.totalPoints ? double(hdr_.attrBytesTotal) / double(hdr_.totalPoints) : 0.0,
+                                 0, 'f', 1);
                 break;
             }
             default:

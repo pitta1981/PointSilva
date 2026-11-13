@@ -35,6 +35,72 @@ struct RawPts;
 //   records: the stride is a runtime property of the source file (a LAS point
 //   record is 20–67 bytes and can carry arbitrary extra bytes), so there is no
 //   compile-time record type to hold.
+// ── One source of a multi-source file (OocAttrSchema::Multi) ────────────────
+//   Parsed from the SRCL blob at load(). `attrStride`, `schema` and friends
+//   describe the source's OWN record, which sits at kOocMultiRecordHeader
+//   inside every Multi attribute record of that source.
+struct OocSourceDesc {
+    int             id = 0;
+    QString         file;            // file name, as imported
+    QString         path;            // absolute path at import time
+    OocSourceFormat format = OocSourceFormat::Unknown;
+    OocAttrSchema   schema = OocAttrSchema::None;
+    uint32_t        attrStride     = 0;   // own record bytes, without source index
+    uint32_t        recordStride   = 0;   // stored record: header + own (pad 8) + index
+    uint32_t        canonFieldMask = 0;   // CanonicalE57
+    uint32_t        lasRecordLen   = 0;   // RawLas
+    uint32_t        lasPointFormat = 0;   // RawLas
+    bool            hasSourceIndex = false;
+    bool            hasCrs         = false;
+    uint64_t        pointCount     = 0;   // points of this source in the file
+    double          ownOrigin[3] = {0, 0, 0};   // origin a single import would use
+    double          bboxMin[3]   = {0, 0, 0};   // world coordinates
+    double          bboxMax[3]   = {0, 0, 0};
+};
+
+// ── OocAttrRecords — index → attribute record, for one node ──────────────────
+//   Built by OocCloud::attrRecords() from a node block (nodeAttrView() or
+//   loadNodeAttr()). Ordinary files: a fixed stride. Multi-source files: the
+//   node's runs, one per source, each at its own stride. Record i belongs to
+//   point i of the node either way.
+class OocAttrRecords {
+public:
+    struct Run {
+        uint32_t first  = 0;   // first point index of the run
+        uint32_t end    = 0;   // one past its last
+        uint32_t stride = 0;
+        int      source = 0;
+        size_t   offset = 0;   // byte offset of its first record in the block
+    };
+
+    bool     valid()  const { return ok_; }
+    uint32_t count()  const { return count_; }
+    uint32_t stride() const { return stride_; }          // 0 for runs
+    const std::vector<Run>& runs() const { return runs_; } // empty for fixed stride
+
+    // i < count(); valid() must be true.
+    const uint8_t* operator[](uint32_t i) const {
+        if (stride_) return base_ + static_cast<size_t>(i) * stride_;
+        const Run* r = runs_.data();
+        if (runs_.size() > 8) {   // many sources in one node: binary search
+            size_t lo = 0, hi = runs_.size() - 1;
+            while (lo < hi) { const size_t m = (lo + hi) / 2; if (i < runs_[m].end) hi = m; else lo = m + 1; }
+            r += lo;
+        } else {
+            while (i >= r->end) ++r;
+        }
+        return base_ + r->offset + static_cast<size_t>(i - r->first) * r->stride;
+    }
+
+private:
+    friend class OocCloud;
+    const uint8_t*   base_   = nullptr;
+    uint32_t         count_  = 0;
+    uint32_t         stride_ = 0;
+    bool             ok_     = false;
+    std::vector<Run> runs_;
+};
+
 struct PointSet {
     std::vector<Point3f> xyz;
     std::vector<uint8_t> attr;
@@ -374,9 +440,10 @@ public:
     bool hasSourceIndex() const { return (hdr_.attrFlags & OocAttr_SourceIndex) != 0; }
 
     // Byte offset of the source index inside an attribute record (== the
-    // schema's own record length), or -1 when absent.
+    // schema's own record length), or -1 when absent. Single-source files
+    // only: in a multi-source file it depends on the source (recordStride - 8).
     int sourceIndexOffset() const {
-        return hasSourceIndex() ? static_cast<int>(hdr_.attrStride) - 8 : -1;
+        return hasSourceIndex() && !hasSourceRuns() ? static_cast<int>(hdr_.attrStride) - 8 : -1;
     }
 
     // Attribute block for one node: attrStride() bytes per point, in the same
@@ -386,6 +453,18 @@ public:
 
     // Zero-copy equivalent; nullptr when not mmap'd or no attributes stored.
     const uint8_t* nodeAttrView(int nodeIdx) const;
+
+    // Byte size of a node's attribute block.
+    uint64_t nodeAttrBytes(int nodeIdx) const;
+
+    // Index → record over a block returned by nodeAttrView()/loadNodeAttr()
+    // for the same node. Use this rather than `block + i * attrStride()`,
+    // which is wrong for multi-source files. Invalid (valid() == false) for a
+    // block that does not match the node.
+    OocAttrRecords attrRecords(int nodeIdx, const uint8_t* block) const;
+
+    // Multi-source files: node blocks are per-source runs (OocAttr_SourceRuns).
+    bool hasSourceRuns() const { return (hdr_.attrFlags & OocAttr_SourceRuns) != 0; }
 
     // ── Source metadata blobs ────────────────────────────────────────────────
     //
@@ -404,8 +483,32 @@ public:
     // sub-index), or an empty QByteArray.
     QByteArray blob(uint32_t tag, int flags = -1) const;
 
-    // CRS as WKT, empty when the source carried none.
+    // CRS as WKT, empty when the source carried none. For a multi-source
+    // file: the CRS all sources agree on, or empty when they disagree (each
+    // source's own is sourceCrsWkt()).
     QString crsWkt() const;
+
+    // ── Multi-source files ───────────────────────────────────────────────────
+    //   A file merged from several LAS/E57 sources (see OocFormat.h, "Multi-
+    //   source files"). Each point's source id is both in Point3f::pad and at
+    //   offset 0 of its attribute record (u16).
+    bool isMultiSource() const {
+        return attrSchema() == OocAttrSchema::Multi && !sources_.empty();
+    }
+    // 0 for an ordinary single-source file.
+    int  sourceCount() const { return static_cast<int>(sources_.size()); }
+    const std::vector<OocSourceDesc>& sources() const { return sources_; }
+    const OocSourceDesc* source(int id) const {
+        return (id >= 0 && id < sourceCount()) ? &sources_[static_cast<size_t>(id)] : nullptr;
+    }
+    // Source id of an attribute record of this file (Multi only, else 0).
+    static int recordSourceId(const uint8_t* rec) {
+        uint16_t v; std::memcpy(&v, rec, 2); return v;
+    }
+    // Payload of a blob that belongs to source `id` (its LAS header, E57 scan
+    // table, image `sub`, ...); `sub` < 0 = the first one with that tag.
+    QByteArray sourceBlob(int id, uint32_t tag, int sub = -1) const;
+    QString    sourceCrsWkt(int id) const;
 
 private:
     // Recursive builder: writes node data to the output file immediately, frees
@@ -473,6 +576,10 @@ private:
     std::vector<OocBlobEntry> blobDir_;
     mutable std::vector<QByteArray> blobCache_;   // parallel to blobDir_
     mutable std::vector<bool>       blobCached_;
+    QByteArray blobPayload(size_t dirIndex) const;   // cached read of blobDir_[i]
+
+    std::vector<OocSourceDesc> sources_;   // multi-source files only (SRCL)
+    void parseSourceList();
 
     double                    origin_[3] = {0.0, 0.0, 0.0};
     uint32_t                  attrStride_ = 0;   // build-time mirror of hdr_.attrStride

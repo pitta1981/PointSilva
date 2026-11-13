@@ -3,6 +3,7 @@
 #include "DensityMap.h"
 #include "PointMask.h"
 #include "AttrColoring.h"
+#include "SourceState.h"
 #include <QObject>
 #include <QElapsedTimer>
 #include <QTimer>
@@ -79,7 +80,9 @@ public:
     // Attribute  a per-point field read from the archive stream (see
     //            AttrColoring.h); only meaningful for an OocCloud imported
     //            with attributes — see setAttributeColorMode().
-    enum class ColorMode { Rgb, Elevation, Density, Attribute };
+    // Source     multi-source files: a user-chosen colour per source file, from
+    //            Point3f::pad — no attribute stream involved (see setSourcePalette()).
+    enum class ColorMode { Rgb, Elevation, Density, Attribute, Source };
     void setColorMode(ColorMode m, DensityMap* dm = nullptr);
 
     // Switches to Attribute mode, colouring by `field`. Safe to call whether
@@ -90,6 +93,14 @@ public:
     // what the loaded file supports.
     void setAttributeColorMode(AttrField field);
     ColorMode colorMode() const { return colorMode_; }
+
+    // ── Per-source view state (multi-source files) ───────────────────────────
+    //   A source switched off is not drawn at all: its points are skipped the
+    //   same way hidden ones are, and the budget is spent on what remains.
+    //   Both are no-ops on a file without sources (pad is 0 there, and the
+    //   filter is only consulted when some source is actually off).
+    void setSourceVisibility(const SourceMask::Bits& visible);
+    void setSourcePalette(const std::array<std::array<uint8_t, 3>, 256>& palette);
 
     // Set the point-flag overlay.  Pass nullptr to disable masking.
     // Call maskChanged() after any PointMask modification to force a rebuild.
@@ -298,6 +309,20 @@ private:
     DensityMap* densityMap_ = nullptr;
     PointMask*  pointMask_  = nullptr;
     std::shared_ptr<const ColorOverlay> overlay_;   // see setColorOverlay()
+
+    // ── Per-source state ─────────────────────────────────────────────────────
+    SourceMask::Bits srcVisible_{ ~0ull, ~0ull, ~0ull, ~0ull };
+    bool             srcFiltering_ = false;     // some source is off
+    std::array<std::array<uint8_t, 3>, 256> srcPalette_{};
+
+    // A node's points are grouped by source (the importer writes them run by
+    // run), so "which points belong to which source" is a handful of runs.
+    // Found once per node by scanning Point3f::pad, then kept: node payloads
+    // never change. Indexed by node; null = not scanned yet.
+    struct SrcRun { uint32_t first, end; uint8_t src; };
+    using SrcRuns = std::vector<SrcRun>;
+    std::vector<std::shared_ptr<const SrcRuns>> srcRuns_;
+    std::shared_ptr<const SrcRuns> sourceRunsOf(int nodeIdx, const Point3f* pts, uint32_t n);
 
     // ── Attribute colouring state ─────────────────────────────────────────────
     //   attrCloud_ is resolved once at construction (dynamic_cast of cloud_):

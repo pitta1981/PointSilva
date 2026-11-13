@@ -161,10 +161,12 @@ void lasCoords(const uint8_t* rec, const double scale[3], const double off[3], d
 //   time. Nothing accumulates: one node's attributes at a time, which is
 //   bounded by leafMax × stride.
 //
-//   fn(record, pointIndexWithinNode, nodeIdx) → false aborts.
+//   fn(record) → false aborts. `onlySource` ≥ 0 (multi-source files) visits
+//   only that source's run of each node and skips the others' bytes.
 bool forEachAttrRecord(const OocCloud& cloud,
                        const std::function<bool(const uint8_t*)>& fn,
-                       const std::function<void(int)>& progress)
+                       const std::function<void(int)>& progress,
+                       int onlySource = -1)
 {
     const int nodes = cloud.nodeCount();
     std::vector<uint8_t> buf;
@@ -174,15 +176,24 @@ bool forEachAttrRecord(const OocCloud& cloud,
         const uint32_t count = cloud.nodeDataCount(n);
         if (count == 0) continue;
 
-        const uint8_t* recs = cloud.nodeAttrView(n);
-        if (!recs) {
+        const uint8_t* block = cloud.nodeAttrView(n);
+        if (!block) {
             if (!cloud.loadNodeAttr(n, buf) || buf.empty()) return false;
-            recs = buf.data();
+            block = buf.data();
         }
+        const OocAttrRecords recs = cloud.attrRecords(n, block);
+        if (!recs.valid()) return false;
 
-        const uint32_t stride = cloud.attrStride();
-        for (uint32_t i = 0; i < count; ++i)
-            if (!fn(recs + static_cast<size_t>(i) * stride)) return false;
+        if (recs.stride()) {
+            for (uint32_t i = 0; i < count; ++i)
+                if (!fn(recs[i])) return false;
+        } else {
+            for (const OocAttrRecords::Run& r : recs.runs()) {
+                if (onlySource >= 0 && r.source != onlySource) continue;
+                for (uint32_t i = 0; i < r.end - r.first; ++i)
+                    if (!fn(block + r.offset + static_cast<size_t>(i) * r.stride)) return false;
+            }
+        }
 
         if (progress) {
             const int pct = static_cast<int>((static_cast<int64_t>(n) + 1) * 100 / nodes);
@@ -192,48 +203,143 @@ bool forEachAttrRecord(const OocCloud& cloud,
     return true;
 }
 
+// ── ExportSource ─────────────────────────────────────────────────────────────
+//   What the exporters need to know about the records they write back: their
+//   layout, how many there are, and where the source's own metadata blobs
+//   are. For an ordinary file that is the file itself; for a multi-source
+//   file it is ONE of its sources, whose record sits behind the Multi header
+//   of each stored record (see OocFormat.h). Keeping the exporters on this
+//   view rather than on the cloud is what lets one LAS writer and one E57
+//   writer serve both cases.
+struct ExportSource {
+    const OocCloud* cloud     = nullptr;
+    int             id        = -1;   // -1: the whole single-source file
+    OocAttrSchema   schema    = OocAttrSchema::None;
+    uint32_t        recOffset = 0;    // the source record's offset in a stored record
+    uint32_t        stride    = 0;    // bytes from recOffset to the stored record's end
+    int             srcIdxOff = -1;   // source index, relative to recOffset; -1 = absent
+    uint32_t        lasRecLen = 0;
+    uint32_t        lasFmt    = 0;
+    uint32_t        canonMask = 0;
+    uint64_t        nPoints   = 0;
+
+    QByteArray blob(uint32_t tag, int sub = -1) const {
+        return id < 0 ? cloud->blob(tag, sub) : cloud->sourceBlob(id, tag, sub);
+    }
+    QString crsWkt() const { return id < 0 ? cloud->crsWkt() : cloud->sourceCrsWkt(id); }
+    bool hasSourceIndex() const { return srcIdxOff >= 0; }
+};
+
+// schema stays None when there is nothing exportable under that id.
+ExportSource exportSource(const OocCloud& cloud, int sourceId)
+{
+    ExportSource s;
+    s.cloud = &cloud;
+    if (!cloud.hasAttributes()) return s;
+
+    if (cloud.attrSchema() != OocAttrSchema::Multi) {
+        if (sourceId > 0) return s;
+        s.schema    = cloud.attrSchema();
+        s.stride    = cloud.attrStride();
+        s.srcIdxOff = cloud.sourceIndexOffset();
+        s.lasRecLen = cloud.lasRecordLen();
+        s.lasFmt    = cloud.lasPointFormat();
+        s.canonMask = cloud.canonFieldMask();
+        s.nPoints   = cloud.totalPoints();
+        return s;
+    }
+
+    const OocSourceDesc* d = cloud.source(sourceId);
+    if (!d) return s;
+    s.id        = sourceId;
+    s.schema    = d->schema;
+    s.recOffset = kOocMultiRecordHeader;
+    s.stride    = d->recordStride - kOocMultiRecordHeader;
+    s.srcIdxOff = d->hasSourceIndex ? static_cast<int>(s.stride) - 8 : -1;
+    s.lasRecLen = d->lasRecordLen;
+    s.lasFmt    = d->lasPointFormat;
+    s.canonMask = d->canonFieldMask;
+    s.nPoints   = d->pointCount;
+    return s;
+}
+
+// forEachAttrRecord restricted to one source: the callback sees the
+// source's own record (s.stride bytes, index included), nothing else.
+bool forEachSourceRecord(const ExportSource& s,
+                         const std::function<bool(const uint8_t*)>& fn,
+                         const std::function<void(int)>& progress)
+{
+    if (s.id < 0) return forEachAttrRecord(*s.cloud, fn, progress);
+    return forEachAttrRecord(*s.cloud, [&](const uint8_t* rec) -> bool {
+        if (OocCloud::recordSourceId(rec) != s.id) return false;   // run table lied
+        return fn(rec + s.recOffset);
+    }, progress, s.id);
+}
+
 } // namespace
 
 // ─────────────────────────────────────────────────────────────────────────────
 //  Capability queries
 // ─────────────────────────────────────────────────────────────────────────────
 
-bool CloudWriter::canExportLas(const OocCloud& cloud)
+bool CloudWriter::canExportLas(const OocCloud& cloud, int sourceId)
 {
-    return cloud.hasAttributes()
-        && cloud.attrSchema() == OocAttrSchema::RawLas
-        && !cloud.blob(OocBlobTag::LasHeader).isEmpty()
-        && cloud.lasRecordLen() > 0;
+    const ExportSource s = exportSource(cloud, sourceId);
+    return s.schema == OocAttrSchema::RawLas
+        && !s.blob(OocBlobTag::LasHeader).isEmpty()
+        && s.lasRecLen > 0;
 }
 
-bool CloudWriter::canExportE57(const OocCloud& cloud)
+bool CloudWriter::canExportE57(const OocCloud& cloud, int sourceId)
 {
 #ifndef HAVE_E57
-    (void)cloud;
+    (void)cloud; (void)sourceId;
     return false;
 #else
-    return cloud.hasAttributes()
-        && cloud.attrSchema() == OocAttrSchema::CanonicalE57
-        && !cloud.blob(OocBlobTag::E57Scans).isEmpty()
-        && (cloud.canonFieldMask() & (E57F_Cartesian | E57F_Spherical)) != 0;
+    const ExportSource s = exportSource(cloud, sourceId);
+    return s.schema == OocAttrSchema::CanonicalE57
+        && !s.blob(OocBlobTag::E57Scans).isEmpty()
+        && (s.canonMask & (E57F_Cartesian | E57F_Spherical)) != 0;
 #endif
 }
 
-QString CloudWriter::describeExportability(const OocCloud& cloud)
+QString CloudWriter::describeExportability(const OocCloud& cloud, int sourceId)
 {
+    if (cloud.attrSchema() == OocAttrSchema::Multi) {
+        if (!cloud.isMultiSource())
+            return QObject::tr("This merged file has no usable source list, so its "
+                               "sources cannot be told apart for export.");
+        const OocSourceDesc* d = cloud.source(sourceId);
+        if (!d)
+            return QObject::tr("This file merges %1 sources. Each one can be exported "
+                               "back to its own format; choose which.")
+                       .arg(cloud.sourceCount());
+        const QString order = d->hasSourceIndex
+            ? QObject::tr("in its original point order")
+            : QObject::tr("point order will differ (merged without source indices)");
+        if (canExportLas(cloud, sourceId))
+            return QObject::tr("%1 → LAS/LAZ: every field and its own header preserved, %2.")
+                       .arg(d->file, order);
+        if (canExportE57(cloud, sourceId))
+            return QObject::tr("%1 → E57: scans, poses, images and stored point fields, %2.")
+                       .arg(d->file, order);
+        return QObject::tr("%1 was merged geometry-only and cannot be written back to "
+                           "its original format.").arg(d->file);
+    }
+
     if (!cloud.hasAttributes()) {
         return QObject::tr(
             "This file stores geometry and colour only — it was imported before "
             "OOC1 v3, or from a source this build could not read losslessly. "
             "Re-import the original to enable export.");
     }
-    if (canExportLas(cloud)) {
+    if (canExportLas(cloud, sourceId)) {
         return cloud.hasSourceIndex()
             ? QObject::tr("LAS/LAZ export: exact, including original record order.")
             : QObject::tr("LAS/LAZ export: every field preserved, but record order "
                           "will differ (the file was imported without a source index).");
     }
-    if (canExportE57(cloud)) {
+    if (canExportE57(cloud, sourceId)) {
         return cloud.hasSourceIndex()
             ? QObject::tr("E57 export: scans, poses, images and all stored point "
                           "fields, in the original point order.")
@@ -272,15 +378,14 @@ bool CloudWriter::exportTo(const OocCloud& cloud, const QString& outPath,
 //   memory beyond one node, at the cost of a random write pattern the page
 //   cache absorbs well.
 
-static bool writeLasUncompressed(const OocCloud& cloud, const QString& outPath,
+static bool writeLasUncompressed(const ExportSource& src, const QString& outPath,
                                  const ExportOptions& opts, QString* error)
 {
-    const uint32_t recLen  = cloud.lasRecordLen();
-    const uint32_t fmt     = cloud.lasPointFormat();
-    const uint32_t stride  = cloud.attrStride();
-    const uint64_t nPoints = cloud.totalPoints();
+    const uint32_t recLen  = src.lasRecLen;
+    const uint32_t fmt     = src.lasFmt;
+    const uint64_t nPoints = src.nPoints;
 
-    QByteArray header = cloud.blob(OocBlobTag::LasHeader);
+    QByteArray header = src.blob(OocBlobTag::LasHeader);
     if (header.size() < 227) {
         if (error) *error = QObject::tr("Archived LAS header is too short (%1 B)").arg(header.size());
         return false;
@@ -288,8 +393,8 @@ static bool writeLasUncompressed(const OocCloud& cloud, const QString& outPath,
 
     // ── VLR / EVLR regions ───────────────────────────────────────────────────
     uint32_t vlrCount = 0, evlrCount = 0;
-    const QByteArray vlrs  = filterVlrs(cloud.blob(OocBlobTag::LasVlrs),  false, vlrCount);
-    const QByteArray evlrs = filterVlrs(cloud.blob(OocBlobTag::LasEvlrs), true,  evlrCount);
+    const QByteArray vlrs  = filterVlrs(src.blob(OocBlobTag::LasVlrs),  false, vlrCount);
+    const QByteArray evlrs = filterVlrs(src.blob(OocBlobTag::LasEvlrs), true,  evlrCount);
 
     const uint16_t headerSize    = peek<uint16_t>(header, LasOff::HeaderSize,
                                                   static_cast<uint16_t>(header.size()));
@@ -298,7 +403,7 @@ static bool writeLasUncompressed(const OocCloud& cloud, const QString& outPath,
     const uint64_t evlrAt        = pointsAt + pointBytes;
 
     // ── Order strategy ───────────────────────────────────────────────────────
-    const int  srcIdxOff   = cloud.sourceIndexOffset();
+    const int  srcIdxOff   = src.srcIdxOff;
     const bool restoreOrder = opts.preserveOrder && srcIdxOff >= 0;
     if (opts.preserveOrder && srcIdxOff < 0)
         qWarning() << "exportLas: no source index stored — writing in octree order";
@@ -337,7 +442,7 @@ static bool writeLasUncompressed(const OocCloud& cloud, const QString& outPath,
     uint64_t written = 0;
     bool     outOfRange = false;
 
-    const bool ok = forEachAttrRecord(cloud, [&](const uint8_t* rec) -> bool {
+    const bool ok = forEachSourceRecord(src, [&](const uint8_t* rec) -> bool {
         uint64_t slot = written;
         if (restoreOrder) {
             std::memcpy(&slot, rec + srcIdxOff, 8);
@@ -648,13 +753,14 @@ static bool recompressToLaz(const QString& lasPath, const QString& lazPath,
 bool CloudWriter::exportLas(const OocCloud& cloud, const QString& outPath,
                             const ExportOptions& opts, QString* error)
 {
-    if (!canExportLas(cloud)) {
-        if (error) *error = describeExportability(cloud);
+    if (!canExportLas(cloud, opts.sourceId)) {
+        if (error) *error = describeExportability(cloud, opts.sourceId);
         return false;
     }
+    const ExportSource src = exportSource(cloud, opts.sourceId);
 
     if (!opts.compress)
-        return writeLasUncompressed(cloud, outPath, opts, error);
+        return writeLasUncompressed(src, outPath, opts, error);
 
     QTemporaryDir tmp(QFileInfo(outPath).absolutePath() + "/.ooc_export_XXXXXX");
     if (!tmp.isValid()) {
@@ -670,7 +776,7 @@ bool CloudWriter::exportLas(const OocCloud& cloud, const QString& outPath,
     if (opts.progress)
         phase1.progress = [cb = opts.progress](int p) { cb(p * 9 / 10); };
 
-    if (!writeLasUncompressed(cloud, tmpLas, phase1, error)) return false;
+    if (!writeLasUncompressed(src, tmpLas, phase1, error)) return false;
 
     ExportOptions phase2 = opts;
     if (opts.progress)
@@ -692,14 +798,15 @@ bool CloudWriter::exportE57(const OocCloud& cloud, const QString& outPath,
                                     "(git submodule update --init --recursive)");
     return false;
 #else
-    if (!canExportE57(cloud)) {
-        if (error) *error = describeExportability(cloud);
+    if (!canExportE57(cloud, opts.sourceId)) {
+        if (error) *error = describeExportability(cloud, opts.sourceId);
         return false;
     }
+    const ExportSource src = exportSource(cloud, opts.sourceId);
 
     // ── Scan headers ─────────────────────────────────────────────────────────
     const QJsonObject scansDoc =
-        QJsonDocument::fromJson(cloud.blob(OocBlobTag::E57Scans)).object();
+        QJsonDocument::fromJson(src.blob(OocBlobTag::E57Scans)).object();
     const QJsonArray scanArr = scansDoc.value("scans").toArray();
     if (scanArr.isEmpty()) {
         if (error) *error = QObject::tr("The archived E57 scan table is empty");
@@ -707,9 +814,9 @@ bool CloudWriter::exportE57(const OocCloud& cloud, const QString& outPath,
     }
 
     const int      scanCount = scanArr.size();
-    const uint32_t stride    = cloud.attrStride();
-    const uint32_t mask      = cloud.canonFieldMask();
-    const int      srcIdxOff = cloud.sourceIndexOffset();
+    const uint32_t stride    = src.stride;
+    const uint32_t mask      = src.canonMask;
+    const int      srcIdxOff = src.srcIdxOff;
 
     const int offCart  = oocE57FieldOffset(mask, E57F_Cartesian);
     const int offSph   = oocE57FieldOffset(mask, E57F_Spherical);
@@ -750,7 +857,7 @@ bool CloudWriter::exportE57(const OocCloud& cloud, const QString& outPath,
     ExportOptions phase1 = opts;
     if (opts.progress) phase1.progress = [cb = opts.progress](int p) { cb(p / 2); };
 
-    const bool grouped = forEachAttrRecord(cloud, [&](const uint8_t* rec) -> bool {
+    const bool grouped = forEachSourceRecord(src, [&](const uint8_t* rec) -> bool {
         int s = 0;
         if (offScan >= 0) {
             uint16_t si = 0;
@@ -775,9 +882,9 @@ bool CloudWriter::exportE57(const OocCloud& cloud, const QString& outPath,
         e57::WriterOptions wopts;
         wopts.guid = scansDoc.value("guid").toString(
                          QStringLiteral("{00000000-0000-0000-0000-000000000000}")).toStdString();
-        wopts.coordinateMetadata = cloud.crsWkt().isEmpty()
+        wopts.coordinateMetadata = src.crsWkt().isEmpty()
             ? scansDoc.value("coordinateMetadata").toString().toStdString()
-            : cloud.crsWkt().toStdString();
+            : src.crsWkt().toStdString();
 
         e57::Writer writer(outPath.toStdString(), wopts);
         if (!writer.IsOpen()) {
@@ -974,14 +1081,14 @@ bool CloudWriter::exportE57(const OocCloud& cloud, const QString& outPath,
 
         // ── Images ───────────────────────────────────────────────────────────
         const QJsonArray images =
-            QJsonDocument::fromJson(cloud.blob(OocBlobTag::E57Images)).object()
+            QJsonDocument::fromJson(src.blob(OocBlobTag::E57Images)).object()
                 .value("images").toArray();
         for (const auto& iv : images) {
             const QJsonObject io = iv.toObject();
             if (!io.contains("blobIndex")) continue;
 
             const int idx = io.value("blobIndex").toInt();
-            QByteArray data = cloud.blob(OocBlobTag::E57ImgData, idx);
+            QByteArray data = src.blob(OocBlobTag::E57ImgData, idx);
             if (data.isEmpty()) continue;
 
             e57::Image2D img;

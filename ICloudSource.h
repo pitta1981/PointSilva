@@ -59,6 +59,8 @@
 //   access, which differs fundamentally between backends, is virtual.
 
 // ── Point layout: 16 bytes (3×float + 3×uint8 + 1 pad) ─────────────────────
+//   `pad` is 0, except in a multi-source OOC1 file (OocHeader::sourceCount
+//   != 0), where it holds the id of the source file the point came from.
 struct Point3f {
     float   x, y, z;
     uint8_t r, g, b, pad;

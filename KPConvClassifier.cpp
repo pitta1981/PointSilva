@@ -1057,6 +1057,9 @@ void KPConvClassifier::startClassification(float cx, float cy, float cz,
         if (modelKind_ == ModelKind::V2) {
             std::vector<Point3f> buf;
             std::vector<uint8_t> attrBuf;
+            // Resolved once (see AttrDecoder), not once per voxel.
+            const AttrDecoder intensityOf = useRealIntensity
+                ? makeAttrDecoder(*ooc, AttrField::Intensity) : AttrDecoder{};
             for (int ni : candidateNodes) {
                 if (tooMany) break;
                 const Point3f* view = cloud_->nodeDataView(ni);
@@ -1064,12 +1067,12 @@ void KPConvClassifier::startClassification(float cx, float cy, float cz,
                     if (!cloud_->loadNodeData(ni, buf)) continue;
                     view = buf.data();
                 }
-                const uint8_t* attrs = nullptr;
+                OocAttrRecords attrs;   // fixed stride, or per-source runs (merged file)
                 if (useRealIntensity) {
-                    attrs = ooc->nodeAttrView(ni);
-                    if (!attrs && ooc->loadNodeAttr(ni, attrBuf)) attrs = attrBuf.data();
+                    const uint8_t* block = ooc->nodeAttrView(ni);
+                    if (!block && ooc->loadNodeAttr(ni, attrBuf)) block = attrBuf.data();
+                    if (block) attrs = ooc->attrRecords(ni, block);
                 }
-                const uint32_t stride = useRealIntensity ? ooc->attrStride() : 0;
                 const uint32_t cnt    = cloud_->node(ni).pointCount;
                 for (uint32_t pi = 0; pi < cnt; ++pi) {
                     const Point3f& p = view[pi];
@@ -1084,8 +1087,8 @@ void KPConvClassifier::startClassification(float cx, float cy, float cz,
                     Voxel& v = voxels[it->second];
                     if (!v.hasFirst) {
                         v.fx = dx; v.fy = dy; v.fz = dz;
-                        const double raw = (attrs != nullptr)
-                            ? decodeAttrScalar(*ooc, attrs + size_t(pi) * stride, AttrField::Intensity)
+                        const double raw = attrs.valid()
+                            ? intensityOf(attrs[pi])
                             : double(p.r) / 255.0;
                         const double lo = useRealIntensity ? intensityLo_ : reflLo_;
                         const double hi = useRealIntensity ? intensityHi_ : reflHi_;

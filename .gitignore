@@ -78,3 +78,7 @@ bench/tools/
 
 # page-cache evictor compiled from bench/evict.c by measure-cold-firstframe.sh
 bench/evict
+
+# Rust importer build output
+rust/ooc_import/target/
+__pycache__/
