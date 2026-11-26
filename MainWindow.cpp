@@ -79,6 +79,7 @@ private:
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QPlainTextEdit>
+#include <QFutureWatcher>
 #include <QFontDatabase>
 #include <QMouseEvent>
 #include <QInputDialog>
@@ -92,6 +93,9 @@ private:
 #include <cstring>
 #include "CloudReader.h"
 #include "RustImporter.h"
+#include "CloudStats.h"
+#include "CloudAnalysis.h"
+#include <QLocale>
 #include "FlowProgressDialog.h"
 #include "CloudWriter.h"
 #include "SourceCombo.h"
@@ -2823,6 +2827,13 @@ void MainWindow::setupMenuBar()
                          "transformation), then insert it");
     alignAct->setEnabled(RustImporter::compiledIn());
 
+    auto* optimizeAct = fileMenu->addAction("O&ptimize file size…",
+                                             this, &MainWindow::onOptimizeFile);
+    optimizeAct->setToolTip("Check whether this .ooc holds obsolete data (left behind when data "
+                            "is added) and, if it does, remove it to make the file smaller; "
+                            "hidden points, labels, source settings and other sidecars are kept");
+    optimizeAct->setEnabled(RustImporter::compiledIn());
+
     fileMenu->addSeparator();
 
     auto* exportAct = fileMenu->addAction("&Export cloud…",
@@ -3277,8 +3288,7 @@ void MainWindow::onExportSources()
 //   Two views of what this file's storage format costs.
 //
 //   "This session" is the honest one: it counts the node payloads the viewer
-//   has genuinely fetched while the user was flying around, so it reflects a
-//   real access pattern rather than a synthetic loop. It costs nothing to
+//   has genuinely fetched during the session, including analysis reads. It costs nothing to
 //   collect — the counters are updated by every loadNodeData call.
 //
 //   "Run benchmark" then replays a fixed, reproducible traversal so two files
@@ -3306,6 +3316,22 @@ void MainWindow::onShowStorageMetrics()
                     .arg(double(cloud_->storageBytes()) / double(cloud_->totalPoints()),
                          0, 'f', 2);
     text += "\n\n";
+
+    const auto* ooc = dynamic_cast<const OocCloud*>(cloud_.get());
+    CloudSourceLayout layout = CloudSourceLayout::Unknown;
+    if (ooc) {
+        layout = ooc->attrSchema() == OocAttrSchema::Multi
+            ? (ooc->isMultiSource() ? CloudSourceLayout::Multi : CloudSourceLayout::MultiUnavailable)
+            : CloudSourceLayout::Single;
+    }
+    const std::vector<OocSourceDesc> noSources;
+    text += formatCloudAnalysis(*cloud_, layout, ooc ? ooc->sources() : noSources);
+    if (ooc) {
+        const QString crs = ooc->crsWkt();
+        text += "── Coordinate reference system ────────────────────────────\n";
+        text += crs.isEmpty() ? "   Not recorded or sources disagree\n\n"
+                              : "   " + crs + "\n\n";
+    }
 
     text += "── This session ────────────────────────────────────────────\n";
     if (live.nodeLoads == 0 && live.viewHits == 0) {
@@ -3336,15 +3362,79 @@ void MainWindow::onShowStorageMetrics()
     view->setPlainText(text);
 
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Close, &dlg);
+    auto* centroidBtn = buttons->addButton("Cancel centroid", QDialogButtonBox::ActionRole);
     auto* runBtn  = buttons->addButton("Run benchmark",
                                        QDialogButtonBox::ActionRole);
     runBtn->setToolTip("Replay a fixed traversal of this file and time it");
+    runBtn->setEnabled(false);
+
+    auto* centroidStatus = new QLabel("Point centroid: reading all stored points…", &dlg);
+    centroidStatus->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    centroidStatus->setWordWrap(true);
 
     auto* lay = new QVBoxLayout(&dlg);
+    lay->addWidget(centroidStatus);
     lay->addWidget(view);
     lay->addWidget(buttons);
 
+    std::atomic_bool cancelCentroid{false};
+    std::atomic<uint64_t> centroidProgress{0};
+    QFutureWatcher<CloudCentroid> centroidWatcher;
+    QTimer centroidTimer;
+    centroidTimer.setInterval(250);
+    connect(&centroidTimer, &QTimer::timeout, &dlg, [&] {
+        centroidStatus->setText(QString("Point centroid: reading %1 / %2 stored points…")
+            .arg(centroidProgress.load(std::memory_order_relaxed)).arg(cloud_->totalPoints()));
+    });
+    connect(centroidBtn, &QPushButton::clicked, &dlg, [&] {
+        cancelCentroid.store(true, std::memory_order_relaxed);
+        centroidBtn->setEnabled(false);
+        centroidTimer.stop();
+        centroidStatus->setText("Point centroid: cancelling…");
+    });
+    connect(&centroidWatcher, &QFutureWatcher<CloudCentroid>::finished, &dlg, [&] {
+        centroidTimer.stop();
+        centroidBtn->setEnabled(false);
+        runBtn->setEnabled(true);
+        const CloudCentroid result = centroidWatcher.result();
+        QString message;
+        switch (result.status) {
+        case CloudCentroid::Status::Complete:
+            message = QString("Point centroid XYZ: (%1, %2, %3) — %4 stored points")
+                .arg(QString::number(result.world[0], 'g', 15),
+                     QString::number(result.world[1], 'g', 15),
+                     QString::number(result.world[2], 'g', 15))
+                .arg(result.points);
+            break;
+        case CloudCentroid::Status::Empty:
+            message = "Point centroid unavailable: the cloud has no points.";
+            break;
+        case CloudCentroid::Status::Cancelled:
+            message = "Point centroid calculation cancelled.";
+            break;
+        case CloudCentroid::Status::ReadError:
+            message = QString("Point centroid unavailable: failed to read node %1.").arg(result.node);
+            break;
+        case CloudCentroid::Status::InvalidPoint:
+            message = QString("Point centroid unavailable: non-finite coordinate in node %1.").arg(result.node);
+            break;
+        case CloudCentroid::Status::InvalidOrigin:
+            message = "Point centroid unavailable: non-finite world coordinate.";
+            break;
+        case CloudCentroid::Status::CountMismatch:
+            message = QString("Point centroid unavailable: read %1 points, metadata reports %2.")
+                .arg(result.points).arg(cloud_->totalPoints());
+            break;
+        }
+        centroidStatus->setText(message);
+        view->appendPlainText("\n── Point centroid ──────────────────────────────────────────\n   "
+                              + message + "\n   Includes hidden points; coordinates are in the cloud's world frame."
+                              "\n   Analysis reads contribute to future session I/O metrics.");
+    });
     connect(buttons, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+    connect(&dlg, &QDialog::finished, &dlg, [&] {
+        cancelCentroid.store(true, std::memory_order_relaxed);
+    });
     connect(runBtn, &QPushButton::clicked, &dlg, [this, view, runBtn] {
         runBtn->setEnabled(false);
         view->appendPlainText("\n── Benchmark ───────────────────────────────"
@@ -3373,7 +3463,14 @@ void MainWindow::onShowStorageMetrics()
         runBtn->setEnabled(true);
     });
 
+    ICloudSource* src = cloud_.get();
+    centroidWatcher.setFuture(QtConcurrent::run([src, &cancelCentroid, &centroidProgress] {
+        return computeCloudCentroid(*src, cancelCentroid, centroidProgress);
+    }));
+    centroidTimer.start();
     dlg.exec();
+    cancelCentroid.store(true, std::memory_order_relaxed);
+    centroidWatcher.waitForFinished();
 }
 
 // ── onOpenFile ────────────────────────────────────────────────────────────────
@@ -3873,6 +3970,183 @@ void MainWindow::onAppendData()
     updateStatus(QString("  ＋ %1 points added → %2 points, %3 sources (%4 of the existing nodes rewritten)")
                      .arg(res.pointsAdded).arg(res.pointsTotal).arg(res.sourcesTotal)
                      .arg(res.nodesRewritten));
+}
+
+// ── onOptimizeFile ────────────────────────────────────────────────────────────
+//   Updates (adding or aligning data) leave old node payloads in the file that
+//   no node refers to any more. This first measures what removing them would
+//   give — the exact plan of the compaction, nothing written — and, when there
+//   is something worth removing and the user agrees, compacts the file in
+//   place (rust/ooc_import/src/compact.rs: clone, compact, rename).
+//   Node indices and point order stay as they are, so the sidecars remain
+//   valid untouched: .ooc1mask (hidden points, labels), .ooc1sources (source
+//   colours, visibility, locks), .dens (per node). .ooc1stats is keyed on the
+//   file's size and mtime and is re-keyed. The cloud is reopened afterwards
+//   (the file was replaced) with the same view.
+void MainWindow::onOptimizeFile()
+{
+    const QString title = "Optimize file size";
+    // Test aid: OOC_OPTIMIZE_SELFTEST=<prefix> saves every message box as
+    // <prefix>-N.png and answers it with its accept button (the optimization
+    // goes ahead), then quits.
+    const QString selftest = qEnvironmentVariable("OOC_OPTIMIZE_SELFTEST");
+    int shot = 0;
+    const auto run = [&](QMessageBox& box, QAbstractButton* accept) {
+        if (selftest.isEmpty()) { box.exec(); return; }
+        box.show();
+        for (int k = 0; k < 10; ++k) QApplication::processEvents(QEventLoop::AllEvents, 20);
+        box.grab().save(QString("%1-%2.png").arg(selftest).arg(++shot));
+        if (accept) accept->click(); else box.close();
+    };
+    const auto tell = [&](QMessageBox::Icon icon, const QString& text) {
+        QMessageBox box(icon, title, text, QMessageBox::Ok, this);
+        run(box, nullptr);
+    };
+    if (!RustImporter::compiledIn()) {
+        QMessageBox::warning(this, title, "This build has no Rust importer.");
+        return;
+    }
+    auto* ooc = cloud_ ? dynamic_cast<OocCloud*>(cloud_.get()) : nullptr;
+    if (!ooc || QFileInfo(cloudPath_).suffix().toLower() != "ooc") {
+        QMessageBox::information(this, title, "Open an .ooc cloud first: the open cloud is the one checked.");
+        return;
+    }
+    const QString path = cloudPath_;
+    const QString name = QFileInfo(path).fileName();
+    const QLocale loc;
+    const auto size = [&loc](uint64_t b) { return loc.formattedDataSize(static_cast<qint64>(b)); };
+
+    // ── Analysis: reads the tables only ─────────────────────────────────────
+    RustImporter::CompactResult an;
+    QString err;
+    bool ok = false;
+    {
+        QApplication::setOverrideCursor(Qt::WaitCursor);
+        QFuture<void> fut = QtConcurrent::run([&] { ok = RustImporter::compactFile(path, true, &an, &err); });
+        while (fut.isRunning()) QApplication::processEvents(QEventLoop::ExcludeUserInputEvents, 30);
+        fut.waitForFinished();
+        QApplication::restoreOverrideCursor();
+    }
+    if (!ok) {
+        tell(QMessageBox::Critical, err.isEmpty() ? "Unknown error" : err);
+        return;
+    }
+    if (an.version != 3) {
+        tell(QMessageBox::Information,
+            QString("%1 is in an older version of the format (v%2), which cannot be optimized in place.\n\n"
+                    "Import the original data again to get a current .ooc file.").arg(name).arg(an.version));
+        return;
+    }
+    const uint64_t saved = an.saved();
+    if (saved == 0) {
+        tell(QMessageBox::Information,
+            QString("%1 (%2) is already as small as it can be: there is no obsolete data to remove.")
+                .arg(name, size(an.bytesBefore)));
+        return;
+    }
+
+    // Worth it: at least 1% of the file or 64 MB. Below that the file has no
+    // obsolete data to speak of — only small gaps, which compaction closes
+    // by moving a lot of data for a few bytes.
+    const bool worth = saved >= an.bytesBefore / 100 || saved >= (uint64_t(64) << 20);
+    const double pct = 100.0 * double(saved) / double(an.bytesBefore);
+    QString text = worth
+        ? QString("%1 can be made smaller: %2 of obsolete data, left behind when data was added, "
+                  "can be removed.\n\n%3 → %4 (−%5%). About %6 of data will be moved inside the file.")
+        : QString("%1 has no obsolete data worth removing: only %2 of small gaps.\n\n"
+                  "%3 → %4 (−%5%), but about %6 of data would have to be moved for it.");
+    text = text.arg(name, size(saved), size(an.bytesBefore), size(an.bytesAfter))
+               .arg(pct, 0, 'f', pct < 1 ? 2 : 1).arg(size(an.movedBytes));
+    text += "\n\nHidden points, labels, source settings and the other sidecar files stay valid "
+            "and are kept: no point changes, only where the data sits in the file.";
+#ifdef HAVE_ONNXRUNTIME
+    if (!kpconvRuns_.empty())
+        text += "\n\nThe AI classification runs listed in the panel exist only in this session: "
+                "they are cleared when the cloud is reopened after the optimization.";
+#endif
+
+    QMessageBox ask(worth ? QMessageBox::Question : QMessageBox::Information, title, text,
+                    QMessageBox::Cancel, this);
+    QPushButton* go = ask.addButton(worth ? "Optimize" : "Optimize anyway", QMessageBox::AcceptRole);
+    if (worth) ask.setDefaultButton(go);
+    else       ask.setDefaultButton(QMessageBox::Cancel);
+    run(ask, go);
+    if (ask.clickedButton() != go) return;
+
+    // ── Disk space: the file is cloned first (free on a copy-on-write file
+    //    system, a full copy elsewhere), then the moved data is rewritten.
+    {
+        const QStorageInfo vol(QFileInfo(path).absolutePath());
+        const QString fs = QString::fromUtf8(vol.fileSystemType()).toLower();
+        const bool cow = fs.contains("apfs") || fs.contains("btrfs") || fs.contains("xfs");
+        const uint64_t need = cow ? an.movedBytes : an.bytesBefore;
+        const qint64 free = vol.bytesAvailable();
+        if (vol.isValid() && free >= 0 && uint64_t(free) < need) {
+            tell(QMessageBox::Warning,
+                QString("Not enough free disk space: about %1 are needed while the file is rewritten, "
+                        "%2 are free on %3.").arg(size(need), size(uint64_t(free)), vol.displayName()));
+            return;
+        }
+    }
+
+    // ── Compaction ──────────────────────────────────────────────────────────
+    if (pointMask_) pointMask_->waitForSave();
+    const QFileInfo before(path);
+    const uint64_t oldSize  = static_cast<uint64_t>(before.size());
+    const int64_t  oldMtime = before.lastModified().toMSecsSinceEpoch();
+    CameraState cam{};
+    {
+        auto* c = renderer_->GetActiveCamera();
+        c->GetPosition(cam.pos);
+        c->GetFocalPoint(cam.focal);
+        c->GetViewUp(cam.viewUp);
+    }
+
+    FlowProgressDialog dlg(title, this);
+    dlg.setLabelText(QString("Removing obsolete data from %1…").arg(name));
+    dlg.setValue(-1);
+    dlg.setCancelEnabled(false);   // the copy is not interruptible; it is atomic
+    dlg.setWindowModality(Qt::WindowModal);
+    dlg.show();
+    QApplication::processEvents();
+
+    RustImporter::CompactResult res;
+    ok = false;
+    err.clear();
+    QFuture<void> fut = QtConcurrent::run([&] { ok = RustImporter::compactFile(path, false, &res, &err); });
+    while (fut.isRunning()) QApplication::processEvents(QEventLoop::AllEvents, 30);
+    fut.waitForFinished();
+    dlg.close();
+    if (!ok) {
+        tell(QMessageBox::Critical,
+            (err.isEmpty() ? QString("Unknown error") : err) + "\n\nThe file was not changed.");
+        return;
+    }
+    if (res.saved() == 0) {
+        updateStatus("  ✓ " + name + ": nothing to remove");
+        return;
+    }
+    CloudStats::rekeySidecar(path, oldSize, oldMtime);
+
+    // The file was replaced: reopen it, at the same view (same coordinates).
+    openCloud(path);
+    if (cloud_ && lodMgr_) {
+        auto* c = renderer_->GetActiveCamera();
+        c->SetPosition(cam.pos);
+        c->SetFocalPoint(cam.focal);
+        c->SetViewUp(cam.viewUp);
+        renderer_->ResetCameraClippingRange();
+        lodMgr_->updateScene();
+        renderWin_->Render();
+    }
+    const QString done = QString("%1 optimized: %2 → %3 (%4 freed)")
+                             .arg(name, size(res.bytesBefore), size(res.bytesAfter), size(res.saved()));
+    updateStatus("  🗜 " + done);
+    if (!selftest.isEmpty()) {
+        qInfo().noquote() << "optimize selftest:" << done
+                          << "| mask points hidden:" << (pointMask_ ? !pointMask_->isEmpty() : false);
+        tell(QMessageBox::Information, done);
+    }
 }
 
 // ── onImportAlign ─────────────────────────────────────────────────────────────

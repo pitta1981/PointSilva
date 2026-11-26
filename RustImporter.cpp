@@ -440,4 +440,37 @@ bool appendFiles(const QString& target, const QStringList& srcs, const QString& 
 #endif
 }
 
+bool compactFile(const QString& path, bool dryRun, CompactResult* result, QString* error,
+                 const PhaseFn& phase)
+{
+#ifdef HAVE_RUST_IMPORTER
+    const QByteArray pathUtf8 = path.toUtf8();
+    const ProgressFn noProgress;
+    CallbackState st;
+    st.progress = &noProgress;
+    st.phaseFn  = &phase;
+    OocRsImportParams p{};
+    fillParams(p, OocBuildParams{}, false, Mode::Auto, st);
+
+    OocRsCompactResult r{};
+    if (ooc_rs_compact(pathUtf8.constData(), dryRun ? 1 : 0, &p, &r) == 0) {
+        if (error) *error = QString::fromUtf8(r.error);
+        return false;
+    }
+    if (result) {
+        result->bytesBefore  = r.bytes_before;
+        result->bytesAfter   = r.bytes_after;
+        result->movedBytes   = r.moved_bytes;
+        result->unusedBefore = r.unused_before;
+        result->unusedAfter  = r.unused_after;
+        result->version      = r.version;
+    }
+    return true;
+#else
+    (void)path; (void)dryRun; (void)result; (void)phase;
+    if (error) *error = "The Rust importer is not compiled into this build";
+    return false;
+#endif
+}
+
 } // namespace RustImporter

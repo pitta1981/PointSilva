@@ -64,7 +64,7 @@ public:
     double  spacing()  const { return spacing_; }
     bool    hasRgb()   const { return rgbOffset_ >= 0; }
     int     maxLevel() const { return maxLevel_; }
-    const double* origin() const { return origin_; }
+    const double* origin() const override { return origin_; }
 
 private:
     // One octree.bin byte range = one octree node. Parallel to nodes_.

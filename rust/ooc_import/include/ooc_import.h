@@ -113,6 +113,28 @@ int32_t ooc_rs_append(const char* target, const char* const* src_paths, int32_t 
                       const OocRsImportParams* base, const double* transform16,
                       OocRsAppendResult* result);
 
+typedef struct OocRsCompactResult {
+    uint64_t bytes_before;
+    uint64_t bytes_after;       /* == bytes_before: nothing to gain */
+    uint64_t moved_bytes;       /* payload bytes copied to a new place */
+    uint64_t unused_before;     /* bytes no data uses now (obsolete data, padding) */
+    uint64_t unused_after;      /* bytes nothing fits in, left after compaction */
+    uint32_t version;           /* file format version; only v3 can be compacted */
+    char     error[1024];
+} OocRsCompactResult;
+
+/* Removes the obsolete data of the OOC1 file at path (old payloads that
+ * updates left behind, unreferenced by the tree), or, with dry_run != 0,
+ * only reports what that would give, changing nothing (exact figures: the
+ * same plan). Node indices and point order are kept, so the sidecars
+ * (.ooc1mask, .ooc1sources, .dens) stay valid; .ooc1stats is keyed on the
+ * file size and mtime and must be re-keyed by the caller. The compaction
+ * replaces path atomically (clone, compact, rename). base: NULL or the
+ * callbacks to use (the rest is ignored). Returns 1 on success, 0 with
+ * result->error set (and nothing changed). */
+int32_t ooc_rs_compact(const char* path, int32_t dry_run,
+                       const OocRsImportParams* base, OocRsCompactResult* result);
+
 #ifdef __cplusplus
 }
 #endif

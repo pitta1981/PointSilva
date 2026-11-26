@@ -62,4 +62,11 @@ struct CloudStats {
     // and tries to write the sidecar.  An unwritable directory only means the
     // stats are recomputed next session.  Safe to call from a worker thread.
     static CloudStats loadOrCompute(const ICloudSource& cloud, const QString& cloudPath);
+
+    // After an operation that rewrote the cloud file without changing a single
+    // point (compaction): when <cloudPath>.ooc1stats described the file as it
+    // was (oldSize, oldMtimeMs), it is re-keyed to the file as it is now, so
+    // the stats are not recomputed. Returns false (sidecar left alone) when it
+    // is missing or described something else.
+    static bool rekeySidecar(const QString& cloudPath, uint64_t oldSize, int64_t oldMtimeMs);
 };

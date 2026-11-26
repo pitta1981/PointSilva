@@ -88,6 +88,7 @@ private slots:
     void onOpenFile();
     void onMergeFiles();           // several LAS/E57 → one multi-source .ooc (Rust importer)
     void onAppendData();           // add registered LAS/E57/OOC data to the open .ooc
+    void onOptimizeFile();         // check for / remove obsolete data in the open .ooc
     void onImportAlign();          // import unregistered data, align it (pairs + G-ICP), add it
     void onShowStorageMetrics();   // backend efficiency panel (OOC1 vs COPC)
     void onExportCloud();          // write the cloud back out as LAS/LAZ/E57

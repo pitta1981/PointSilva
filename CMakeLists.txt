@@ -79,6 +79,7 @@ set(SOURCES
     NeighborSearch.cpp
     PointMask.cpp
     CloudStats.cpp
+    CloudAnalysis.cpp
     BuildMetrics.cpp
     SpillWriter.cpp
     RustImporter.cpp

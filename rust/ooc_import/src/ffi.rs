@@ -427,3 +427,74 @@ pub unsafe extern "C" fn ooc_rs_append(
         }
     }
 }
+
+#[repr(C)]
+pub struct OocRsCompactResult {
+    pub bytes_before: u64,
+    pub bytes_after: u64,
+    pub moved_bytes: u64,
+    pub unused_before: u64,
+    pub unused_after: u64,
+    pub version: u32,
+    pub error: [c_char; 1024],
+}
+
+/// Removes the obsolete data of the OOC1 file at `path` (what updates leave
+/// behind), or — with `dry_run` non-zero — only says what that would give,
+/// changing nothing. Node indices and point order are kept, so every sidecar
+/// stays valid. The compaction replaces `path` atomically. `base` is null or
+/// supplies the callbacks (the rest of it is ignored). Returns 1 on success;
+/// on failure `out.error` holds a message and nothing was changed.
+///
+/// # Safety
+/// `path` must be a NUL-terminated string valid for the call; `base` must be
+/// null or point to a valid OocRsImportParams with thread-safe callbacks;
+/// `out` must point to a writable OocRsCompactResult.
+#[no_mangle]
+pub unsafe extern "C" fn ooc_rs_compact(
+    path: *const c_char,
+    dry_run: i32,
+    base: *const OocRsImportParams,
+    out: *mut OocRsCompactResult,
+) -> i32 {
+    if out.is_null() {
+        return 0;
+    }
+    // SAFETY: the pointers come from the caller and are valid for this call.
+    let (params, result) = unsafe { (base.as_ref(), &mut *out) };
+    result.bytes_before = 0;
+    result.bytes_after = 0;
+    result.moved_bytes = 0;
+    result.unused_before = 0;
+    result.unused_after = 0;
+    result.version = 0;
+    result.error[0] = 0;
+
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: the caller passes a NUL-terminated string.
+        let p = unsafe { c_path(path) }?;
+        if dry_run != 0 {
+            crate::compact::analyze_compact(&p)
+        } else {
+            let ctx = params.map(make_ctx).unwrap_or_default();
+            crate::compact::run_compact(&p, &ctx)
+        }
+    }))
+    .unwrap_or_else(|p| Err(panic_message(p)));
+
+    match outcome {
+        Ok(s) => {
+            result.bytes_before = s.bytes_before;
+            result.bytes_after = s.bytes_after;
+            result.moved_bytes = s.moved;
+            result.unused_before = s.unused_before;
+            result.unused_after = s.gap_bytes;
+            result.version = s.version;
+            1
+        }
+        Err(msg) => {
+            write_c_string(&mut result.error, &msg);
+            0
+        }
+    }
+}

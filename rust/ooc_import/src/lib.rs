@@ -40,7 +40,7 @@ pub mod streaming;
 pub mod writer;
 
 pub use append::{run_append, AppendRequest, AppendSummary};
-pub use compact::{run_compact, CompactSummary};
+pub use compact::{analyze_compact, run_compact, CompactSummary};
 pub use ctx::Ctx;
 pub use import::{run_import, ImportRequest, ImportSummary, Mode};
 pub use merge::{run_merge, MergeRequest};

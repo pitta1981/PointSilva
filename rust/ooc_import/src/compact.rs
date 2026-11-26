@@ -430,6 +430,17 @@ pub struct CompactSummary {
     pub moved: u64,
     /// Bytes of the result no piece uses (padding, gaps nothing fits in).
     pub gap_bytes: u64,
+    /// Bytes of the file before no piece uses (obsolete data, padding).
+    pub unused_before: u64,
+    /// The file format version (only v3 files can be compacted).
+    pub version: u32,
+}
+
+impl CompactSummary {
+    /// Bytes the compaction gives back.
+    pub fn saved(&self) -> u64 {
+        self.bytes_before.saturating_sub(self.bytes_after)
+    }
 }
 
 /// The pieces of an existing file: its nodes' payloads where they are, and
@@ -537,6 +548,30 @@ fn compact_free_moves(pieces: &[Piece]) -> u64 {
     pieces.iter().filter(|p| p.src.is_some()).map(|p| p.len).sum::<u64>().min(1 << 30)
 }
 
+/// What compacting `path` would do, without changing anything: the size it
+/// would have afterwards, the bytes it would move and the unused bytes it has
+/// now. The plan is the one `run_compact` executes, so the figures are exact.
+/// A file in an older format version is reported (`version`) with
+/// `bytes_after == bytes_before`: only v3 files can be compacted.
+pub fn analyze_compact(path: &Path) -> Result<CompactSummary> {
+    let f = OocFile::open(path)?;
+    let mut s = CompactSummary { bytes_before: f.len, bytes_after: f.len, version: f.version, ..Default::default() };
+    if f.version != 3 {
+        return Ok(s);
+    }
+    s.unused_before = check_layout(&f)?.unused;
+    let pieces = file_pieces(&f, &[])?.pieces;
+    let pl = plan(align(HEADER_BYTES + f.nodes.len() as u64 * NODE_DESC_BYTES), &pieces, compact_free_moves(&pieces));
+    if pl.end < f.len {
+        s.bytes_after = pl.end;
+        s.moved = pl.moved;
+        s.gap_bytes = pl.gap_bytes();
+    } else {
+        s.gap_bytes = s.unused_before;
+    }
+    Ok(s)
+}
+
 /// Removes the unreferenced data from an OOC1 v3 file, in place and
 /// atomically (clone, compact the clone, rename). Node indices and the
 /// order of points are unchanged, so every sidecar stays valid.
@@ -546,13 +581,14 @@ pub fn run_compact(path: &Path, ctx: &Ctx) -> Result<CompactSummary> {
     if f.version != 3 {
         return Err(format!("{}: only OOC1 v3 files can be compacted (this one is v{})", path.display(), f.version));
     }
-    let mut s = CompactSummary { bytes_before: f.len, ..Default::default() };
+    let mut s = CompactSummary { bytes_before: f.len, version: f.version, ..Default::default() };
+    s.unused_before = check_layout(&f)?.unused;
     {
         let pieces = file_pieces(&f, &[])?.pieces;
         let pl = plan(align(HEADER_BYTES + f.nodes.len() as u64 * NODE_DESC_BYTES), &pieces, compact_free_moves(&pieces));
         if pl.end >= f.len {
             s.bytes_after = f.len;
-            s.gap_bytes = check_layout(&f)?.unused;
+            s.gap_bytes = s.unused_before;
             ctx.info(&format!("compact: nothing to remove ({} bytes unused)", s.gap_bytes));
             return Ok(s);
         }

@@ -157,6 +157,11 @@ public:
     virtual const float* globalBmin()  const = 0;
     virtual const float* globalBmax()  const = 0;
     virtual uint64_t     totalPoints() const = 0;
+    // World coordinates are local coordinates plus this origin.
+    virtual const double* origin() const {
+        static const double zero[3] = {0.0, 0.0, 0.0};
+        return zero;
+    }
 
     // ── Payload access ───────────────────────────────────────────────────────
     //   Must be safe to call concurrently from any number of threads.

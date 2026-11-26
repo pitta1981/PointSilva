@@ -17,10 +17,11 @@
 //!     [--memory MB] memory to plan for (default: the machine's); data that
 //!     does not fit is inserted out of core
 //!
-//!   ooc-import --compact FILE.ooc
-//!     removes the data no node refers to any more, in place
+//!   ooc-import --compact [--dry-run] FILE.ooc
+//!     removes the data no node refers to any more, in place (--dry-run:
+//!     only reports what that would give)
 use ooc_import::format::BuildParams;
-use ooc_import::{run_append, run_compact, run_import, run_merge, AppendRequest, Ctx, ImportRequest, MergeRequest, Mode};
+use ooc_import::{analyze_compact, run_append, run_compact, run_import, run_merge, AppendRequest, Ctx, ImportRequest, MergeRequest, Mode};
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -34,6 +35,7 @@ fn main() {
     let mut merge = false;
     let mut append = false;
     let mut compact = false;
+    let mut dry_run = false;
     let mut output: Option<PathBuf> = None;
     let mut transform: Option<String> = None;
     let mut memory_mb: i64 = 0;
@@ -47,6 +49,7 @@ fn main() {
             "--merge" => merge = true,
             "--append" => append = true,
             "--compact" => compact = true,
+            "--dry-run" => dry_run = true,
             "--output" => { i += 1; output = args.get(i).map(PathBuf::from); }
             "--transform" => { i += 1; transform = args.get(i).cloned(); }
             "--transform-file" => {
@@ -64,8 +67,16 @@ fn main() {
     }
     if compact {
         if pos.len() != 1 {
-            eprintln!("usage: ooc-import --compact FILE.ooc");
+            eprintln!("usage: ooc-import --compact [--dry-run] FILE.ooc");
             std::process::exit(2);
+        }
+        if dry_run {
+            match analyze_compact(&PathBuf::from(&pos[0])) {
+                Ok(s) => println!("analysis: v{}, {} bytes, {} unused → {} bytes after compaction ({} saved, {} to move, {} left unused)",
+                    s.version, s.bytes_before, s.unused_before, s.bytes_after, s.saved(), s.moved, s.gap_bytes),
+                Err(e) => { eprintln!("compact: {e}"); std::process::exit(1); }
+            }
+            return;
         }
         let ctx = Ctx::default().with_phase(Box::new(|p| eprintln!("[phase] {p}")));
         let t0 = Instant::now();

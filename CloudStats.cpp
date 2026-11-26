@@ -144,6 +144,24 @@ CloudStats CloudStats::compute(const ICloudSource& cloud)
     return st;
 }
 
+bool CloudStats::rekeySidecar(const QString& cloudPath, uint64_t oldSize, int64_t oldMtimeMs)
+{
+    QFile f(cloudPath + ".ooc1stats");
+    if (!f.open(QIODevice::ReadWrite)) return false;
+    StatsHeader h{};
+    if (f.read(reinterpret_cast<char*>(&h), sizeof h) != sizeof h
+        || std::memcmp(h.magic, kStatsMagic, sizeof kStatsMagic) != 0
+        || h.version != kStatsVersion
+        || h.fileSize != oldSize || h.fileMtimeMs != oldMtimeMs)
+        return false;
+    const QFileInfo fi(cloudPath);
+    h.fileSize    = static_cast<uint64_t>(fi.size());
+    h.fileMtimeMs = fi.lastModified().toMSecsSinceEpoch();
+    // Same length, rewritten in place: either the old key or the new one
+    // ends up on disk, and both are consistent headers.
+    return f.seek(0) && f.write(reinterpret_cast<const char*>(&h), sizeof h) == sizeof h;
+}
+
 CloudStats CloudStats::loadOrCompute(const ICloudSource& cloud, const QString& cloudPath)
 {
     const QString   sidecar = cloudPath + ".ooc1stats";

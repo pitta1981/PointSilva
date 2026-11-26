@@ -144,4 +144,28 @@ bool appendFiles(const QString& target, const QStringList& srcs, const QString& 
                  const ProgressFn& progress, AppendResult* result, QString* error,
                  const PhaseFn& phase = {}, const double* transform16 = nullptr);
 
+// ── Removing obsolete data (compaction) ──────────────────────────────────────
+//   Updates (adding data) leave old node payloads no node refers to any more;
+//   compaction moves the live data into those holes and shortens the file
+//   (rust/ooc_import/src/compact.rs). Node indices and point order do not
+//   change, so .ooc1mask, .ooc1sources and .dens stay valid as they are;
+//   .ooc1stats is keyed on size and mtime (CloudStats::rekeySidecar).
+//   With dryRun nothing is written: the figures are those of the plan the
+//   compaction would execute. Only OOC1 v3 files can be compacted (`version`).
+//   The file is replaced atomically (clone, compact, rename): the caller
+//   should reopen the cloud afterwards.
+
+struct CompactResult {
+    uint64_t bytesBefore  = 0;
+    uint64_t bytesAfter   = 0;   // == bytesBefore: nothing to gain
+    uint64_t movedBytes   = 0;
+    uint64_t unusedBefore = 0;
+    uint64_t unusedAfter  = 0;
+    uint32_t version      = 0;
+    uint64_t saved() const { return bytesBefore > bytesAfter ? bytesBefore - bytesAfter : 0; }
+};
+
+bool compactFile(const QString& path, bool dryRun, CompactResult* result, QString* error,
+                 const PhaseFn& phase = {});
+
 } // namespace RustImporter

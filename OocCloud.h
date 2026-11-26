@@ -53,9 +53,11 @@ struct OocSourceDesc {
     bool            hasSourceIndex = false;
     bool            hasCrs         = false;
     uint64_t        pointCount     = 0;   // points of this source in the file
+    bool            hasPointCount  = false;
     double          ownOrigin[3] = {0, 0, 0};   // origin a single import would use
     double          bboxMin[3]   = {0, 0, 0};   // world coordinates
     double          bboxMax[3]   = {0, 0, 0};
+    bool            hasBbox      = false;
 };
 
 // ── OocAttrRecords — index → attribute record, for one node ──────────────────
@@ -405,7 +407,7 @@ public:
 
     // World coordinates = local coordinates + origin(). Zero for v1/v2 files,
     // whose origin was never recorded — see OocHeader::originX.
-    const double* origin() const { return origin_; }
+    const double* origin() const override { return origin_; }
 
     OocAttrSchema   attrSchema()   const { return static_cast<OocAttrSchema>(hdr_.attrSchema); }
     OocSourceFormat sourceFormat() const { return static_cast<OocSourceFormat>(hdr_.sourceFormat); }

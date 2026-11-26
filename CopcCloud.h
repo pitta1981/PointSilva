@@ -79,7 +79,7 @@ public:
     // keeps millimetre precision on UTM-scale data. Same convention as
     // CloudReader's LAS path, so an OOC1 file built from the same source lands
     // in the same local frame.
-    const double* origin() const { return origin_; }
+    const double* origin() const override { return origin_; }
     // Total compressed bytes referenced by the hierarchy (payload only).
     uint64_t compressedPayloadBytes() const { return compressedPayload_; }
 

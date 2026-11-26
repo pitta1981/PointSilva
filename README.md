@@ -331,7 +331,14 @@ comparing backends):
 
 Storage metrics for the file currently open are also available in the GUI under
 **File → Storage metrics…**, including what the running session has actually
-fetched so far.
+fetched so far. The panel also reports metadata-based world-coordinate bounds,
+box center and dimensions, box-based density ratios, octree statistics and,
+for multi-source OOC files, each source's point count and stored bounds. Bounds
+may be conservative; the box center is not the centroid of the points, and
+box-based ratios are not local or surface densities. The point centroid is also
+computed in the background by reading all stored points; the operation can be
+cancelled and its reads contribute to subsequent session I/O metrics. Counts and
+the centroid include hidden points.
 
 ## Requirements
 

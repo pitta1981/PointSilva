@@ -12,6 +12,7 @@
 #include "SourceExport.h"
 #include "SourceExportDialog.h"
 #include <QThread>
+#include <QTimer>
 #include "AlignDialog.h"
 #ifdef __APPLE__
 #include "MacApp.h"
@@ -1338,5 +1339,8 @@ int main(int argc, char* argv[])
     MainWindow win(oocPath);
     win.resize(1280, 800);
     win.show();
+    // Test aid (see MainWindow::onOptimizeFile): run the optimization alone.
+    if (qEnvironmentVariableIsSet("OOC_OPTIMIZE_SELFTEST"))
+        QTimer::singleShot(1500, &win, [&win] { QMetaObject::invokeMethod(&win, "onOptimizeFile"); QTimer::singleShot(500, qApp, &QApplication::quit); });
     return app.exec();
 }

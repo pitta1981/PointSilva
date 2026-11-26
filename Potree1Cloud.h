@@ -68,7 +68,7 @@ public:
     // ── Potree1 specifics (used by the metrics panel / benchmark report) ─────
     int     maxLevel()        const { return maxLevel_; }
     int     hierarchyStepSize() const { return hierarchyStepSize_; }
-    const double* origin()    const { return origin_; }
+    const double* origin()    const override { return origin_; }
 
 private:
     bool loadImpl(const QString& path, QString* error);

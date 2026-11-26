@@ -15,6 +15,7 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -2707,14 +2708,23 @@ void OocCloud::parseSourceList()
         d.lasPointFormat = static_cast<uint32_t>(o.value("lasPointFormat").toInt());
         d.hasSourceIndex = o.value("hasSourceIndex").toBool() && hasSourceIndex();
         d.hasCrs         = o.value("hasCrs").toBool();
-        d.pointCount     = static_cast<uint64_t>(o.value("pointCount").toDouble());
+        const QJsonValue count = o.value("pointCount");
+        const double countValue = count.toDouble();
+        d.hasPointCount = count.isDouble() && std::isfinite(countValue)
+                       && countValue >= 0.0 && countValue < std::ldexp(1.0, 64)
+                       && std::floor(countValue) == countValue;
+        if (d.hasPointCount) d.pointCount = static_cast<uint64_t>(countValue);
         const QJsonArray og = o.value("ownOrigin").toArray();
         const QJsonArray mn = o.value("bboxMin").toArray();
         const QJsonArray mx = o.value("bboxMax").toArray();
+        d.hasBbox = mn.size() == 3 && mx.size() == 3;
         for (int k = 0; k < 3; ++k) {
             d.ownOrigin[k] = og.at(k).toDouble();
             d.bboxMin[k]   = mn.at(k).toDouble();
             d.bboxMax[k]   = mx.at(k).toDouble();
+            d.hasBbox = d.hasBbox && mn.at(k).isDouble() && mx.at(k).isDouble()
+                     && std::isfinite(d.bboxMin[k]) && std::isfinite(d.bboxMax[k])
+                     && d.bboxMin[k] <= d.bboxMax[k];
         }
         // A source record that would not fit the reserved space, or a schema
         // this build does not know, would make every decoder read past it.
