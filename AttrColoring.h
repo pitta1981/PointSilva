@@ -104,15 +104,5 @@ struct AttrDecoder {
 };
 AttrDecoder makeAttrDecoder(const OocCloud& cloud, AttrField f);
 
-// Decodes field `f` out of one raw attribute record belonging to `cloud`.
-// `rec` must point at one record (see OocCloud::attrRecords) in the layout cloud.attrSchema()
-// describes (the source LAS point record for RawLas, the packed canonical
-// record for CanonicalE57 — see OocFormat.h). Returns 0 for a field the file
-// does not carry; callers colouring a whole file should check
-// attrFieldAvailable() once up front rather than per point — and, when
-// decoding more than a handful of records, build an AttrDecoder once instead:
-// this is makeAttrDecoder(cloud, f)(rec).
-double decodeAttrScalar(const OocCloud& cloud, const uint8_t* rec, AttrField f);
-
 // Colour for an already-decoded value of a discrete field.
 void discreteFieldColor(AttrField f, int64_t value, uint8_t& r, uint8_t& g, uint8_t& b);

@@ -119,6 +119,10 @@ def main(argv):
     max_dev = 0.0
     def records(n, block, npts):
         """(point index, source id, record) for every record of node n."""
+        if npts == 0:
+            if block:
+                errors.append(f"node {n}: no points but a {len(block)}-byte attribute block")
+            return
         runs = struct.unpack_from("<I", block, 0)[0]
         at, first, last_sid = 8 + 8 * runs, 0, -1
         for r in range(runs):

@@ -76,9 +76,20 @@ with `--importer cpp` or `OOC_IMPORTER=cpp`, and always handles `.laz`.
 
 ### Merging several clouds into one file
 
-Several `.las` / `.e57` files (mixed freely, up to 255) can be merged into
-**one** `.ooc` and viewed together — **File → Import & merge clouds…**
-(Ctrl+Shift+O) or `--merge`. Rust importer only.
+Several `.las` / `.e57` files (mixed freely), or several `.ooc` files, can be
+merged into **one** `.ooc` and viewed together — select them when opening the
+viewer, use **File → Import & merge clouds…** (Ctrl+Shift+O), or use `--merge`.
+The result can contain up to 255 original sources. OOC and LAS/E57 inputs
+cannot be mixed in one merge. Rust importer only.
+
+The GUI asks for a destination directory before converting or merging.
+An OOC merge rebuilds the octree over all input points, retaining source
+records and any original point indices already present. Hidden-point masks and
+labels are carried to the rebuilt tree; labels with the same name and different
+colours are kept separately with automatically disambiguated names. The merge
+fails if the combined labels exceed 64 or a mask is invalid. Source visibility,
+colour and lock sidecars are not copied.
+Inputs must already share a coordinate system; no reprojection is performed.
 
 * All points share one octree, in one common frame (origin = centre of the
   union of the sources' boxes). Sources are merged as given, **without
@@ -114,6 +125,70 @@ Layout details: *Multi-source files* in [OocFormat.h](OocFormat.h) and
 [merge.rs](rust/ooc_import/src/merge.rs). `tests/check_merged_ooc.py` checks a
 merged file point by point against its sources.
 
+### Adding data to an existing cloud, registered or not
+
+* **File → Add registered data to this cloud…** (`--append`): `.las` / `.e57` /
+  `.ooc` data already in the cloud's coordinate system is inserted into its
+  octree; only the nodes that change are rewritten, the old copies of those
+  nodes are removed from the file, and each added file becomes a source.
+* **File → Import and align data to this cloud…**: data that is *not*
+  registered is first read into a temporary `.ooc` (any size: it is viewed
+  with the same LOD), then aligned in a window with three views — the cloud,
+  the data, and an overlay of the two:
+  1. *coarse*: click the same point in the cloud and in the data, at least
+     three well-spread pairs; the rigid transformation that minimises the
+     distances between the pairs is computed in closed form (Horn's
+     quaternion method), with each pair's residual shown to catch a wrong
+     click. Pairs can be saved and loaded (`rx ry rz  mx my mz` per line,
+     world coordinates);
+  2. *fine*: Generalized-ICP (plane-to-plane, Segal et al. 2009) on samples of
+     the overlap, with a correspondence distance halved round after round
+     down to a few point spacings.
+  The data is then inserted with that transformation; its archived LAS
+  records / E57 poses are moved too, so an export gives the aligned data, and
+  it takes the cloud's coordinate system. Rigid transformations only. The
+  matrix can be saved and loaded again (*Load matrix… / Save matrix…*), and is
+  offered for saving if the insertion fails.
+* Both insert data of any size: what does not fit in memory goes through
+  temporary files next to the cloud (up to about twice the size of the added
+  data; free space is checked before the alignment starts).
+* Without the main window: `--align ref.ooc data.ooc` opens the alignment
+  window, `--register ref.ooc data.ooc --pairs pairs.txt` does it headless;
+  both print the matrix that `--append … --transform-file` takes.
+
+### Exporting sources, aligned or as they were
+
+**File → Export sources…** (Ctrl+Shift+E) writes chosen sources of the cloud —
+the files imported, merged, added or aligned into it — with a dialog that lists
+them (format, points, alignment: angle and shift, matrix in the tooltip):
+
+* **Format**: LAS, LAZ or E57, whatever format a source came from. A source
+  written to its own format keeps everything (LAS: every record byte, header and
+  VLRs; E57: scans, poses, images, stored fields). A conversion keeps what the two
+  formats share — coordinates, intensity, colour, returns, time — and the dialog
+  says what it drops (LAS classification has no E57 field; E57 spherical
+  coordinates, row/column, normals and images have no LAS one).
+* **Files**: one per source, or all in one. One LAS file is LAS 1.4 point
+  format 6 (7 with colour), each point keeping its source's point source id (the
+  scan index for E57 sources); one E57 file has the E57 sources' scans and images
+  and one scan per LAS source.
+* **Coordinates of aligned sources**: *aligned* (as the cloud stores them, in its
+  coordinate system) or *original* — moved back by the inverse of their
+  registration and declaring the coordinate system they had before (recorded at
+  alignment). LAS sources get X/Y/Z requantised at their own scale under a moved
+  offset, every other byte kept; E57 sources get their poses moved, records
+  untouched. Unaligned sources are written as they are.
+* **Registration matrix**: next to each file from an aligned source,
+  `<name>_registration.txt` — 4×4 row-major, original → cloud coordinates — which
+  *Load matrix…* in the alignment window and `--append --transform-file` read.
+
+Verified on a cloud with an unaligned LAS, an aligned LAS and an aligned
+two-scan E57: every combination (LAS/E57, per source/combined, aligned/original)
+read back within the LAS quantisation of the expected coordinates; exports in
+original coordinates reproduce the files as they were before alignment exactly
+(same LAS integers and offset, same E57 coordinates); the coordinate system is the
+cloud's in aligned exports and the original one in original exports.
+
 ## Command line
 
 ```bash
@@ -128,8 +203,25 @@ OocViewer --importer rust|cpp ...      # which importer handles .las/.e57
 OocViewer --export <in.ooc> [<out.las|.laz|.e57>] [--no-order] [--source N]
                                        # write it back out (merged file: source N)
 
+OocViewer --export-sources <in.ooc> [--sources all|aligned|0,2,...]
+          [--format las|laz|e57] [--frame aligned|original]
+          (--out-dir DIR | --out FILE | --combined FILE) [--no-matrix] [--no-order]
+                                       # File → Export sources… headless
+OocViewer --export-sources-dialog <in.ooc>
+                                       # its dialog on its own
+
 OocViewer --merge <out.ooc> <src1> <src2> ... [--preserve-order] [--streaming]
                                        # several .las/.e57 → one multi-source .ooc
+
+OocViewer --append <cloud.ooc> <src1> [<src2> ...] [--output <out.ooc>]
+          [--transform "m00 ... m33" | --transform-file M.txt]
+                                       # add data to an existing cloud (moved by a rigid 4x4)
+
+OocViewer --align <ref.ooc> <data.ooc> [--pairs pairs.txt] [--out M.txt]
+                                       # alignment window: pairs + G-ICP → matrix
+OocViewer --register <ref.ooc> <data.ooc> [--pairs pairs.txt] [--init M]
+          [--max-dist D] [--samples N] [--no-fine] [--out M.txt]
+                                       # the same, headless
 
 OocViewer --bench <file> [<file2>] \
           [--repeat N] [--threads N] [--budget N|0] \

@@ -1,5 +1,7 @@
 #include "CloudWriter.h"
+#include "CloudWriterDetail.h"
 #include "E57Metadata.h"
+#include "PointMask.h"
 #include <QFile>
 #include <QFileInfo>
 #include <QTemporaryDir>
@@ -8,6 +10,7 @@
 #include <QJsonObject>
 #include <QDebug>
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <fstream>
 #include <vector>
@@ -32,41 +35,7 @@
 //   change on export. Round-tripping through a struct would silently normalise
 //   everything else to whatever this code happens to know about.
 
-namespace LasOff {
-    constexpr int HeaderSize      = 94;   // uint16
-    constexpr int OffsetToPoints  = 96;   // uint32
-    constexpr int NumVlrs         = 100;  // uint32
-    constexpr int PointFormatId   = 104;  // uint8
-    constexpr int PointRecordLen  = 105;  // uint16
-    constexpr int LegacyPtCount   = 107;  // uint32
-    constexpr int LegacyPtByRet   = 111;  // uint32 × 5
-    constexpr int ScaleX          = 131;  // double × 3
-    constexpr int OffsetX         = 155;  // double × 3
-    constexpr int MaxX            = 179;  // double, then minX, maxY, minY, maxZ, minZ
-    constexpr int EvlrOffset      = 235;  // uint64   (1.4)
-    constexpr int NumEvlrs        = 243;  // uint32   (1.4)
-    constexpr int PtCount14       = 247;  // uint64   (1.4)
-    constexpr int PtByRet14       = 255;  // uint64 × 15 (1.4)
-    constexpr int VersionMinor    = 25;   // uint8
-}
-
-namespace {
-
-template <typename T>
-T peek(const QByteArray& b, int off, T dflt = T{})
-{
-    if (off < 0 || off + static_cast<int>(sizeof(T)) > b.size()) return dflt;
-    T v{};
-    std::memcpy(&v, b.constData() + off, sizeof(T));
-    return v;
-}
-
-template <typename T>
-void poke(QByteArray& b, int off, T v)
-{
-    if (off < 0 || off + static_cast<int>(sizeof(T)) > b.size()) return;
-    std::memcpy(b.data() + off, &v, sizeof(T));
-}
+namespace cwd {
 
 // ── VLR walking ──────────────────────────────────────────────────────────────
 //   A VLR is a 54-byte header plus payload; an EVLR is the same with a 64-bit
@@ -166,7 +135,7 @@ void lasCoords(const uint8_t* rec, const double scale[3], const double off[3], d
 bool forEachAttrRecord(const OocCloud& cloud,
                        const std::function<bool(const uint8_t*)>& fn,
                        const std::function<void(int)>& progress,
-                       int onlySource = -1)
+                       int onlySource = -1, RecordPos* pos = nullptr)
 {
     const int nodes = cloud.nodeCount();
     std::vector<uint8_t> buf;
@@ -185,13 +154,17 @@ bool forEachAttrRecord(const OocCloud& cloud,
         if (!recs.valid()) return false;
 
         if (recs.stride()) {
-            for (uint32_t i = 0; i < count; ++i)
+            for (uint32_t i = 0; i < count; ++i) {
+                if (pos) { pos->node = n; pos->index = i; }
                 if (!fn(recs[i])) return false;
+            }
         } else {
             for (const OocAttrRecords::Run& r : recs.runs()) {
                 if (onlySource >= 0 && r.source != onlySource) continue;
-                for (uint32_t i = 0; i < r.end - r.first; ++i)
+                for (uint32_t i = 0; i < r.end - r.first; ++i) {
+                    if (pos) { pos->node = n; pos->index = r.first + i; }
                     if (!fn(block + r.offset + static_cast<size_t>(i) * r.stride)) return false;
+                }
             }
         }
 
@@ -211,25 +184,6 @@ bool forEachAttrRecord(const OocCloud& cloud,
 //   of each stored record (see OocFormat.h). Keeping the exporters on this
 //   view rather than on the cloud is what lets one LAS writer and one E57
 //   writer serve both cases.
-struct ExportSource {
-    const OocCloud* cloud     = nullptr;
-    int             id        = -1;   // -1: the whole single-source file
-    OocAttrSchema   schema    = OocAttrSchema::None;
-    uint32_t        recOffset = 0;    // the source record's offset in a stored record
-    uint32_t        stride    = 0;    // bytes from recOffset to the stored record's end
-    int             srcIdxOff = -1;   // source index, relative to recOffset; -1 = absent
-    uint32_t        lasRecLen = 0;
-    uint32_t        lasFmt    = 0;
-    uint32_t        canonMask = 0;
-    uint64_t        nPoints   = 0;
-
-    QByteArray blob(uint32_t tag, int sub = -1) const {
-        return id < 0 ? cloud->blob(tag, sub) : cloud->sourceBlob(id, tag, sub);
-    }
-    QString crsWkt() const { return id < 0 ? cloud->crsWkt() : cloud->sourceCrsWkt(id); }
-    bool hasSourceIndex() const { return srcIdxOff >= 0; }
-};
-
 // schema stays None when there is nothing exportable under that id.
 ExportSource exportSource(const OocCloud& cloud, int sourceId)
 {
@@ -269,14 +223,103 @@ bool forEachSourceRecord(const ExportSource& s,
                          const std::function<bool(const uint8_t*)>& fn,
                          const std::function<void(int)>& progress)
 {
-    if (s.id < 0) return forEachAttrRecord(*s.cloud, fn, progress);
+    if (s.id < 0) return forEachAttrRecord(*s.cloud, fn, progress, -1, &s.pos);
     return forEachAttrRecord(*s.cloud, [&](const uint8_t* rec) -> bool {
         if (OocCloud::recordSourceId(rec) != s.id) return false;   // run table lied
         return fn(rec + s.recOffset);
-    }, progress, s.id);
+    }, progress, s.id, &s.pos);
 }
 
-} // namespace
+// ── Coordinate systems in LAS ────────────────────────────────────────────────
+bool isProjectionVlr(const char* userId, uint16_t recordId)
+{
+    return std::strcmp(userId, "LASF_Projection") == 0
+        && (recordId == 34735 || recordId == 34736 || recordId == 34737
+            || recordId == 2111 || recordId == 2112);
+}
+
+QByteArray wktVlr(const QString& wkt)
+{
+    QByteArray payload = wkt.toUtf8();
+    payload.append('\0');
+    QByteArray v(54, '\0');
+    std::memcpy(v.data() + 2, "LASF_Projection", 15);
+    poke<uint16_t>(v, 18, 2112);
+    poke<uint16_t>(v, 20, static_cast<uint16_t>(std::min<int>(payload.size(), 65535)));
+    std::memcpy(v.data() + 22, "OGC coordinate system WKT", 25);
+    v.append(payload.left(65535));
+    return v;
+}
+
+// ── Rigid transformations ────────────────────────────────────────────────────
+void applyRigid(const double m[16], const double in[3], double out[3])
+{
+    for (int r = 0; r < 3; ++r)
+        out[r] = m[4 * r] * in[0] + m[4 * r + 1] * in[1] + m[4 * r + 2] * in[2] + m[4 * r + 3];
+}
+
+#ifdef HAVE_E57
+void composePose(const double m[16], e57::RigidBodyTransform& pose)
+{
+    // Pose rotation as a matrix (unit quaternion w, x, y, z).
+    const double w = pose.rotation.w, x = pose.rotation.x, y = pose.rotation.y, z = pose.rotation.z;
+    const double P[3][3] = {
+        {1 - 2 * (y * y + z * z), 2 * (x * y - w * z),     2 * (x * z + w * y)},
+        {2 * (x * y + w * z),     1 - 2 * (x * x + z * z), 2 * (y * z - w * x)},
+        {2 * (x * z - w * y),     2 * (y * z + w * x),     1 - 2 * (x * x + y * y)}};
+    double R[3][3];
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j)
+            R[i][j] = m[4 * i] * P[0][j] + m[4 * i + 1] * P[1][j] + m[4 * i + 2] * P[2][j];
+    const double t[3] = {pose.translation.x, pose.translation.y, pose.translation.z};
+    double t2[3];
+    applyRigid(m, t, t2);
+    pose.translation.x = t2[0]; pose.translation.y = t2[1]; pose.translation.z = t2[2];
+    // Back to a quaternion (Shepperd), normalised.
+    double qw, qx, qy, qz;
+    const double tr = R[0][0] + R[1][1] + R[2][2];
+    if (tr > 0) {
+        const double sq = std::sqrt(tr + 1.0) * 2;
+        qw = 0.25 * sq; qx = (R[2][1] - R[1][2]) / sq; qy = (R[0][2] - R[2][0]) / sq; qz = (R[1][0] - R[0][1]) / sq;
+    } else if (R[0][0] > R[1][1] && R[0][0] > R[2][2]) {
+        const double sq = std::sqrt(1.0 + R[0][0] - R[1][1] - R[2][2]) * 2;
+        qw = (R[2][1] - R[1][2]) / sq; qx = 0.25 * sq; qy = (R[0][1] + R[1][0]) / sq; qz = (R[0][2] + R[2][0]) / sq;
+    } else if (R[1][1] > R[2][2]) {
+        const double sq = std::sqrt(1.0 + R[1][1] - R[0][0] - R[2][2]) * 2;
+        qw = (R[0][2] - R[2][0]) / sq; qx = (R[0][1] + R[1][0]) / sq; qy = 0.25 * sq; qz = (R[1][2] + R[2][1]) / sq;
+    } else {
+        const double sq = std::sqrt(1.0 + R[2][2] - R[0][0] - R[1][1]) * 2;
+        qw = (R[1][0] - R[0][1]) / sq; qx = (R[0][2] + R[2][0]) / sq; qy = (R[1][2] + R[2][1]) / sq; qz = 0.25 * sq;
+    }
+    if (qw < 0) { qw = -qw; qx = -qx; qy = -qy; qz = -qz; }
+    const double n = std::sqrt(qw * qw + qx * qx + qy * qy + qz * qz);
+    pose.rotation.w = qw / n; pose.rotation.x = qx / n; pose.rotation.y = qy / n; pose.rotation.z = qz / n;
+}
+#endif
+
+} // namespace cwd
+
+// ── PointRule ────────────────────────────────────────────────────────────────
+bool PointRule::writesClass() const
+{
+    if (!mask) return false;
+    for (int16_t c : classOf) if (c >= 0) return true;
+    return false;
+}
+
+PointRule::Decision PointRule::decide(int node, uint32_t index) const
+{
+    Decision d;
+    if (!mask) return d;
+    const uint8_t* fl = mask->nodeFlags(node);
+    if (!fl) return d;
+    const uint8_t f = fl[index];
+    if ((f & kFlagHidden) && !includeHidden) { d.keep = false; return d; }
+    if (f & kFlagHasLabel) d.cls = classOf[flagLabelId(f)];
+    return d;
+}
+
+using namespace cwd;
 
 // ─────────────────────────────────────────────────────────────────────────────
 //  Capability queries
@@ -378,8 +421,8 @@ bool CloudWriter::exportTo(const OocCloud& cloud, const QString& outPath,
 //   memory beyond one node, at the cost of a random write pattern the page
 //   cache absorbs well.
 
-static bool writeLasUncompressed(const ExportSource& src, const QString& outPath,
-                                 const ExportOptions& opts, QString* error)
+bool cwd::writeLasUncompressed(const ExportSource& src, const QString& outPath,
+                               const ExportOptions& opts, QString* error)
 {
     const uint32_t recLen  = src.lasRecLen;
     const uint32_t fmt     = src.lasFmt;
@@ -393,8 +436,28 @@ static bool writeLasUncompressed(const ExportSource& src, const QString& outPath
 
     // ── VLR / EVLR regions ───────────────────────────────────────────────────
     uint32_t vlrCount = 0, evlrCount = 0;
-    const QByteArray vlrs  = filterVlrs(src.blob(OocBlobTag::LasVlrs),  false, vlrCount);
-    const QByteArray evlrs = filterVlrs(src.blob(OocBlobTag::LasEvlrs), true,  evlrCount);
+    QByteArray vlrs  = filterVlrs(src.blob(OocBlobTag::LasVlrs),  false, vlrCount);
+    QByteArray evlrs = filterVlrs(src.blob(OocBlobTag::LasEvlrs), true,  evlrCount);
+
+    // A new coordinate system replaces every projection record (GeoTIFF
+    // keys, WKT) with one WKT record — or with none when it is unknown.
+    if (opts.replaceCrs) {
+        const auto notProj = [](const char* u, uint16_t r) { return !isProjectionVlr(u, r); };
+        vlrs  = filterVlrRegion(vlrs,  false, vlrCount,  notProj);
+        evlrs = filterVlrRegion(evlrs, true,  evlrCount, notProj);
+        if (!opts.crsWkt.isEmpty()) {
+            vlrs.append(wktVlr(opts.crsWkt));
+            ++vlrCount;
+        }
+        // The WKT bit: set when a WKT record is written — and always for point
+        // formats 6-10, for which LAS 1.4 allows no other CRS encoding.
+        if (peek<uint8_t>(header, LasOff::VersionMinor, 2) >= 4) {
+            uint16_t ge = peek<uint16_t>(header, LasOff::GlobalEncoding);
+            const bool wkt = !opts.crsWkt.isEmpty() || (fmt & 0x3F) >= 6;
+            ge = wkt ? static_cast<uint16_t>(ge | 0x10u) : static_cast<uint16_t>(ge & ~0x10u);
+            poke<uint16_t>(header, LasOff::GlobalEncoding, ge);
+        }
+    }
 
     const uint16_t headerSize    = peek<uint16_t>(header, LasOff::HeaderSize,
                                                   static_cast<uint16_t>(header.size()));
@@ -404,7 +467,10 @@ static bool writeLasUncompressed(const ExportSource& src, const QString& outPath
 
     // ── Order strategy ───────────────────────────────────────────────────────
     const int  srcIdxOff   = src.srcIdxOff;
-    const bool restoreOrder = opts.preserveOrder && srcIdxOff >= 0;
+    const PointRule* rule = opts.rule && opts.rule->active() ? opts.rule : nullptr;
+    const bool dropping = rule && rule->filters();
+    // Points left out make the stored index point past the end of what is written.
+    const bool restoreOrder = opts.preserveOrder && srcIdxOff >= 0 && !dropping;
     if (opts.preserveOrder && srcIdxOff < 0)
         qWarning() << "exportLas: no source index stored — writing in octree order";
 
@@ -431,6 +497,20 @@ static bool writeLasUncompressed(const ExportSource& src, const QString& outPath
         offs[k]  = peek<double>(header, LasOff::OffsetX + 8 * k, 0.0);
     }
 
+    // ── A rigid transformation: X/Y/Z requantised ────────────────────────────
+    //   Each record's coordinates are moved in double and stored again at the
+    //   file's own scale, under an offset moved with the data (rounded to a
+    //   multiple of the scale), so the error is at most half a scale step —
+    //   the precision the file declares anyway. Every other byte is kept.
+    double offsOut[3] = { offs[0], offs[1], offs[2] };
+    if (opts.hasTransform) {
+        double o2[3];
+        applyRigid(opts.transform, offs, o2);
+        for (int k = 0; k < 3; ++k) offsOut[k] = std::round(o2[k] / scale[k]) * scale[k];
+    }
+    std::vector<uint8_t> moved(opts.hasTransform || (rule && rule->writesClass()) ? recLen : 0);
+    bool coordOutOfRange = false;
+
     // ── Point records ────────────────────────────────────────────────────────
     //   The header's counts and bounding box describe the SOURCE file. They are
     //   recomputed from what is actually written, so that an export of a subset
@@ -443,18 +523,44 @@ static bool writeLasUncompressed(const ExportSource& src, const QString& outPath
     bool     outOfRange = false;
 
     const bool ok = forEachSourceRecord(src, [&](const uint8_t* rec) -> bool {
+        PointRule::Decision dec;
+        if (rule) {
+            dec = rule->decide(src.pos.node, src.pos.index);
+            if (!dec.keep) return true;
+        }
         uint64_t slot = written;
         if (restoreOrder) {
             std::memcpy(&slot, rec + srcIdxOff, 8);
             if (slot >= nPoints) { outOfRange = true; return false; }
         }
 
+        const uint8_t* out = rec;
+        if (opts.hasTransform) {
+            double w[3], w2[3];
+            lasCoords(rec, scale, offs, w);
+            applyRigid(opts.transform, w, w2);
+            int32_t q[3];
+            for (int k = 0; k < 3; ++k) {
+                const double v = std::round((w2[k] - offsOut[k]) / scale[k]);
+                if (!(v >= -2147483648.0 && v <= 2147483647.0)) { coordOutOfRange = true; return false; }
+                q[k] = static_cast<int32_t>(v);
+            }
+            std::memcpy(moved.data(), rec, recLen);
+            std::memcpy(moved.data(), q, 12);
+            out = moved.data();
+        }
+        if (dec.cls >= 0) {   // a classification added in the viewer
+            if (out != moved.data()) { std::memcpy(moved.data(), rec, recLen); out = moved.data(); }
+            if ((fmt & 0x3F) <= 5) moved[15] = static_cast<uint8_t>((moved[15] & 0xE0) | (dec.cls & 31));
+            else                   moved[16] = static_cast<uint8_t>(dec.cls);
+        }
+
         f.seekp(static_cast<std::streamoff>(pointsAt + slot * recLen));
-        f.write(reinterpret_cast<const char*>(rec), recLen);
+        f.write(reinterpret_cast<const char*>(out), recLen);
         if (!f) return false;
 
         double c[3];
-        lasCoords(rec, scale, offs, c);
+        lasCoords(out, scale, offsOut, c);
         for (int k = 0; k < 3; ++k) {
             bmin[k] = std::min(bmin[k], c[k]);
             bmax[k] = std::max(bmax[k], c[k]);
@@ -472,6 +578,14 @@ static bool writeLasUncompressed(const ExportSource& src, const QString& outPath
             "attribute stream is inconsistent and the export was stopped.");
         return false;
     }
+    if (coordOutOfRange) {
+        if (error) *error = QObject::tr(
+            "A transformed coordinate does not fit the LAS file's integer range at its "
+            "scale; export to E57, or as a combined LAS (which chooses its own scale).");
+        return false;
+    }
+    if (opts.hasTransform)
+        for (int k = 0; k < 3; ++k) poke<double>(header, LasOff::OffsetX + 8 * k, offsOut[k]);
     if (!ok) {
         if (error) *error = QObject::tr("Failed while writing point records to %1").arg(outPath);
         return false;
@@ -557,8 +671,8 @@ static bool writeLasUncompressed(const ExportSource& src, const QString& outPath
 //   record order — so the two are separated, and each does the one thing it can
 //   do correctly. The price is one temporary file the size of the raw LAS.
 
-static bool recompressToLaz(const QString& lasPath, const QString& lazPath,
-                            const ExportOptions& opts, QString* error)
+bool cwd::recompressToLaz(const QString& lasPath, const QString& lazPath,
+                          const ExportOptions& opts, QString* error)
 {
 #ifndef HAVE_COPC
     (void)lasPath; (void)lazPath; (void)opts;
@@ -789,21 +903,10 @@ bool CloudWriter::exportLas(const OocCloud& cloud, const QString& outPath,
 //  E57 export
 // ─────────────────────────────────────────────────────────────────────────────
 
-bool CloudWriter::exportE57(const OocCloud& cloud, const QString& outPath,
-                            const ExportOptions& opts, QString* error)
+#ifdef HAVE_E57
+bool cwd::writeE57Scans(e57::Writer& writer, const ExportSource& src, const ExportOptions& opts,
+                        int lo, int hi, QString* error)
 {
-#ifndef HAVE_E57
-    (void)cloud; (void)outPath; (void)opts;
-    if (error) *error = QObject::tr("E57 export requires libE57Format "
-                                    "(git submodule update --init --recursive)");
-    return false;
-#else
-    if (!canExportE57(cloud, opts.sourceId)) {
-        if (error) *error = describeExportability(cloud, opts.sourceId);
-        return false;
-    }
-    const ExportSource src = exportSource(cloud, opts.sourceId);
-
     // ── Scan headers ─────────────────────────────────────────────────────────
     const QJsonObject scansDoc =
         QJsonDocument::fromJson(src.blob(OocBlobTag::E57Scans)).object();
@@ -836,9 +939,9 @@ bool CloudWriter::exportE57(const OocCloud& cloud, const QString& outPath,
     //   and the regroup is done through spill files rather than in RAM: a
     //   twenty-scan terrestrial survey is exactly the case where holding even
     //   one scan's records in memory is not a given.
-    QTemporaryDir tmp(QFileInfo(outPath).absolutePath() + "/.ooc_e57_XXXXXX");
+    QTemporaryDir tmp(opts.tempDir.isEmpty() ? QString() : opts.tempDir + "/.ooc_e57_XXXXXX");
     if (!tmp.isValid()) {
-        if (error) *error = QObject::tr("Cannot create a temporary directory next to %1").arg(outPath);
+        if (error) *error = QObject::tr("Cannot create a temporary directory for the scan regroup");
         return false;
     }
 
@@ -854,10 +957,13 @@ bool CloudWriter::exportE57(const OocCloud& cloud, const QString& outPath,
         }
     }
 
+    const int mid = lo + (hi - lo) / 2;
     ExportOptions phase1 = opts;
-    if (opts.progress) phase1.progress = [cb = opts.progress](int p) { cb(p / 2); };
+    if (opts.progress) phase1.progress = [cb = opts.progress, lo, mid](int p) { cb(lo + p * (mid - lo) / 100); };
 
+    const PointRule* e57rule = opts.rule && opts.rule->filters() ? opts.rule : nullptr;
     const bool grouped = forEachSourceRecord(src, [&](const uint8_t* rec) -> bool {
+        if (e57rule && !e57rule->decide(src.pos.node, src.pos.index).keep) return true;
         int s = 0;
         if (offScan >= 0) {
             uint16_t si = 0;
@@ -877,236 +983,262 @@ bool CloudWriter::exportE57(const OocCloud& cloud, const QString& outPath,
         return false;
     }
 
-    // ── Pass 2: write the E57 ────────────────────────────────────────────────
+    // ── Pass 2: the scans ──────────────────────────────────────────────────────
+    constexpr size_t CHUNK = 65536;
+
+    for (int s = 0; s < scanCount; ++s) {
+        const int64_t n = spillCount[static_cast<size_t>(s)];
+        if (n == 0) continue;
+
+        e57::Data3D hdr;
+        e57Data3DFromJson(scanArr[s].toObject(), hdr);
+        hdr.pointCount = static_cast<size_t>(n);
+        if (opts.hasTransform) composePose(opts.transform, hdr.pose);
+
+        // A field the archive does not carry cannot be written back, and
+        // declaring it anyway would produce a scan whose prototype promises
+        // data that is never supplied. The declaration is narrowed to the
+        // intersection of what the scan had and what was stored.
+        auto& pf = hdr.pointFields;
+        const bool haveCart = (offCart >= 0);
+        const bool haveSph  = (offSph  >= 0);
+        pf.cartesianXField = pf.cartesianXField && haveCart;
+        pf.cartesianYField = pf.cartesianYField && haveCart;
+        pf.cartesianZField = pf.cartesianZField && haveCart;
+        pf.sphericalRangeField     = pf.sphericalRangeField     && haveSph;
+        pf.sphericalAzimuthField   = pf.sphericalAzimuthField   && haveSph;
+        pf.sphericalElevationField = pf.sphericalElevationField && haveSph;
+        pf.intensityField    = pf.intensityField    && (offInt  >= 0);
+        pf.colorRedField     = pf.colorRedField     && (offCol  >= 0);
+        pf.colorGreenField   = pf.colorGreenField   && (offCol  >= 0);
+        pf.colorBlueField    = pf.colorBlueField    && (offCol  >= 0);
+        pf.rowIndexField     = pf.rowIndexField     && (offRC   >= 0);
+        pf.columnIndexField  = pf.columnIndexField  && (offRC   >= 0);
+        pf.returnIndexField  = pf.returnIndexField  && (offRet  >= 0);
+        pf.returnCountField  = pf.returnCountField  && (offRet  >= 0);
+        pf.timeStampField    = pf.timeStampField    && (offTime >= 0);
+        pf.normalXField      = pf.normalXField      && (offNorm >= 0);
+        pf.normalYField      = pf.normalYField      && (offNorm >= 0);
+        pf.normalZField      = pf.normalZField      && (offNorm >= 0);
+        pf.cartesianInvalidStateField = pf.cartesianInvalidStateField && (offFlags >= 0);
+        pf.sphericalInvalidStateField = pf.sphericalInvalidStateField && (offFlags >= 0);
+        pf.isIntensityInvalidField    = pf.isIntensityInvalidField    && (offFlags >= 0);
+        pf.isColorInvalidField        = pf.isColorInvalidField        && (offFlags >= 0);
+        pf.isTimeStampInvalidField    = pf.isTimeStampInvalidField    && (offFlags >= 0);
+
+        // ── Per-chunk buffers ────────────────────────────────────────────
+        std::vector<double>   bx(CHUNK), by(CHUNK), bz(CHUNK);
+        std::vector<double>   sr(CHUNK), sa(CHUNK), se(CHUNK);
+        std::vector<double>   bint(CHUNK), btime(CHUNK);
+        std::vector<uint16_t> br(CHUNK), bg(CHUNK), bb(CHUNK);
+        std::vector<int32_t>  brow(CHUNK), bcol(CHUNK);
+        std::vector<int8_t>   bri(CHUNK), brc(CHUNK);
+        std::vector<float>    bnx(CHUNK), bny(CHUNK), bnz(CHUNK);
+        std::vector<int8_t>   ivC(CHUNK), ivS(CHUNK), ivI(CHUNK), ivL(CHUNK), ivT(CHUNK);
+
+        e57::Data3DPointsDouble pd{};
+        if (pf.cartesianXField) pd.cartesianX = bx.data();
+        if (pf.cartesianYField) pd.cartesianY = by.data();
+        if (pf.cartesianZField) pd.cartesianZ = bz.data();
+        if (pf.sphericalRangeField)     pd.sphericalRange     = sr.data();
+        if (pf.sphericalAzimuthField)   pd.sphericalAzimuth   = sa.data();
+        if (pf.sphericalElevationField) pd.sphericalElevation = se.data();
+        if (pf.intensityField)   pd.intensity  = bint.data();
+        if (pf.colorRedField)    pd.colorRed   = br.data();
+        if (pf.colorGreenField)  pd.colorGreen = bg.data();
+        if (pf.colorBlueField)   pd.colorBlue  = bb.data();
+        if (pf.rowIndexField)    pd.rowIndex    = brow.data();
+        if (pf.columnIndexField) pd.columnIndex = bcol.data();
+        if (pf.returnIndexField) pd.returnIndex = bri.data();
+        if (pf.returnCountField) pd.returnCount = brc.data();
+        if (pf.timeStampField)   pd.timeStamp   = btime.data();
+        if (pf.normalXField) pd.normalX = bnx.data();
+        if (pf.normalYField) pd.normalY = bny.data();
+        if (pf.normalZField) pd.normalZ = bnz.data();
+        if (pf.cartesianInvalidStateField) pd.cartesianInvalidState = ivC.data();
+        if (pf.sphericalInvalidStateField) pd.sphericalInvalidState = ivS.data();
+        if (pf.isIntensityInvalidField)    pd.isIntensityInvalid    = ivI.data();
+        if (pf.isColorInvalidField)        pd.isColorInvalid        = ivL.data();
+        if (pf.isTimeStampInvalidField)    pd.isTimeStampInvalid    = ivT.data();
+
+        const int64_t dataIndex = writer.NewData3D(hdr);
+        auto cvw = writer.SetUpData3DPointsData(dataIndex, CHUNK, pd);
+
+        // ── Read the scan's spill back ───────────────────────────────────
+        //   Sorted by source index when the archive carries one AND the
+        //   scan's index table fits a modest budget. The fallback is spill
+        //   order, which is still a complete and valid scan — the grid
+        //   structure that order usually stands in for is carried
+        //   explicitly by the row/column fields.
+        std::vector<uint8_t> recs;
+        std::vector<uint32_t> order;
+        const int64_t scanBytes = n * stride;
+        constexpr int64_t IN_RAM_LIMIT = 2'000'000'000LL;
+
+        const bool sortInRam = opts.preserveOrder && srcIdxOff >= 0
+                            && scanBytes < IN_RAM_LIMIT;
+        if (opts.preserveOrder && srcIdxOff >= 0 && !sortInRam)
+            qWarning() << "exportE57: scan" << s << "is too large to reorder in memory"
+                       << "— writing in octree order";
+
+        std::ifstream sf((tmp.path() + QString("/scan%1.bin").arg(s)).toStdString(),
+                         std::ios::binary);
+        if (!sf) {
+            if (error) *error = QObject::tr("Cannot reopen the scan regroup file");
+            return false;
+        }
+
+        if (sortInRam) {
+            recs.resize(static_cast<size_t>(scanBytes));
+            sf.read(reinterpret_cast<char*>(recs.data()), scanBytes);
+            order.resize(static_cast<size_t>(n));
+            for (uint32_t i = 0; i < order.size(); ++i) order[i] = i;
+            std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
+                uint64_t ia, ib;
+                std::memcpy(&ia, recs.data() + static_cast<size_t>(a) * stride + srcIdxOff, 8);
+                std::memcpy(&ib, recs.data() + static_cast<size_t>(b) * stride + srcIdxOff, 8);
+                return ia < ib;
+            });
+        }
+
+        std::vector<uint8_t> streamBuf;
+        if (!sortInRam) streamBuf.resize(CHUNK * stride);
+
+        int64_t done = 0;
+        while (done < n) {
+            const size_t take = static_cast<size_t>(std::min<int64_t>(CHUNK, n - done));
+
+            if (!sortInRam) {
+                sf.read(reinterpret_cast<char*>(streamBuf.data()),
+                        static_cast<std::streamsize>(take * stride));
+                if (static_cast<size_t>(sf.gcount()) != take * stride) {
+                    if (error) *error = QObject::tr("Truncated scan regroup file");
+                    return false;
+                }
+            }
+
+            for (size_t i = 0; i < take; ++i) {
+                const uint8_t* rec = sortInRam
+                    ? recs.data() + static_cast<size_t>(order[static_cast<size_t>(done) + i]) * stride
+                    : streamBuf.data() + i * stride;
+
+                if (pd.cartesianX) {
+                    std::memcpy(&bx[i], rec + offCart,      8);
+                    std::memcpy(&by[i], rec + offCart + 8,  8);
+                    std::memcpy(&bz[i], rec + offCart + 16, 8);
+                }
+                if (pd.sphericalRange) {
+                    std::memcpy(&sr[i], rec + offSph,      8);
+                    std::memcpy(&sa[i], rec + offSph + 8,  8);
+                    std::memcpy(&se[i], rec + offSph + 16, 8);
+                }
+                if (pd.intensity) std::memcpy(&bint[i],  rec + offInt,  8);
+                if (pd.timeStamp) std::memcpy(&btime[i], rec + offTime, 8);
+                if (pd.colorRed) {
+                    std::memcpy(&br[i], rec + offCol,     2);
+                    std::memcpy(&bg[i], rec + offCol + 2, 2);
+                    std::memcpy(&bb[i], rec + offCol + 4, 2);
+                }
+                if (pd.rowIndex) {
+                    std::memcpy(&brow[i], rec + offRC,     4);
+                    std::memcpy(&bcol[i], rec + offRC + 4, 4);
+                }
+                if (pd.returnIndex) {
+                    bri[i] = static_cast<int8_t>(rec[offRet]);
+                    brc[i] = static_cast<int8_t>(rec[offRet + 1]);
+                }
+                if (pd.normalX) {
+                    std::memcpy(&bnx[i], rec + offNorm,     4);
+                    std::memcpy(&bny[i], rec + offNorm + 4, 4);
+                    std::memcpy(&bnz[i], rec + offNorm + 8, 4);
+                }
+                if (offFlags >= 0) {
+                    ivC[i] = static_cast<int8_t>(rec[offFlags]);
+                    ivS[i] = static_cast<int8_t>(rec[offFlags + 1]);
+                    ivI[i] = static_cast<int8_t>(rec[offFlags + 2]);
+                    ivL[i] = static_cast<int8_t>(rec[offFlags + 3]);
+                    ivT[i] = static_cast<int8_t>(rec[offFlags + 4]);
+                }
+            }
+
+            cvw.write(take);
+            done += static_cast<int64_t>(take);
+
+            if (opts.progress) {
+                const int scanPct = static_cast<int>(done * 100 / n);
+                opts.progress(mid + (s * 100 + scanPct) * (hi - mid) / (100 * scanCount));
+            }
+        }
+        cvw.close();
+    }
+
+    return true;
+}
+
+void cwd::writeE57Images(e57::Writer& writer, const ExportSource& src, const ExportOptions& opts)
+{
+    // ── Images ───────────────────────────────────────────────────────────
+    const QJsonArray images =
+        QJsonDocument::fromJson(src.blob(OocBlobTag::E57Images)).object()
+            .value("images").toArray();
+    for (const auto& iv : images) {
+        const QJsonObject io = iv.toObject();
+        if (!io.contains("blobIndex")) continue;
+
+        const int idx = io.value("blobIndex").toInt();
+        QByteArray data = src.blob(OocBlobTag::E57ImgData, idx);
+        if (data.isEmpty()) continue;
+
+        e57::Image2D img;
+        e57Image2DFromJson(io, img);
+        if (opts.hasTransform) composePose(opts.transform, img.pose);
+        const int64_t imgIndex = writer.NewImage2D(img);
+        writer.WriteImage2DData(imgIndex,
+                                static_cast<e57::Image2DType>(io.value("imageType").toInt()),
+                                static_cast<e57::Image2DProjection>(io.value("projection").toInt()),
+                                data.data(), 0, data.size());
+    }
+
+}
+#endif
+
+bool CloudWriter::exportE57(const OocCloud& cloud, const QString& outPath,
+                            const ExportOptions& opts, QString* error)
+{
+#ifndef HAVE_E57
+    (void)cloud; (void)outPath; (void)opts;
+    if (error) *error = QObject::tr("E57 export requires libE57Format "
+                                    "(git submodule update --init --recursive)");
+    return false;
+#else
+    if (!canExportE57(cloud, opts.sourceId)) {
+        if (error) *error = describeExportability(cloud, opts.sourceId);
+        return false;
+    }
+    const ExportSource src = exportSource(cloud, opts.sourceId);
+    const QJsonObject scansDoc = QJsonDocument::fromJson(src.blob(OocBlobTag::E57Scans)).object();
+    ExportOptions o = opts;
+    if (o.tempDir.isEmpty()) o.tempDir = QFileInfo(outPath).absolutePath();
     try {
         e57::WriterOptions wopts;
         wopts.guid = scansDoc.value("guid").toString(
                          QStringLiteral("{00000000-0000-0000-0000-000000000000}")).toStdString();
-        wopts.coordinateMetadata = src.crsWkt().isEmpty()
-            ? scansDoc.value("coordinateMetadata").toString().toStdString()
-            : src.crsWkt().toStdString();
+        const QString crs = o.replaceCrs ? o.crsWkt : src.crsWkt();
+        wopts.coordinateMetadata = (o.replaceCrs || !crs.isEmpty())
+            ? crs.toStdString()
+            : scansDoc.value("coordinateMetadata").toString().toStdString();
 
         e57::Writer writer(outPath.toStdString(), wopts);
         if (!writer.IsOpen()) {
             if (error) *error = QObject::tr("Cannot create %1").arg(outPath);
             return false;
         }
-
-        constexpr size_t CHUNK = 65536;
-
-        for (int s = 0; s < scanCount; ++s) {
-            const int64_t n = spillCount[static_cast<size_t>(s)];
-            if (n == 0) continue;
-
-            e57::Data3D hdr;
-            e57Data3DFromJson(scanArr[s].toObject(), hdr);
-            hdr.pointCount = static_cast<size_t>(n);
-
-            // A field the archive does not carry cannot be written back, and
-            // declaring it anyway would produce a scan whose prototype promises
-            // data that is never supplied. The declaration is narrowed to the
-            // intersection of what the scan had and what was stored.
-            auto& pf = hdr.pointFields;
-            const bool haveCart = (offCart >= 0);
-            const bool haveSph  = (offSph  >= 0);
-            pf.cartesianXField = pf.cartesianXField && haveCart;
-            pf.cartesianYField = pf.cartesianYField && haveCart;
-            pf.cartesianZField = pf.cartesianZField && haveCart;
-            pf.sphericalRangeField     = pf.sphericalRangeField     && haveSph;
-            pf.sphericalAzimuthField   = pf.sphericalAzimuthField   && haveSph;
-            pf.sphericalElevationField = pf.sphericalElevationField && haveSph;
-            pf.intensityField    = pf.intensityField    && (offInt  >= 0);
-            pf.colorRedField     = pf.colorRedField     && (offCol  >= 0);
-            pf.colorGreenField   = pf.colorGreenField   && (offCol  >= 0);
-            pf.colorBlueField    = pf.colorBlueField    && (offCol  >= 0);
-            pf.rowIndexField     = pf.rowIndexField     && (offRC   >= 0);
-            pf.columnIndexField  = pf.columnIndexField  && (offRC   >= 0);
-            pf.returnIndexField  = pf.returnIndexField  && (offRet  >= 0);
-            pf.returnCountField  = pf.returnCountField  && (offRet  >= 0);
-            pf.timeStampField    = pf.timeStampField    && (offTime >= 0);
-            pf.normalXField      = pf.normalXField      && (offNorm >= 0);
-            pf.normalYField      = pf.normalYField      && (offNorm >= 0);
-            pf.normalZField      = pf.normalZField      && (offNorm >= 0);
-            pf.cartesianInvalidStateField = pf.cartesianInvalidStateField && (offFlags >= 0);
-            pf.sphericalInvalidStateField = pf.sphericalInvalidStateField && (offFlags >= 0);
-            pf.isIntensityInvalidField    = pf.isIntensityInvalidField    && (offFlags >= 0);
-            pf.isColorInvalidField        = pf.isColorInvalidField        && (offFlags >= 0);
-            pf.isTimeStampInvalidField    = pf.isTimeStampInvalidField    && (offFlags >= 0);
-
-            // ── Per-chunk buffers ────────────────────────────────────────────
-            std::vector<double>   bx(CHUNK), by(CHUNK), bz(CHUNK);
-            std::vector<double>   sr(CHUNK), sa(CHUNK), se(CHUNK);
-            std::vector<double>   bint(CHUNK), btime(CHUNK);
-            std::vector<uint16_t> br(CHUNK), bg(CHUNK), bb(CHUNK);
-            std::vector<int32_t>  brow(CHUNK), bcol(CHUNK);
-            std::vector<int8_t>   bri(CHUNK), brc(CHUNK);
-            std::vector<float>    bnx(CHUNK), bny(CHUNK), bnz(CHUNK);
-            std::vector<int8_t>   ivC(CHUNK), ivS(CHUNK), ivI(CHUNK), ivL(CHUNK), ivT(CHUNK);
-
-            e57::Data3DPointsDouble pd{};
-            if (pf.cartesianXField) pd.cartesianX = bx.data();
-            if (pf.cartesianYField) pd.cartesianY = by.data();
-            if (pf.cartesianZField) pd.cartesianZ = bz.data();
-            if (pf.sphericalRangeField)     pd.sphericalRange     = sr.data();
-            if (pf.sphericalAzimuthField)   pd.sphericalAzimuth   = sa.data();
-            if (pf.sphericalElevationField) pd.sphericalElevation = se.data();
-            if (pf.intensityField)   pd.intensity  = bint.data();
-            if (pf.colorRedField)    pd.colorRed   = br.data();
-            if (pf.colorGreenField)  pd.colorGreen = bg.data();
-            if (pf.colorBlueField)   pd.colorBlue  = bb.data();
-            if (pf.rowIndexField)    pd.rowIndex    = brow.data();
-            if (pf.columnIndexField) pd.columnIndex = bcol.data();
-            if (pf.returnIndexField) pd.returnIndex = bri.data();
-            if (pf.returnCountField) pd.returnCount = brc.data();
-            if (pf.timeStampField)   pd.timeStamp   = btime.data();
-            if (pf.normalXField) pd.normalX = bnx.data();
-            if (pf.normalYField) pd.normalY = bny.data();
-            if (pf.normalZField) pd.normalZ = bnz.data();
-            if (pf.cartesianInvalidStateField) pd.cartesianInvalidState = ivC.data();
-            if (pf.sphericalInvalidStateField) pd.sphericalInvalidState = ivS.data();
-            if (pf.isIntensityInvalidField)    pd.isIntensityInvalid    = ivI.data();
-            if (pf.isColorInvalidField)        pd.isColorInvalid        = ivL.data();
-            if (pf.isTimeStampInvalidField)    pd.isTimeStampInvalid    = ivT.data();
-
-            const int64_t dataIndex = writer.NewData3D(hdr);
-            auto cvw = writer.SetUpData3DPointsData(dataIndex, CHUNK, pd);
-
-            // ── Read the scan's spill back ───────────────────────────────────
-            //   Sorted by source index when the archive carries one AND the
-            //   scan's index table fits a modest budget. The fallback is spill
-            //   order, which is still a complete and valid scan — the grid
-            //   structure that order usually stands in for is carried
-            //   explicitly by the row/column fields.
-            std::vector<uint8_t> recs;
-            std::vector<uint32_t> order;
-            const int64_t scanBytes = n * stride;
-            constexpr int64_t IN_RAM_LIMIT = 2'000'000'000LL;
-
-            const bool sortInRam = opts.preserveOrder && srcIdxOff >= 0
-                                && scanBytes < IN_RAM_LIMIT;
-            if (opts.preserveOrder && srcIdxOff >= 0 && !sortInRam)
-                qWarning() << "exportE57: scan" << s << "is too large to reorder in memory"
-                           << "— writing in octree order";
-
-            std::ifstream sf((tmp.path() + QString("/scan%1.bin").arg(s)).toStdString(),
-                             std::ios::binary);
-            if (!sf) {
-                if (error) *error = QObject::tr("Cannot reopen the scan regroup file");
-                return false;
-            }
-
-            if (sortInRam) {
-                recs.resize(static_cast<size_t>(scanBytes));
-                sf.read(reinterpret_cast<char*>(recs.data()), scanBytes);
-                order.resize(static_cast<size_t>(n));
-                for (uint32_t i = 0; i < order.size(); ++i) order[i] = i;
-                std::sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
-                    uint64_t ia, ib;
-                    std::memcpy(&ia, recs.data() + static_cast<size_t>(a) * stride + srcIdxOff, 8);
-                    std::memcpy(&ib, recs.data() + static_cast<size_t>(b) * stride + srcIdxOff, 8);
-                    return ia < ib;
-                });
-            }
-
-            std::vector<uint8_t> streamBuf;
-            if (!sortInRam) streamBuf.resize(CHUNK * stride);
-
-            int64_t done = 0;
-            while (done < n) {
-                const size_t take = static_cast<size_t>(std::min<int64_t>(CHUNK, n - done));
-
-                if (!sortInRam) {
-                    sf.read(reinterpret_cast<char*>(streamBuf.data()),
-                            static_cast<std::streamsize>(take * stride));
-                    if (static_cast<size_t>(sf.gcount()) != take * stride) {
-                        if (error) *error = QObject::tr("Truncated scan regroup file");
-                        return false;
-                    }
-                }
-
-                for (size_t i = 0; i < take; ++i) {
-                    const uint8_t* rec = sortInRam
-                        ? recs.data() + static_cast<size_t>(order[static_cast<size_t>(done) + i]) * stride
-                        : streamBuf.data() + i * stride;
-
-                    if (pd.cartesianX) {
-                        std::memcpy(&bx[i], rec + offCart,      8);
-                        std::memcpy(&by[i], rec + offCart + 8,  8);
-                        std::memcpy(&bz[i], rec + offCart + 16, 8);
-                    }
-                    if (pd.sphericalRange) {
-                        std::memcpy(&sr[i], rec + offSph,      8);
-                        std::memcpy(&sa[i], rec + offSph + 8,  8);
-                        std::memcpy(&se[i], rec + offSph + 16, 8);
-                    }
-                    if (pd.intensity) std::memcpy(&bint[i],  rec + offInt,  8);
-                    if (pd.timeStamp) std::memcpy(&btime[i], rec + offTime, 8);
-                    if (pd.colorRed) {
-                        std::memcpy(&br[i], rec + offCol,     2);
-                        std::memcpy(&bg[i], rec + offCol + 2, 2);
-                        std::memcpy(&bb[i], rec + offCol + 4, 2);
-                    }
-                    if (pd.rowIndex) {
-                        std::memcpy(&brow[i], rec + offRC,     4);
-                        std::memcpy(&bcol[i], rec + offRC + 4, 4);
-                    }
-                    if (pd.returnIndex) {
-                        bri[i] = static_cast<int8_t>(rec[offRet]);
-                        brc[i] = static_cast<int8_t>(rec[offRet + 1]);
-                    }
-                    if (pd.normalX) {
-                        std::memcpy(&bnx[i], rec + offNorm,     4);
-                        std::memcpy(&bny[i], rec + offNorm + 4, 4);
-                        std::memcpy(&bnz[i], rec + offNorm + 8, 4);
-                    }
-                    if (offFlags >= 0) {
-                        ivC[i] = static_cast<int8_t>(rec[offFlags]);
-                        ivS[i] = static_cast<int8_t>(rec[offFlags + 1]);
-                        ivI[i] = static_cast<int8_t>(rec[offFlags + 2]);
-                        ivL[i] = static_cast<int8_t>(rec[offFlags + 3]);
-                        ivT[i] = static_cast<int8_t>(rec[offFlags + 4]);
-                    }
-                }
-
-                cvw.write(take);
-                done += static_cast<int64_t>(take);
-
-                if (opts.progress) {
-                    const int scanPct = static_cast<int>(done * 100 / n);
-                    opts.progress(50 + (s * 100 + scanPct) / (2 * scanCount));
-                }
-            }
-            cvw.close();
-        }
-
-        // ── Images ───────────────────────────────────────────────────────────
-        const QJsonArray images =
-            QJsonDocument::fromJson(src.blob(OocBlobTag::E57Images)).object()
-                .value("images").toArray();
-        for (const auto& iv : images) {
-            const QJsonObject io = iv.toObject();
-            if (!io.contains("blobIndex")) continue;
-
-            const int idx = io.value("blobIndex").toInt();
-            QByteArray data = src.blob(OocBlobTag::E57ImgData, idx);
-            if (data.isEmpty()) continue;
-
-            e57::Image2D img;
-            e57Image2DFromJson(io, img);
-            const int64_t imgIndex = writer.NewImage2D(img);
-            writer.WriteImage2DData(imgIndex,
-                                    static_cast<e57::Image2DType>(io.value("imageType").toInt()),
-                                    static_cast<e57::Image2DProjection>(io.value("projection").toInt()),
-                                    data.data(), 0, data.size());
-        }
-
+        if (!writeE57Scans(writer, src, o, 0, 100, error)) return false;
+        writeE57Images(writer, src, o);
         writer.Close();
-        if (opts.progress) opts.progress(100);
-
-        qInfo() << "exportE57:" << scanCount << "scan(s)," << images.size()
-                << "image(s) →" << outPath;
+        if (o.progress) o.progress(100);
+        qInfo() << "exportE57:" << src.nPoints << "points →" << outPath;
         return true;
-
     } catch (const e57::E57Exception& ex) {
         if (error) *error = QObject::tr("E57 export failed: %1").arg(ex.what());
         return false;

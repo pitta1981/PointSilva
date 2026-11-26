@@ -405,6 +405,13 @@ QString friendlyImportPhase(const QString& phase)
     if (phase == "octree build")          return "Building the octree…";
     if (phase == "output setup")          return "Preparing the output file…";
     if (phase == "finalize" || phase == "source list") return "Writing the file index…";
+    // Adding data to an existing cloud (rust/ooc_import/src/append.rs)
+    if (phase == "open target")           return "Reading the cloud's index…";
+    if (phase == "read new data")         return "Reading the points to add…";
+    if (phase == "clone target")          return "Preparing a working copy of the cloud…";
+    if (phase == "insert into the tree")  return "Inserting the points into the octree…";
+    if (phase == "write changed nodes")   return "Writing the changed nodes…";
+    if (phase == "convert attributes")    return "Converting the cloud to multi-source…";
     return phase.isEmpty() ? QString() : phase.left(1).toUpper() + phase.mid(1) + "…";
 }
 
@@ -433,6 +440,13 @@ const Band kMemoryChain[] = {
     {"finalize", 4, false},            {"source list", 1, false},
 };
 
+const Band kAppendChain[] = {
+    {"open target", 1, false},         {"probe sources", 1, false},
+    {"read new data", 40, true},       {"clone target", 2, false},
+    {"insert into the tree", 15, false}, {"write changed nodes", 20, true},
+    {"convert attributes", 15, true},  {"finalize", 3, false},
+};
+
 }  // namespace
 
 void ImportProgress::onPhase(const QString& raw)
@@ -444,6 +458,7 @@ void ImportProgress::onPhase(const QString& raw)
     if (raw.startsWith("read source ")) return;
     if (raw == "read" || raw == "bbox" || raw == "output setup" || raw == "octree build")
         inMemory_ = true;
+    if (raw == "open target") append_ = true;
     band_  = raw;
     done_  = 0;
     total_ = 0;
@@ -464,8 +479,9 @@ void ImportProgress::update(FlowProgressDialog& dlg)
     {
         QMutexLocker l(&m_);
         label = label_;
-        const Band* chain = inMemory_ ? kMemoryChain : kStreamingChain;
-        const int   n     = inMemory_ ? int(std::size(kMemoryChain)) : int(std::size(kStreamingChain));
+        const Band* chain = append_ ? kAppendChain : inMemory_ ? kMemoryChain : kStreamingChain;
+        const int   n     = append_   ? int(std::size(kAppendChain))
+                          : inMemory_ ? int(std::size(kMemoryChain)) : int(std::size(kStreamingChain));
         int idx = -1;
         for (int i = 0; i < n; ++i)
             if (band_ == QLatin1String(chain[i].name)) { idx = i; break; }

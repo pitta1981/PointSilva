@@ -15,7 +15,7 @@
 use crate::ctx::{Ctx, Result};
 use crate::format::*;
 use crate::rng::{draw_sorted_sample, node_sample_rng};
-use crate::writer::{tree_node_bound, OocWriter, WriteSummary};
+use crate::writer::{tree_node_bound, NodeSink, OocWriter, WriteSummary};
 use rayon::prelude::*;
 use std::path::Path;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -58,7 +58,7 @@ impl<'a> BuildProgress<'a> {
 }
 
 pub struct TreeBuilder<'w> {
-    pub w: &'w OocWriter,
+    pub w: &'w dyn NodeSink,
     pub params: BuildParams,
     pub stride: usize,
     pub progress: Option<&'w BuildProgress<'w>>,
@@ -150,11 +150,7 @@ impl<'w> TreeBuilder<'w> {
     ) -> Result<()> {
         let count = src.xyz.len();
         let stride = self.stride;
-        self.w.update_node(idx, |nd| {
-            nd.bmin = bmin;
-            nd.bmax = bmax;
-            nd.level = level;
-        })?;
+        self.w.set_node_box(idx, bmin, bmax, level)?;
 
         if self.is_leaf(count, level) {
             self.w.write_node_payload(idx, src.xyz, src.attr)?;
@@ -342,11 +338,11 @@ pub fn build(
         return Err("OocCloud::build: empty point set".into());
     }
     validate_build_params(params).map_err(|e| format!("Invalid build parameters: {e}"))?;
-    if pts.stride != src.attr_record_stride() {
+    if pts.stride != src.build_record_stride() {
         return Err(format!(
             "Point set stride {} does not match source info stride {}",
             pts.stride,
-            src.attr_record_stride()
+            src.build_record_stride()
         ));
     }
     if !pts.is_consistent() {
@@ -375,13 +371,13 @@ pub fn build(
     let tb = TreeBuilder {
         w: &w,
         params: *params,
-        stride: src.attr_record_stride() as usize,
+        stride: src.build_record_stride() as usize,
         progress: Some(&progress),
     };
     tb.build_node(pts, bmin, bmax, 0, root)?;
 
     ctx.phase("finalize");
     let s = w.finalize()?;
-    ctx.info(&format!("  Nodes: {}  Written: {} MB", s.nodes, s.file_bytes / (1024 * 1024)));
+    ctx.info(&format!("  Nodes: {}  Written: {} MB, {} bytes unused (alignment)", s.nodes, s.file_bytes / (1024 * 1024), s.unused_bytes));
     Ok(s)
 }

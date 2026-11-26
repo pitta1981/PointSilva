@@ -350,7 +350,7 @@ pub fn build_streaming(
         return Err("The source's bounding box is not finite; cannot plan a streaming build".into());
     }
 
-    let attr_stride = src.attr_record_stride();
+    let attr_stride = src.build_record_stride();
     let stride = attr_stride as usize;
     let mut decode: Option<DecodeFn<'_>> = if attr_stride != 0 { input.decoder } else { None };
     let mut rec_len = 16 + stride;
@@ -794,9 +794,10 @@ pub fn build_streaming(
     ctx.phase("finalize");
     let summary = w.finalize()?;
     ctx.info(&format!(
-        "buildStreaming done: nodes= {} written= {} MB",
+        "buildStreaming done: nodes= {} written= {} MB, {} bytes unused (alignment)",
         summary.nodes,
-        summary.file_bytes / (1024 * 1024)
+        summary.file_bytes / (1024 * 1024),
+        summary.unused_bytes
     ));
     drop(tmp);
     Ok(summary)

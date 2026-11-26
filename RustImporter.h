@@ -80,7 +80,7 @@ bool importFile(const QString& src, const QString& dst,
                 const PhaseFn& phase = {});
 
 // ── Merging several sources into one file ────────────────────────────────────
-//   Several .las / .e57 files → one multi-source .ooc (OocAttrSchema::Multi):
+//   LAS / E57 files, or OOC files, → one multi-source .ooc (OocAttrSchema::Multi):
 //   one octree over all points in a common frame, each point keeping its
 //   source id (Point3f::pad and the front of its attribute record), each
 //   source keeping its own header/scan metadata so it can be exported back on
@@ -93,7 +93,8 @@ struct MergeProbe {
     int64_t                    estimatedPoints = 0;
 };
 
-// Probes every file (for the import dialog). False with a message naming the
+// Probes every file (for the import dialog). OOC files cannot be mixed with
+// LAS/E57 inputs. False with a message naming the
 // file that could not be read.
 // The files are probed concurrently (an E57's XML and images make each probe
 // slow); `onFile`, when given, is called from the workers after each one.
@@ -107,5 +108,40 @@ bool mergeFiles(const QStringList& srcs, const QString& dst,
                 Mode mode, const ProgressFn& progress,
                 BuildMetrics* metrics, Result* result, QString* error,
                 const PhaseFn& phase = {});
+
+// ── Adding registered data to an existing file ───────────────────────────────
+//   .las / .e57 / .ooc files whose points are already in the target's
+//   coordinate system → inserted into the existing .ooc's octree, rewriting
+//   only the nodes that change (rust/ooc_import/src/append.rs). The file
+//   becomes (or stays) multi-source, one new source per added file. The
+//   result replaces `target` atomically, or goes to `output` when that is not
+//   empty. Sidecars: .ooc1mask carried over point by point, .ooc1stats and
+//   .dens deleted (recomputed on demand), .ooc1sources kept (ids unchanged).
+//
+//   The caller must not have a PointMask save in flight for `target`, and
+//   must reopen the cloud afterwards: node indices and payloads change.
+
+struct AppendResult {
+    uint64_t pointsAdded    = 0;
+    uint64_t pointsTotal    = 0;
+    uint64_t nodesTotal     = 0;
+    uint64_t nodesRewritten = 0;
+    uint64_t nodesAdded     = 0;
+    uint64_t fileBytes      = 0;
+    uint64_t deadBytes      = 0;   // unreferenced bytes left in small gaps
+    uint64_t obsoleteBytes  = 0;   // obsolete bytes removed by the compaction
+    uint32_t sourcesTotal   = 0;
+    bool     maskCarried    = false;
+};
+
+// Formats appendFiles() takes: .las, .e57 and .ooc.
+bool appendHandles(const QString& path);
+
+// transform16: nullptr, or a row-major 4×4 RIGID transformation (world →
+// world) applied to the added data first — data aligned to the cloud rather
+// than registered beforehand (see rust/ooc_import/src/rigid.rs).
+bool appendFiles(const QString& target, const QStringList& srcs, const QString& output,
+                 const ProgressFn& progress, AppendResult* result, QString* error,
+                 const PhaseFn& phase = {}, const double* transform16 = nullptr);
 
 } // namespace RustImporter

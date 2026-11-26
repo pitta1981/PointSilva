@@ -333,11 +333,6 @@ AttrDecoder makeAttrDecoder(const OocCloud& cloud, AttrField f)
     return d;
 }
 
-double decodeAttrScalar(const OocCloud& cloud, const uint8_t* rec, AttrField f)
-{
-    return makeAttrDecoder(cloud, f)(rec);
-}
-
 void discreteFieldColor(AttrField f, int64_t value, uint8_t& r, uint8_t& g, uint8_t& b)
 {
     if (f == AttrField::Classification) { classificationColor(value, r, g, b); return; }

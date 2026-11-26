@@ -62,6 +62,8 @@ set(SOURCES
     DensityMap.cpp
     CloudReader.cpp
     CloudWriter.cpp
+    SourceExport.cpp
+    SourceExportDialog.cpp
     E57Metadata.cpp
     AttrColoring.cpp
     SourceState.cpp
@@ -69,6 +71,8 @@ set(SOURCES
     ViewGizmo.cpp
     InteractorStyle.cpp
     LodManager.cpp
+    Registration.cpp
+    AlignDialog.cpp
     LassoSelector.cpp
     LassoOverlay.cpp
     PlaneSelector.cpp

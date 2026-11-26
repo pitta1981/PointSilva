@@ -60,13 +60,13 @@ IFS=',' read -r -a SIZES <<< "$SIZES_CSV"
 
 # ── Trova l'eseguibile ───────────────────────────────────────────────────────
 VIEWER=""
-for d in build-copc build build_apple; do
+for d in build-rust build; do
     [[ -x "$ROOT/$d/OocViewer" ]] && { VIEWER="$ROOT/$d/OocViewer"; break; }
 done
 if [[ -z "$VIEWER" ]]; then
     echo "OocViewer non trovato. Compila prima, es.:" >&2
-    echo "  cmake -S '$ROOT' -B '$ROOT/build-copc' -DCMAKE_BUILD_TYPE=Release" >&2
-    echo "  cmake --build '$ROOT/build-copc' -j8" >&2
+    echo "  cmake -S '$ROOT' -B '$ROOT/build-rust' -DCMAKE_BUILD_TYPE=Release" >&2
+    echo "  cmake --build '$ROOT/build-rust' -j8" >&2
     exit 1
 fi
 command -v pdal >/dev/null || { echo "pdal non trovato (brew install pdal)" >&2; exit 1; }

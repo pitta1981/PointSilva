@@ -82,6 +82,37 @@ int32_t ooc_rs_import(const OocRsImportParams* params, OocRsImportResult* result
 int32_t ooc_rs_merge(const char* const* src_paths, int32_t src_count,
                      const OocRsImportParams* base, OocRsImportResult* result);
 
+typedef struct OocRsAppendResult {
+    uint64_t points_added;
+    uint64_t points_total;
+    uint64_t nodes_total;
+    uint64_t nodes_rewritten;   /* nodes of the original tree whose points changed */
+    uint64_t nodes_added;
+    uint64_t file_bytes;
+    uint64_t dead_bytes;        /* unreferenced bytes left: gaps nothing fits in */
+    uint64_t obsolete_bytes;    /* obsolete bytes (old payloads of rewritten nodes) removed */
+    uint32_t sources_total;
+    int32_t  mask_carried;      /* the .ooc1mask sidecar was carried over */
+    char     error[1024];
+} OocRsAppendResult;
+
+/* Adds src_count already-registered LAS / E57 / OOC1 files to the existing
+ * .ooc at target, inserting their points into its octree (only the nodes
+ * that change are rewritten; the file becomes multi-source). The old
+ * payloads of rewritten nodes are compacted away before the commit. The result
+ * replaces target atomically — or, when base->dst_path is non-NULL and
+ * non-empty, is written there and target is left untouched. The .ooc1mask
+ * sidecar is carried over point by point; .ooc1stats and .dens are deleted.
+ * Of base only threads, memory figures and callbacks are used. Returns 1 on
+ * success, 0 with result->error set (and nothing changed).
+ * transform16: NULL, or 16 doubles — a row-major 4x4 RIGID transformation
+ * (world -> world) applied to the added data first: data aligned to the
+ * cloud rather than registered. The archived LAS records / E57 poses follow
+ * it, and the added sources take the cloud's CRS. */
+int32_t ooc_rs_append(const char* target, const char* const* src_paths, int32_t src_count,
+                      const OocRsImportParams* base, const double* transform16,
+                      OocRsAppendResult* result);
+
 #ifdef __cplusplus
 }
 #endif

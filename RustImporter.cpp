@@ -251,6 +251,52 @@ bool probeMerge(const QStringList& paths, bool storeSourceIndex,
                                 .arg(paths.size()).arg(kOocMaxSources);
         return false;
     }
+    const bool oocMerge = QFileInfo(paths.first()).suffix().compare("ooc", Qt::CaseInsensitive) == 0;
+    if (oocMerge) {
+        uint32_t longest = 0;
+        size_t sourceCount = 0;
+        for (const QString& path : paths) {
+            if (QFileInfo(path).suffix().compare("ooc", Qt::CaseInsensitive) != 0) {
+                if (error) *error = "OOC files cannot be mixed with LAS/E57 files in a merge";
+                return false;
+            }
+            OocCloud cloud;
+            if (!cloud.load(path)) {
+                if (error) *error = QString("Cannot open OOC file: %1").arg(path);
+                return false;
+            }
+            if (cloud.attrSchema() == OocAttrSchema::Multi) {
+                sourceCount += cloud.sources().size();
+                for (const auto& source : cloud.sources())
+                    longest = std::max(longest, source.attrStride);
+            } else {
+                ++sourceCount;
+                const uint32_t indexBytes = cloud.hasAttributes() && cloud.hasSourceIndex() ? 8u : 0u;
+                if (cloud.attrStride() < indexBytes) {
+                    if (error) *error = QString("Invalid attribute stride: %1").arg(path);
+                    return false;
+                }
+                longest = std::max(longest, cloud.attrStride() - indexBytes);
+            }
+            out.combined.storeSourceIndex |= cloud.hasSourceIndex();
+            if (cloud.totalPoints() > static_cast<uint64_t>(INT64_MAX - out.estimatedPoints)) {
+                if (error) *error = "Too many points to merge";
+                return false;
+            }
+            out.estimatedPoints += static_cast<int64_t>(cloud.totalPoints());
+            if (onFile) onFile(static_cast<int>(out.sources.size()) + 1, paths.size());
+            out.sources.emplace_back();
+        }
+        if (sourceCount > kOocMaxSources) {
+            if (error) *error = QString("Too many sources: %1 (maximum %2)")
+                                    .arg(sourceCount).arg(kOocMaxSources);
+            return false;
+        }
+        out.combined.format = OocSourceFormat::Multi;
+        out.combined.schema = OocAttrSchema::Multi;
+        out.combined.attrStride = kOocMultiRecordHeader + ((longest + 7u) & ~7u);
+        return true;
+    }
     for (const QString& path : paths) {
         if (!handles(path)) {
             if (error) *error = QString("%1: only .las and .e57 files can be merged")
@@ -334,6 +380,61 @@ bool mergeFiles(const QStringList& srcs, const QString& dst,
 #else
     (void)srcs; (void)dst; (void)params; (void)storeSourceIndex; (void)mode;
     (void)progress; (void)metrics; (void)result; (void)phase;
+    if (error) *error = "The Rust importer is not compiled into this build";
+    return false;
+#endif
+}
+
+bool appendHandles(const QString& path)
+{
+    return handles(path) || QFileInfo(path).suffix().toLower() == "ooc";
+}
+
+bool appendFiles(const QString& target, const QStringList& srcs, const QString& output,
+                 const ProgressFn& progress, AppendResult* result, QString* error,
+                 const PhaseFn& phase, const double* transform16)
+{
+#ifdef HAVE_RUST_IMPORTER
+    std::vector<QByteArray>  utf8;
+    std::vector<const char*> ptrs;
+    utf8.reserve(static_cast<size_t>(srcs.size()));
+    for (const QString& s : srcs) utf8.push_back(s.toUtf8());
+    for (const QByteArray& b : utf8) ptrs.push_back(b.constData());
+    const QByteArray targetUtf8 = target.toUtf8();
+    const QByteArray outUtf8    = output.toUtf8();
+
+    CallbackState st;
+    st.progress = &progress;
+    st.phaseFn  = &phase;
+
+    OocRsImportParams p{};
+    p.src_path = nullptr;
+    p.dst_path = output.isEmpty() ? nullptr : outUtf8.constData();
+    fillParams(p, OocBuildParams{}, false, Mode::Auto, st);
+
+    qInfo().noquote() << QString("Adding %1 file(s) to %2 with the Rust importer (%3)")
+                             .arg(srcs.size()).arg(QFileInfo(target).fileName(), version());
+    OocRsAppendResult r{};
+    if (ooc_rs_append(targetUtf8.constData(), ptrs.data(), static_cast<int32_t>(ptrs.size()),
+                      &p, transform16, &r) == 0) {
+        if (error) *error = QString::fromUtf8(r.error);
+        return false;
+    }
+    if (result) {
+        result->pointsAdded    = r.points_added;
+        result->pointsTotal    = r.points_total;
+        result->nodesTotal     = r.nodes_total;
+        result->nodesRewritten = r.nodes_rewritten;
+        result->nodesAdded     = r.nodes_added;
+        result->fileBytes      = r.file_bytes;
+        result->deadBytes      = r.dead_bytes;
+        result->obsoleteBytes  = r.obsolete_bytes;
+        result->sourcesTotal   = r.sources_total;
+        result->maskCarried    = r.mask_carried != 0;
+    }
+    return true;
+#else
+    (void)target; (void)srcs; (void)output; (void)progress; (void)result; (void)phase; (void)transform16;
     if (error) *error = "The Rust importer is not compiled into this build";
     return false;
 #endif

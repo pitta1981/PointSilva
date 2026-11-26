@@ -27,7 +27,7 @@ done
 [[ ${#FILES[@]} -gt 0 ]] || { echo "uso: $0 [--trials N] <file> [<file2> ...]" >&2; exit 2; }
 
 VIEWER=""
-for d in build-copc build build_apple; do
+for d in build-rust build; do
     [[ -x "$ROOT/$d/OocViewer" ]] && { VIEWER="$ROOT/$d/OocViewer"; break; }
 done
 [[ -n "$VIEWER" ]] || { echo "OocViewer non trovato" >&2; exit 1; }

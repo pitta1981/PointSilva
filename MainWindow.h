@@ -58,6 +58,8 @@ class vtkGenericOpenGLRenderWindow;
 // path, or empty when cancelled or failed (the user has been told why).
 // Usable before any window exists (startup dialog in main.cpp).
 QString mergeCloudsWithDialogs(QWidget* parent, const QStringList& files);
+QString chooseImportDestination(QWidget* parent, const QString& source);
+bool checkNewCloudSidecars(QWidget* parent, const QString& destination);
 
 class MainWindow : public QMainWindow
 {
@@ -85,8 +87,11 @@ private slots:
     void clearHighlight();
     void onOpenFile();
     void onMergeFiles();           // several LAS/E57 → one multi-source .ooc (Rust importer)
+    void onAppendData();           // add registered LAS/E57/OOC data to the open .ooc
+    void onImportAlign();          // import unregistered data, align it (pairs + G-ICP), add it
     void onShowStorageMetrics();   // backend efficiency panel (OOC1 vs COPC)
     void onExportCloud();          // write the cloud back out as LAS/LAZ/E57
+    void onExportSources();        // chosen sources to LAS/LAZ/E57, aligned or original coordinates
     void onDensityToggled(bool on);
     void onOctreeBoxesToggled(bool on);   // octree AABB overlay
     void onColorByTriggered(QAction* act);   // "View → Color by" menu selection
@@ -153,6 +158,7 @@ private:
     static void mergeSelection(SelectionResult& base, const SelectionResult& add);
     static void subtractSelection(SelectionResult& base, const SelectionResult& sub);
     void saveMask();   // write sidecar and force LodManager rebuild
+    bool prepareMergeMasks(const QStringList& files);
 
     // Load a new .ooc cloud, reinitialise all subsystems, reset camera.
     // Calling this while the previous cloud is open is safe.

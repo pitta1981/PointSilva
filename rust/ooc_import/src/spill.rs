@@ -350,7 +350,7 @@ pub fn load_spill(path: &Path, attr_stride: usize, decode: Option<DecodeFn<'_>>)
         return Ok(out); // a piece nothing was routed to
     }
     let len = retry_io(|| std::fs::metadata(path)).map_err(io_err)?.len() as usize;
-    if rec_len == 0 || len % rec_len != 0 {
+    if rec_len == 0 || !len.is_multiple_of(rec_len) {
         return Err(format!("Temporary file {} has a partial record", path.display()));
     }
     let n = len / rec_len;

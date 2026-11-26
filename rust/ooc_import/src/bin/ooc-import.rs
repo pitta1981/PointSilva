@@ -7,8 +7,20 @@
 //!
 //!   ooc-import --merge SRC1 SRC2 [...] DST.ooc [same options]
 //!     merges several LAS/E57 files into one multi-source .ooc
+//!
+//!   ooc-import --append TARGET.ooc SRC1 [SRC2 ...] [--output OUT.ooc] [--threads N]
+//!     adds already-registered LAS/E57/OOC data to an existing .ooc, in place
+//!     (or into OUT.ooc, leaving TARGET untouched); obsolete data is removed
+//!     [--transform "m00 m01 … m33" | --transform-file M.txt]
+//!     moves the added data by a rigid transformation (row-major 4×4, world
+//!     → world) first: data aligned to the cloud rather than registered
+//!     [--memory MB] memory to plan for (default: the machine's); data that
+//!     does not fit is inserted out of core
+//!
+//!   ooc-import --compact FILE.ooc
+//!     removes the data no node refers to any more, in place
 use ooc_import::format::BuildParams;
-use ooc_import::{run_import, run_merge, Ctx, ImportRequest, MergeRequest, Mode};
+use ooc_import::{run_append, run_compact, run_import, run_merge, AppendRequest, Ctx, ImportRequest, MergeRequest, Mode};
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -20,6 +32,11 @@ fn main() {
     let mut order = false;
     let mut threads = 0usize;
     let mut merge = false;
+    let mut append = false;
+    let mut compact = false;
+    let mut output: Option<PathBuf> = None;
+    let mut transform: Option<String> = None;
+    let mut memory_mb: i64 = 0;
     let mut i = 0;
     let num = |v: Option<&String>| -> u32 { v.and_then(|s| s.parse().ok()).unwrap_or_else(|| { eprintln!("bad number"); std::process::exit(2) }) };
     while i < args.len() {
@@ -28,13 +45,61 @@ fn main() {
             "--in-memory" => mode = Mode::InMemory,
             "--preserve-order" => order = true,
             "--merge" => merge = true,
+            "--append" => append = true,
+            "--compact" => compact = true,
+            "--output" => { i += 1; output = args.get(i).map(PathBuf::from); }
+            "--transform" => { i += 1; transform = args.get(i).cloned(); }
+            "--transform-file" => {
+                i += 1;
+                transform = args.get(i).map(|p| std::fs::read_to_string(p).unwrap_or_else(|e| { eprintln!("{p}: {e}"); std::process::exit(2) }));
+            }
             "--internal-max" => { i += 1; params.internal_max = num(args.get(i)); }
             "--leaf-max" => { i += 1; params.leaf_max = num(args.get(i)); }
             "--max-level" => { i += 1; params.max_level = num(args.get(i)); }
             "--threads" => { i += 1; threads = num(args.get(i)) as usize; }
+            "--memory" => { i += 1; memory_mb = num(args.get(i)) as i64; }
             a => pos.push(a.to_string()),
         }
         i += 1;
+    }
+    if compact {
+        if pos.len() != 1 {
+            eprintln!("usage: ooc-import --compact FILE.ooc");
+            std::process::exit(2);
+        }
+        let ctx = Ctx::default().with_phase(Box::new(|p| eprintln!("[phase] {p}")));
+        let t0 = Instant::now();
+        match run_compact(&PathBuf::from(&pos[0]), &ctx) {
+            Ok(s) => println!("compacted: {} → {} bytes ({} moved, {} unused) in {:.1} ms",
+                s.bytes_before, s.bytes_after, s.moved, s.gap_bytes, t0.elapsed().as_secs_f64() * 1000.0),
+            Err(e) => { eprintln!("compact: {e}"); std::process::exit(1); }
+        }
+        return;
+    }
+    if append {
+        if pos.len() < 2 {
+            eprintln!("usage: ooc-import --append TARGET.ooc SRC1 [SRC2 ...] [--output OUT.ooc]");
+            std::process::exit(2);
+        }
+        let mut ctx = Ctx::default()
+            .with_phase(Box::new(|p| eprintln!("[phase] {p}")))
+            .with_log(Box::new(|_, m| eprintln!("{m}")));
+        if threads > 0 { ctx.threads = threads; }
+        if memory_mb > 0 { ctx.available_memory = memory_mb << 20; }
+        let transform = transform.map(|t| match ooc_import::rigid::Rigid::parse(&t) {
+            Ok(r) => r.to_matrix(),
+            Err(e) => { eprintln!("append: {e}"); std::process::exit(2) }
+        });
+        let req = AppendRequest { target: PathBuf::from(&pos[0]), srcs: pos[1..].iter().map(PathBuf::from).collect(), output, transform };
+        let t0 = Instant::now();
+        match run_append(&req, &ctx) {
+            Ok(s) => println!("appended {} points: {} points, {} nodes ({} rewritten, {} added), {} sources, {} bytes ({} obsolete removed, {} moved, {} unused){} in {:.1} ms",
+                s.points_added, s.points_total, s.nodes_total, s.nodes_rewritten, s.nodes_added, s.sources_total, s.file_bytes,
+                s.obsolete_removed, s.moved_bytes, s.dead_bytes,
+                if s.mask_carried { ", mask carried" } else { "" }, t0.elapsed().as_secs_f64() * 1000.0),
+            Err(e) => { eprintln!("append: {e}"); std::process::exit(1); }
+        }
+        return;
     }
     if merge {
         if pos.len() < 2 {

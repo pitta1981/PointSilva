@@ -101,6 +101,9 @@ public:
     //   filter is only consulted when some source is actually off).
     void setSourceVisibility(const SourceMask::Bits& visible);
     void setSourcePalette(const std::array<std::array<uint8_t, 3>, 256>& palette);
+    // Source mode on ANY cloud (a single-source one has every pad at 0, so
+    // palette[0] tints the whole cloud): the alignment overlay uses it.
+    void setSourcePaletteAlways(bool on) { paletteAlways_ = on; lastSignature_.clear(); }
 
     // Set the point-flag overlay.  Pass nullptr to disable masking.
     // Call maskChanged() after any PointMask modification to force a rebuild.
@@ -159,6 +162,18 @@ public:
     // Shared red→orange→yellow→green ramp (t in [0,1]); used by the overlay and
     // by the status bar so both speak the same colour language.
     static void ratioColor(float ratio, unsigned char rgb[3]);
+
+    // ── Placement (alignment views) ──────────────────────────────────────────
+    //   A rigid transform from this cloud's local frame to the scene's (row-
+    //   major 4×4), for drawing a second cloud where an alignment puts it. The
+    //   LOD keeps working in the cloud's own frame: the camera is taken into
+    //   it, not the points out of it. nullptr = identity (the default).
+    void setModelMatrix(const double* rowMajor16);
+
+    // Extra bounds (scene frame) the camera clipping range must also cover:
+    // with several clouds in one renderer every manager sets the clipping
+    // range, and each must leave room for all of them. Empty box = none.
+    void setSceneBounds(const double b[6]);
 
     // Point data for a resolved node (nullptr if not yet loaded).
     // Used by MainWindow to build the lasso-selection highlight.
@@ -301,6 +316,14 @@ private:
     ICloudSource*    cloud_;
     vtkRenderer* renderer_;
 
+    // See setModelMatrix(): scene = R·local + t.
+    bool   hasModel_ = false;
+    double modelR_[3][3] = { {1, 0, 0}, {0, 1, 0}, {0, 0, 1} };
+    double modelT_[3]    = { 0, 0, 0 };
+    double model16_[16]  = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+    double sceneBounds_[6] = { 1, -1, 1, -1, 1, -1 };
+    void   cloudSceneBounds(double out[6]) const;   // the cloud's AABB in the scene frame
+
     float      targetSpacingPx_ = 2.0f;   // see setTargetSpacingPx()
     bool       interacting_ = false;
     int64_t    stillBudget_    = suggestStillBudget();
@@ -313,6 +336,7 @@ private:
     // ── Per-source state ─────────────────────────────────────────────────────
     SourceMask::Bits srcVisible_{ ~0ull, ~0ull, ~0ull, ~0ull };
     bool             srcFiltering_ = false;     // some source is off
+    bool             paletteAlways_ = false;    // see setSourcePaletteAlways()
     std::array<std::array<uint8_t, 3>, 256> srcPalette_{};
 
     // A node's points are grouped by source (the importer writes them run by

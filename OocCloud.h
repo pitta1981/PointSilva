@@ -138,20 +138,6 @@ struct PointSet {
         if (stride) attr.insert(attr.end(), src.attrAt(i), src.attrAt(i) + stride);
     }
 
-    // dst ← src, within this set. Used by the in-place compaction passes, where
-    // dst ≤ src always holds, so the copy never clobbers an unread element.
-    void moveWithin(size_t dst, size_t src) {
-        xyz[dst] = xyz[src];
-        if (stride && dst != src)
-            std::memcpy(attrAt(dst), attrAt(src), stride);
-    }
-
-    // this[dstIdx] ← other[srcIdx]. Used by the counting-sort scatter.
-    void copyFrom(size_t dstIdx, const PointSet& other, size_t srcIdx) {
-        xyz[dstIdx] = other.xyz[srcIdx];
-        if (stride) std::memcpy(attrAt(dstIdx), other.attrAt(srcIdx), stride);
-    }
-
     // A detached copy of [begin, begin+count) — the child slice cut out of a
     // counting-sorted parent buffer.
     PointSet slice(size_t begin, size_t count) const {

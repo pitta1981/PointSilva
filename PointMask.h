@@ -78,7 +78,7 @@ public:
     // made while a write is in flight are coalesced: only the latest state is
     // written next.
     void saveAsync(const QString& path);
-    void waitForSave();                 // returns once nothing is left to write
+    bool waitForSave();                 // returns whether the last async save succeeded
 
     bool isReady() const { return !ptCount_.empty(); }
 
@@ -158,6 +158,7 @@ private:
     std::condition_variable saveCv_;
     std::thread             saver_;
     bool                    saving_ = false;        // saver_ is running
+    bool                    lastSaveOk_ = true;
     bool                    havePending_ = false;
     Snapshot                pending_;               // latest state not yet written
     QString                 pendingPath_;

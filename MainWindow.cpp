@@ -1,4 +1,8 @@
 #include "MainWindow.h"
+#include "AlignDialog.h"
+#include "SourceExport.h"
+#include "SourceExportDialog.h"
+#include <QStorageInfo>
 #include "LodManager.h"
 #include "CloudBenchmark.h"
 #include "PlaneSelector.h"
@@ -106,7 +110,7 @@ namespace {
 //   of silently clamping, so the user learns the constraint rather than having
 //   their choice quietly overridden.
 bool askOocBuildParams(QWidget* parent, OocBuildParams& params,
-                       OocSourceInfo& src, int64_t estimatedPoints)
+                       OocSourceInfo& src, int64_t estimatedPoints, bool existingOoc = false)
 {
     QDialog dlg(parent);
     dlg.setWindowTitle("Import options");
@@ -166,7 +170,11 @@ bool askOocBuildParams(QWidget* parent, OocBuildParams& params,
     //   still actionable.
     auto* fidelity = new QLabel(&dlg);
     fidelity->setWordWrap(true);
-    if (src.hasAttributes()) {
+    if (existingOoc) {
+        fidelity->setText("Existing source records and any stored original point indices "
+                          "will be retained. Original order cannot be recovered where "
+                          "an input did not store it.");
+    } else if (src.hasAttributes()) {
         QString what;
         switch (src.schema) {
             case OocAttrSchema::RawLas:
@@ -204,7 +212,8 @@ bool askOocBuildParams(QWidget* parent, OocBuildParams& params,
     // ── Source order ─────────────────────────────────────────────────────────
     auto* orderBox = new QCheckBox("Preserve original point order", &dlg);
     orderBox->setChecked(src.storeSourceIndex);
-    orderBox->setEnabled(src.hasAttributes());
+    orderBox->setEnabled(src.hasAttributes() && !existingOoc);
+    if (existingOoc) orderBox->setText("Preserve existing source indices");
     orderBox->setToolTip(
         "Stores each point's index in the source file (8 bytes per point).\n\n"
         "On   → an export reproduces the original record order exactly, so the "
@@ -217,7 +226,7 @@ bool askOocBuildParams(QWidget* parent, OocBuildParams& params,
     auto* orderCost = new QLabel(&dlg);
     orderCost->setStyleSheet("color: gray;");
     auto updateCost = [&, orderCost, orderBox] {
-        if (estimatedPoints <= 0 || !src.hasAttributes()) { orderCost->clear(); return; }
+        if (existingOoc || estimatedPoints <= 0 || !src.hasAttributes()) { orderCost->clear(); return; }
         const double gb = static_cast<double>(estimatedPoints) * 8.0 / (1024.0*1024.0*1024.0);
         orderCost->setText(orderBox->isChecked()
             ? QString("   adds ≈ %1 GB to this file").arg(gb, 0, 'f', 2)
@@ -2795,10 +2804,24 @@ void MainWindow::setupMenuBar()
     auto* mergeAct = fileMenu->addAction("Import && &merge clouds…",
                                           QKeySequence("Ctrl+Shift+O"),
                                           this, &MainWindow::onMergeFiles);
-    mergeAct->setToolTip("Combine several .las / .e57 files into one .ooc to view "
+    mergeAct->setToolTip("Combine several .las / .e57 or .ooc files into one .ooc to view "
                          "them together; every point remembers which file it came "
                          "from (Color by → Source file, per-source export)");
     mergeAct->setEnabled(RustImporter::compiledIn());
+
+    auto* appendAct = fileMenu->addAction("&Add registered data to this cloud…",
+                                           this, &MainWindow::onAppendData);
+    appendAct->setToolTip("Insert .las / .e57 / .ooc files that are already in this "
+                          "cloud's coordinate system into its octree, rewriting only "
+                          "the parts that change; each file becomes a source");
+    appendAct->setEnabled(RustImporter::compiledIn());
+
+    auto* alignAct = fileMenu->addAction("Import and a&lign data to this cloud…",
+                                          this, &MainWindow::onImportAlign);
+    alignAct->setToolTip("Add .las / .e57 / .ooc data that is NOT yet registered to this "
+                         "cloud: align it with homologous points and G-ICP (rigid "
+                         "transformation), then insert it");
+    alignAct->setEnabled(RustImporter::compiledIn());
 
     fileMenu->addSeparator();
 
@@ -2807,6 +2830,14 @@ void MainWindow::setupMenuBar()
                                           this, &MainWindow::onExportCloud);
     exportAct->setToolTip("Write this cloud back out as LAS/LAZ or E57, "
                           "with every attribute and header it carries");
+
+    auto* exportSrcAct = fileMenu->addAction("Export &sources…",
+                                             QKeySequence("Ctrl+Shift+E"),
+                                             this, &MainWindow::onExportSources);
+    exportSrcAct->setToolTip("Write chosen sources of this cloud — the files imported, merged, added "
+                             "or aligned into it — to LAS, LAZ or E57, one file each or all in one, "
+                             "in the cloud's coordinates or in the ones they had before alignment, "
+                             "with their registration matrices");
 
     fileMenu->addSeparator();
 
@@ -3219,6 +3250,29 @@ void MainWindow::onExportCloud()
             .arg(mb, 0, 'f', 1));
 }
 
+// ── onExportSources ──────────────────────────────────────────────────────────
+//   The sources a cloud is made of, to LAS / LAZ / E57: chosen in
+//   SourceExportDialog, written by SourceExport (native formats through
+//   CloudWriter, conversions and combined files by its own writers).
+void MainWindow::onExportSources()
+{
+    auto* ooc = cloud_ ? dynamic_cast<OocCloud*>(cloud_.get()) : nullptr;
+    if (!ooc) {
+        QMessageBox::information(this, "Export sources", "Open an .ooc cloud first.");
+        return;
+    }
+    bool any = false;
+    for (int id : SourceExport::sourceIds(*ooc)) any |= SourceExport::exportable(*ooc, id);
+    if (!any) {
+        QMessageBox::warning(this, "Export sources",
+            "No source of this cloud stores per-point records (it was imported geometry-only); "
+            "re-import the original files to export them.");
+        return;
+    }
+    QString status;
+    if (SourceExportDialog::execAndRun(*ooc, this, &status, pointMask_.get()) && !status.isEmpty()) updateStatus(status);
+}
+
 // ── onShowStorageMetrics ─────────────────────────────────────────────────────
 //   Two views of what this file's storage format costs.
 //
@@ -3346,12 +3400,12 @@ void MainWindow::onOpenFile()
         ";;Potree 1.x (cloud.js)"
     ;
 
-    // Several files may be selected: .las/.e57 files picked together are
-    // merged into one multi-source .ooc instead of being opened one by one.
+    // Several files are merged into one multi-source .ooc.
     const QStringList picked = QFileDialog::getOpenFileNames(
-        this, "Open point cloud (select several .las/.e57 to merge them)", {}, filter);
+        this, "Open point cloud (select several .las/.e57 or .ooc files to merge)", {}, filter);
     if (picked.isEmpty()) return;
     if (picked.size() > 1) {
+        if (!prepareMergeMasks(picked)) return;
         const QString merged = mergeCloudsWithDialogs(this, picked);
         if (!merged.isEmpty()) openCloud(merged);
         return;
@@ -3368,8 +3422,8 @@ void MainWindow::onOpenFile()
         oocPath = chosen;
     } else if (CloudReader::canRead(chosen) || RustImporter::handles(chosen)) {
         // Convert raw file to .ooc with a progress dialog
-        QString dest = QFileInfo(chosen).path() + "/" +
-                       QFileInfo(chosen).completeBaseName() + ".ooc";
+        QString dest = chooseImportDestination(this, chosen);
+        if (dest.isEmpty()) return;
 
         if (QFileInfo::exists(dest)) {
             auto btn = QMessageBox::question(this, "Re-import?",
@@ -3379,6 +3433,7 @@ void MainWindow::onOpenFile()
         }
 
         if (oocPath.isEmpty()) {
+            if (!checkNewCloudSidecars(this, dest)) return;
             // ── Octree shape: chosen here, recorded in the file ──────────────
             //   These are properties of the file being built, not of this
             //   binary, so they are asked once at import and then serialized.
@@ -3536,6 +3591,49 @@ void MainWindow::onOpenFile()
     openCloud(oocPath);
 }
 
+QString chooseImportDestination(QWidget* parent, const QString& source)
+{
+    const QFileInfo info(source);
+    const QString dir = QFileDialog::getExistingDirectory(
+        parent, "Select destination directory", info.absolutePath());
+    if (dir.isEmpty()) return {};
+    const QString dest = QDir(dir).filePath(info.completeBaseName() + ".ooc");
+    if (QFileInfo::exists(dest) && info.canonicalFilePath() == QFileInfo(dest).canonicalFilePath()) {
+        QMessageBox::warning(parent, "Destination", "The output cannot be the source file.");
+        return {};
+    }
+    return dest;
+}
+
+bool MainWindow::prepareMergeMasks(const QStringList& files)
+{
+    if (!pointMask_) return true;
+    const QString current = QFileInfo(cloudPath_).canonicalFilePath();
+    for (const QString& file : files) {
+        if (!current.isEmpty() && QFileInfo(file).canonicalFilePath() == current) {
+            if (!pointMask_->waitForSave()) {
+                QMessageBox::critical(this, "Merge error", "Cannot save the current cloud's mask.");
+                return false;
+            }
+            break;
+        }
+    }
+    return true;
+}
+
+bool checkNewCloudSidecars(QWidget* parent, const QString& destination)
+{
+    for (const char* suffix : {".ooc1mask", ".ooc1sources", ".ooc1stats", ".dens"}) {
+        if (QFileInfo::exists(destination + suffix)) {
+            QMessageBox::warning(parent, "Destination",
+                "The destination has existing sidecar files. Choose another directory "
+                "to avoid applying old metadata to the new cloud.");
+            return false;
+        }
+    }
+    return true;
+}
+
 // ── onMergeFiles ──────────────────────────────────────────────────────────────
 //   Several .las / .e57 files → one multi-source .ooc, so they can be viewed
 //   together while every point keeps track of the file it came from (Color
@@ -3547,28 +3645,46 @@ QString mergeCloudsWithDialogs(QWidget* parent, const QStringList& chosen)
         QMessageBox::warning(parent, "Merge", "This build has no Rust importer.");
         return {};
     }
+    const bool oocMerge = QFileInfo(chosen.first()).suffix().compare("ooc", Qt::CaseInsensitive) == 0;
     for (const QString& c : chosen) {
-        if (!RustImporter::handles(c)) {
+        const bool isOoc = QFileInfo(c).suffix().compare("ooc", Qt::CaseInsensitive) == 0;
+        if ((oocMerge && !isOoc) || (!oocMerge && !RustImporter::handles(c))) {
             QMessageBox::warning(parent, "Merge",
-                QString("Only .las and .e57 files can be merged; %1 is not one.\n\n"
-                        "Select several .las/.e57 files to merge them, or a single "
-                        "file of any supported kind to open it.")
+                QString("Select either .ooc files only or .las/.e57 files only; %1 does not match.")
                     .arg(QFileInfo(c).fileName()));
             return {};
         }
     }
 
     const QFileInfo first(chosen.first());
-    QString dest = QFileDialog::getSaveFileName(
-        parent, QString("Save the merge of %1 files as").arg(chosen.size()),
-        first.path() + "/" + first.completeBaseName() + "_merged.ooc",
-        "OOC octree (*.ooc)");
-    if (dest.isEmpty()) return {};
-    if (QFileInfo(dest).suffix().toLower() != "ooc") dest += ".ooc";
+    const QString dir = QFileDialog::getExistingDirectory(
+        parent, "Select destination directory for the merge", first.absolutePath());
+    if (dir.isEmpty()) return {};
+    const QString dest = QDir(dir).filePath(first.completeBaseName() + "_merged.ooc");
     for (const QString& c : chosen) {
-        if (QFileInfo(c).absoluteFilePath() == QFileInfo(dest).absoluteFilePath()) {
+        if (QFileInfo(c).canonicalFilePath() == QFileInfo(dest).canonicalFilePath()
+            && QFileInfo(dest).exists()) {
             QMessageBox::warning(parent, "Merge", "The output cannot be one of the sources.");
             return {};
+        }
+    }
+    if (QFileInfo::exists(dest) &&
+        QMessageBox::question(parent, "Replace existing file?",
+            QString("%1 already exists. Replace it?").arg(dest),
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes)
+        return {};
+    if (!checkNewCloudSidecars(parent, dest)) return {};
+
+    if (oocMerge) {
+        for (const QString& c : chosen) {
+            if (QFileInfo::exists(c + ".ooc1sources")) {
+                if (QMessageBox::warning(parent, "Merge",
+                    "Source visibility, colours and locks from source-state sidecars "
+                    "will not be copied. Continue?",
+                    QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes)
+                    return {};
+                break;
+            }
         }
     }
 
@@ -3591,10 +3707,10 @@ QString mergeCloudsWithDialogs(QWidget* parent, const QStringList& chosen)
 
     OocBuildParams params;
     OocSourceInfo combined = mp.combined;
-    if (!askOocBuildParams(parent, params, combined, mp.estimatedPoints)) return {};
+    if (!askOocBuildParams(parent, params, combined, mp.estimatedPoints, oocMerge)) return {};
 
     const uint32_t bytesPerPoint =
-        static_cast<uint32_t>(sizeof(Point3f)) + combined.attrRecordStride();
+        static_cast<uint32_t>(sizeof(Point3f)) + combined.attrRecordStride() + (oocMerge ? 8u : 0u);
     BboxInfo total;
     total.valid           = true;
     total.estimatedPoints = mp.estimatedPoints;
@@ -3643,7 +3759,7 @@ void MainWindow::onMergeFiles()
     }
     const QStringList chosen = QFileDialog::getOpenFileNames(
         this, "Select the point clouds to merge (⌘-click or Shift-click for several)", {},
-        "LAS / E57 (*.las *.e57);;LAS (*.las);;E57 (*.e57)");
+        "Point clouds (*.las *.e57 *.ooc);;OOC (*.ooc);;LAS (*.las);;E57 (*.e57)");
     if (chosen.isEmpty()) return;
     if (chosen.size() == 1) {
         auto btn = QMessageBox::question(this, "Merge",
@@ -3651,8 +3767,326 @@ void MainWindow::onMergeFiles()
             "(File → Open imports a single file normally.)");
         if (btn != QMessageBox::Yes) return;
     }
+    if (!prepareMergeMasks(chosen)) return;
     const QString dest = mergeCloudsWithDialogs(this, chosen);
     if (!dest.isEmpty()) openCloud(dest);
+}
+
+// ── onAppendData ──────────────────────────────────────────────────────────────
+//   Adds point clouds that are already registered — in the open cloud's
+//   coordinate system — to the open .ooc: the points go into the existing
+//   octree and only the nodes that change are rewritten (Rust importer,
+//   rust/ooc_import/src/append.rs). The cloud is reopened afterwards: node
+//   indices and payloads change, and the importer has carried the hidden
+//   points and labels (.ooc1mask) over to the new layout.
+void MainWindow::onAppendData()
+{
+    if (!RustImporter::compiledIn()) {
+        QMessageBox::warning(this, "Add data", "This build has no Rust importer.");
+        return;
+    }
+    auto* ooc = cloud_ ? dynamic_cast<OocCloud*>(cloud_.get()) : nullptr;
+    if (!ooc || QFileInfo(cloudPath_).suffix().toLower() != "ooc") {
+        QMessageBox::information(this, "Add data",
+            "Open an .ooc cloud first: the data is added to the cloud that is open.");
+        return;
+    }
+    const QStringList chosen = QFileDialog::getOpenFileNames(
+        this, QString("Files to add to %1 (already registered)").arg(QFileInfo(cloudPath_).fileName()),
+        QFileInfo(cloudPath_).path(),
+        "Point clouds (*.las *.e57 *.ooc);;LAS (*.las);;E57 (*.e57);;OOC octree (*.ooc)");
+    if (chosen.isEmpty()) return;
+    for (const QString& c : chosen) {
+        if (!RustImporter::appendHandles(c)) {
+            QMessageBox::warning(this, "Add data",
+                QString("%1: only .las, .e57 and .ooc files can be added.").arg(QFileInfo(c).fileName()));
+            return;
+        }
+        if (QFileInfo(c).absoluteFilePath() == QFileInfo(cloudPath_).absoluteFilePath()) {
+            QMessageBox::warning(this, "Add data", "A cloud cannot be added to itself.");
+            return;
+        }
+    }
+
+    QMessageBox ask(QMessageBox::Question, "Add data",
+        QString("Add %1 file(s) to %2?\n\n"
+                "The points are inserted as they are, without registration or "
+                "reprojection: they must already be in this cloud's coordinate system.")
+            .arg(chosen.size()).arg(QFileInfo(cloudPath_).fileName()),
+        QMessageBox::Cancel, this);
+    QPushButton* inPlace = ask.addButton("Update this cloud", QMessageBox::AcceptRole);
+    QPushButton* saveAs  = ask.addButton("Save as a new file…", QMessageBox::ActionRole);
+    ask.setDefaultButton(inPlace);
+    ask.exec();
+    QString output;   // empty = update in place
+    if (ask.clickedButton() == saveAs) {
+        const QFileInfo cur(cloudPath_);
+        output = QFileDialog::getSaveFileName(this, "Save the extended cloud as",
+            cur.path() + "/" + cur.completeBaseName() + "_extended.ooc", "OOC octree (*.ooc)");
+        if (output.isEmpty()) return;
+        if (QFileInfo(output).suffix().toLower() != "ooc") output += ".ooc";
+        if (QFileInfo(output).absoluteFilePath() == cur.absoluteFilePath()) output.clear();
+    } else if (ask.clickedButton() != inPlace) {
+        return;
+    }
+
+    // The importer rewrites the mask sidecar for the new layout: nothing may
+    // still be writing the old one.
+    if (pointMask_) pointMask_->waitForSave();
+
+    const QString target = cloudPath_;
+    FlowProgressDialog dlg(QString("Adding %1 file(s)").arg(chosen.size()), this);
+    dlg.setLabelText("Reading the cloud's index…");
+    dlg.setValue(-1);
+    dlg.setWindowModality(Qt::WindowModal);
+    dlg.show();
+    QApplication::processEvents();
+
+    ImportProgress            progress;
+    std::atomic<bool>         cancel{false};
+    QString                   err;
+    RustImporter::AppendResult res;
+    bool ok = false;
+    QFuture<void> fut = QtConcurrent::run([&] {
+        ok = RustImporter::appendFiles(target, chosen, output,
+            [&](int64_t d, int64_t t) {
+                progress.onProgress(d, t);
+                return !cancel.load();
+            }, &res, &err,
+            [&](const QString& p) { progress.onPhase(p); });
+    });
+    while (fut.isRunning()) {
+        QApplication::processEvents(QEventLoop::AllEvents, 30);
+        if (dlg.wasCanceled()) cancel.store(true);
+        progress.update(dlg);
+    }
+    fut.waitForFinished();
+    if (dlg.wasCanceled() && !ok) return;     // nothing was changed
+    if (!ok) {
+        QMessageBox::critical(this, "Add data", err.isEmpty() ? "Unknown error" : err);
+        return;
+    }
+    dlg.setValue(100);
+    dlg.close();
+
+    openCloud(output.isEmpty() ? target : output);
+    updateStatus(QString("  ＋ %1 points added → %2 points, %3 sources (%4 of the existing nodes rewritten)")
+                     .arg(res.pointsAdded).arg(res.pointsTotal).arg(res.sourcesTotal)
+                     .arg(res.nodesRewritten));
+}
+
+// ── onImportAlign ─────────────────────────────────────────────────────────────
+//   Unregistered data: imported to a temporary .ooc next to the cloud (so it
+//   can be viewed with the same LOD machinery, however large), aligned in
+//   AlignDialog (pairs of homologous points, then G-ICP), and inserted with
+//   the resulting rigid transformation — the archived LAS records / E57 poses
+//   follow it, so an export gives the aligned data. Several LAS/E57 files are
+//   merged first and aligned as one rigid block (they must be registered to
+//   each other).
+void MainWindow::onImportAlign()
+{
+    const QString title = "Import and align";
+    if (!RustImporter::compiledIn()) {
+        QMessageBox::warning(this, title, "This build has no Rust importer.");
+        return;
+    }
+    auto* ooc = cloud_ ? dynamic_cast<OocCloud*>(cloud_.get()) : nullptr;
+    if (!ooc || QFileInfo(cloudPath_).suffix().toLower() != "ooc") {
+        QMessageBox::information(this, title,
+            "Open an .ooc cloud first: the data is aligned to the cloud that is open and added to it.");
+        return;
+    }
+    const QStringList chosen = QFileDialog::getOpenFileNames(
+        this, QString("Data to align to %1").arg(QFileInfo(cloudPath_).fileName()),
+        QFileInfo(cloudPath_).path(),
+        "Point clouds (*.las *.e57 *.ooc);;LAS (*.las);;E57 (*.e57);;OOC octree (*.ooc)");
+    if (chosen.isEmpty()) return;
+    bool anyOoc = false;
+    for (const QString& c : chosen) {
+        if (!RustImporter::appendHandles(c)) {
+            QMessageBox::warning(this, title,
+                QString("%1: only .las, .e57 and .ooc files can be aligned.").arg(QFileInfo(c).fileName()));
+            return;
+        }
+        if (QFileInfo(c).absoluteFilePath() == QFileInfo(cloudPath_).absoluteFilePath()) {
+            QMessageBox::warning(this, title, "A cloud cannot be aligned to itself.");
+            return;
+        }
+        anyOoc |= QFileInfo(c).suffix().toLower() == "ooc";
+    }
+    if (anyOoc && chosen.size() > 1) {
+        QMessageBox::warning(this, title, "Choose one .ooc file, or one or more .las / .e57 files.");
+        return;
+    }
+
+    // ── The data as an .ooc (temporary unless it already is one) ─────────────
+    const QFileInfo cur(cloudPath_);
+    QString movPath = chosen.first();
+    QString tempPath;
+    struct TempGuard {
+        QString path;
+        ~TempGuard() {
+            if (path.isEmpty()) return;
+            QFile::remove(path);
+            for (const char* s : { ".ooc1mask", ".ooc1stats", ".dens", ".ooc1sources" }) QFile::remove(path + s);
+        }
+    } guard;
+    if (!anyOoc) {
+        tempPath = cur.path() + "/." + cur.completeBaseName() + QString(".align-%1.ooc").arg(QCoreApplication::applicationPid());
+        guard.path = tempPath;
+        FlowProgressDialog dlg(chosen.size() == 1 ? QString("Reading %1").arg(QFileInfo(chosen.first()).fileName())
+                                                  : QString("Reading %1 files").arg(chosen.size()), this);
+        dlg.setLabelText("Reading the data to align…");
+        dlg.setValue(-1);
+        dlg.setWindowModality(Qt::WindowModal);
+        dlg.show();
+        QApplication::processEvents();
+        ImportProgress progress;
+        std::atomic<bool> cancel{false};
+        QString err;
+        bool ok = false;
+        const bool keepIndex = ooc->hasSourceIndex();
+        QFuture<void> fut = QtConcurrent::run([&] {
+            auto prog = [&](int64_t d, int64_t t) { progress.onProgress(d, t); return !cancel.load(); };
+            auto phase = [&](const QString& p) { progress.onPhase(p); };
+            ok = chosen.size() == 1
+                ? RustImporter::importFile(chosen.first(), tempPath, OocBuildParams{}, keepIndex,
+                                           RustImporter::Mode::Auto, prog, nullptr, nullptr, &err, phase)
+                : RustImporter::mergeFiles(chosen, tempPath, OocBuildParams{}, keepIndex,
+                                           RustImporter::Mode::Auto, prog, nullptr, nullptr, &err, phase);
+        });
+        while (fut.isRunning()) {
+            QApplication::processEvents(QEventLoop::AllEvents, 30);
+            if (dlg.wasCanceled()) cancel.store(true);
+            progress.update(dlg);
+        }
+        fut.waitForFinished();
+        if (dlg.wasCanceled() && !ok) return;
+        if (!ok) {
+            QMessageBox::critical(this, title, err.isEmpty() ? "Unknown error" : err);
+            return;
+        }
+        dlg.close();
+        movPath = tempPath;
+    }
+
+    // ── Disk space, before any work is asked of the user ─────────────────────
+    //   Data that does not fit in memory is inserted out of core, through
+    //   temporary files next to the cloud of up to about twice its size; the
+    //   cloud then grows by about its size. Updating in place clones the cloud
+    //   first, which costs nothing on a copy-on-write file system (APFS, Btrfs,
+    //   XFS) and a full copy elsewhere.
+    {
+        const QStorageInfo vol(cur.absolutePath());
+        const QString fs = QString::fromUtf8(vol.fileSystemType()).toLower();
+        const bool cow = fs.contains("apfs") || fs.contains("btrfs") || fs.contains("xfs");
+        const qint64 data = QFileInfo(movPath).size();
+        const qint64 need = 3 * data + (cow ? 0 : cur.size());
+        const qint64 free = vol.bytesAvailable();
+        if (vol.isValid() && free >= 0 && free < need) {
+            const auto gb = [](qint64 b) { return QString::number(double(b) / (1 << 30), 'f', 1); };
+            QMessageBox box(QMessageBox::Warning, title,
+                QString("There may not be enough free disk space to add this data: about %1 GB are needed "
+                        "(temporary files and the larger cloud), %2 GB are free on %3.\n\n"
+                        "Free some space first, or align now and save the matrix to apply it later.")
+                    .arg(gb(need), gb(free), vol.displayName()),
+                QMessageBox::Cancel, this);
+            QPushButton* go = box.addButton("Align anyway", QMessageBox::AcceptRole);
+            box.setDefaultButton(QMessageBox::Cancel);
+            box.exec();
+            if (box.clickedButton() != go) return;
+        }
+    }
+
+    // ── Align ────────────────────────────────────────────────────────────────
+    Rigid3d T;
+    QString how;
+    {
+        QString openErr;
+        std::unique_ptr<ICloudSource> mov = openCloudSource(movPath, &openErr);
+        auto* movOoc = mov ? dynamic_cast<OocCloud*>(mov.get()) : nullptr;
+        if (!movOoc) {
+            QMessageBox::critical(this, title, QString("Cannot open the data to align: %1").arg(openErr));
+            return;
+        }
+        double movOrigin[3];
+        std::copy_n(movOoc->origin(), 3, movOrigin);
+        const QString movName = chosen.size() == 1 ? QFileInfo(chosen.first()).fileName()
+                                                   : QString("%1 files").arg(chosen.size());
+        AlignDialog dlg(cloud_.get(), ooc->origin(), cur.fileName(), std::move(mov), movOrigin, movName, this);
+        if (dlg.exec() != QDialog::Accepted) return;
+        T = dlg.transform();
+        how = dlg.summary();
+    }   // the dialog and its view of the data are gone before the file is read again
+
+    // ── Insert with the transformation ───────────────────────────────────────
+    QMessageBox ask(QMessageBox::Question, title,
+        QString("Add the aligned data to %1?").arg(cur.fileName()), QMessageBox::Cancel, this);
+    QPushButton* inPlace = ask.addButton("Update this cloud", QMessageBox::AcceptRole);
+    QPushButton* saveAs  = ask.addButton("Save as a new file…", QMessageBox::ActionRole);
+    ask.setDefaultButton(inPlace);
+    ask.exec();
+    QString output;
+    if (ask.clickedButton() == saveAs) {
+        output = QFileDialog::getSaveFileName(this, "Save the extended cloud as",
+            cur.path() + "/" + cur.completeBaseName() + "_extended.ooc", "OOC octree (*.ooc)");
+        if (output.isEmpty()) return;
+        if (QFileInfo(output).suffix().toLower() != "ooc") output += ".ooc";
+        if (QFileInfo(output).absoluteFilePath() == cur.absoluteFilePath()) output.clear();
+    } else if (ask.clickedButton() != inPlace) {
+        return;
+    }
+    if (pointMask_) pointMask_->waitForSave();
+
+    const QString target = cloudPath_;
+    FlowProgressDialog dlg("Adding the aligned data", this);
+    dlg.setLabelText("Reading the cloud's index…");
+    dlg.setValue(-1);
+    dlg.setWindowModality(Qt::WindowModal);
+    dlg.show();
+    QApplication::processEvents();
+    ImportProgress progress;
+    std::atomic<bool> cancel{false};
+    QString err;
+    RustImporter::AppendResult res;
+    bool ok = false;
+    const std::array<double, 16> m = T.toMatrix();
+    QFuture<void> fut = QtConcurrent::run([&] {
+        ok = RustImporter::appendFiles(target, { movPath }, output,
+            [&](int64_t d, int64_t t) { progress.onProgress(d, t); return !cancel.load(); }, &res, &err,
+            [&](const QString& p) { progress.onPhase(p); }, m.data());
+    });
+    while (fut.isRunning()) {
+        QApplication::processEvents(QEventLoop::AllEvents, 30);
+        if (dlg.wasCanceled()) cancel.store(true);
+        progress.update(dlg);
+    }
+    fut.waitForFinished();
+    if (!ok) {
+        // The alignment is the user's work: it must survive a failed insert.
+        dlg.close();
+        QMessageBox box(QMessageBox::Critical, title,
+            QString("%1\n\nThe cloud is unchanged. Save the alignment to apply it again later "
+                    "(Load matrix… in the alignment window).")
+                .arg(dlg.wasCanceled() ? QString("Cancelled.") : err.isEmpty() ? QString("Unknown error") : err),
+            QMessageBox::Close, this);
+        QPushButton* save = box.addButton("Save the alignment…", QMessageBox::AcceptRole);
+        box.setDefaultButton(save);
+        box.exec();
+        if (box.clickedButton() == save) {
+            const QString f = QFileDialog::getSaveFileName(this, "Save alignment matrix",
+                cur.path() + "/" + QFileInfo(chosen.first()).completeBaseName() + "_alignment.txt", "Text (*.txt)");
+            QFile out(f);
+            if (!f.isEmpty() && (!out.open(QIODevice::WriteOnly | QIODevice::Truncate) || out.write(rigidToText(T).c_str()) < 0))
+                QMessageBox::warning(this, title, QString("Cannot write %1").arg(f));
+        }
+        return;
+    }
+    dlg.setValue(100);
+    dlg.close();
+    openCloud(output.isEmpty() ? target : output);
+    updateStatus(QString("  ＋ %1 aligned points added (%2) → %3 points, %4 sources")
+                     .arg(res.pointsAdded).arg(how).arg(res.pointsTotal).arg(res.sourcesTotal));
 }
 
 // ── fitCamera ─────────────────────────────────────────────────────────────────

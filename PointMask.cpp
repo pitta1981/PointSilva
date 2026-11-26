@@ -255,18 +255,24 @@ void PointMask::saverLoop()
             pending_     = Snapshot{};
             havePending_ = false;
         }
-        if (!writeSnapshot(path, s))
+        const bool ok = writeSnapshot(path, s);
+        {
+            std::lock_guard<std::mutex> lk(saveMx_);
+            lastSaveOk_ = ok;
+        }
+        if (!ok)
             qWarning() << "PointMask: could not write" << path;
         // `s` — and with it the saver's references to the flag arrays — is
         // released here, before the next iteration takes the lock.
     }
 }
 
-void PointMask::waitForSave()
+bool PointMask::waitForSave()
 {
     std::unique_lock<std::mutex> lk(saveMx_);
     saveCv_.wait(lk, [this] { return !saving_; });
     if (saver_.joinable()) saver_.join();
+    return lastSaveOk_;
 }
 
 bool PointMask::load(const QString& path)
@@ -274,6 +280,7 @@ bool PointMask::load(const QString& path)
     // Whatever happens below, never keep a half-read mask: a partial load
     // would silently show some of the saved classification and not the rest.
     waitForSave();
+    lastSaveOk_ = true;
     reset();
 
     QFile f(path);

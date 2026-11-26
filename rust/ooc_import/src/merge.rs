@@ -102,7 +102,7 @@ fn own_record_bytes(info: &SourceInfo) -> u32 {
     }
 }
 
-fn format_name(f: SourceFormat) -> &'static str {
+pub(crate) fn format_name(f: SourceFormat) -> &'static str {
     match f {
         SourceFormat::Las => "LAS",
         SourceFormat::Laz => "LAZ",
@@ -112,7 +112,7 @@ fn format_name(f: SourceFormat) -> &'static str {
     }
 }
 
-fn schema_name(s: AttrSchema) -> &'static str {
+pub(crate) fn schema_name(s: AttrSchema) -> &'static str {
     match s {
         AttrSchema::None => "none",
         AttrSchema::RawLas => "rawLas",
@@ -123,7 +123,7 @@ fn schema_name(s: AttrSchema) -> &'static str {
 
 /// Size of one float32 step at the largest local coordinate, i.e. the
 /// resolution the merged render payload can still represent.
-fn float_resolution(extent: [f64; 3]) -> f64 {
+pub(crate) fn float_resolution(extent: [f64; 3]) -> f64 {
     let half = extent.iter().fold(0f64, |m, &e| m.max(e * 0.5));
     if half <= 0.0 {
         return 0.0;
@@ -350,7 +350,16 @@ pub fn run_merge(req: &MergeRequest, ctx: &Ctx) -> Result<ImportSummary> {
         .build()
         .map_err(|e| format!("Cannot start the worker pool: {e}"))?;
 
-    pool.install(|| merge_in_pool(req, ctx))
+    pool.install(|| {
+        let is_ooc = |p: &PathBuf| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("ooc"));
+        if req.srcs.iter().all(is_ooc) {
+            crate::append::rebuild_ooc_merge(req, ctx)
+        } else if req.srcs.iter().any(is_ooc) {
+            Err("OOC files cannot be mixed with LAS/E57 files in a merge".into())
+        } else {
+            merge_in_pool(req, ctx)
+        }
+    })
 }
 
 fn merge_in_pool(req: &MergeRequest, ctx: &Ctx) -> Result<ImportSummary> {

@@ -150,7 +150,25 @@ public:
     using Superclass::GetBounds;
     double* GetBounds() override {
         if (!haveKnown_) return Superclass::GetBounds();
-        std::copy_n(known_, 6, this->Bounds);
+        vtkMatrix4x4* m = this->GetUserMatrix();
+        if (!m) {
+            std::copy_n(known_, 6, this->Bounds);
+            return this->Bounds;
+        }
+        // Placed by a matrix (alignment views): the box of the moved corners.
+        for (int c = 0; c < 3; ++c) {
+            this->Bounds[2 * c]     =  std::numeric_limits<double>::max();
+            this->Bounds[2 * c + 1] = -std::numeric_limits<double>::max();
+        }
+        for (int k = 0; k < 8; ++k) {
+            const double p[4] = { known_[(k & 1) ? 1 : 0], known_[(k & 2) ? 3 : 2], known_[(k & 4) ? 5 : 4], 1.0 };
+            double q[4];
+            m->MultiplyPoint(p, q);
+            for (int c = 0; c < 3; ++c) {
+                this->Bounds[2 * c]     = std::min(this->Bounds[2 * c],     q[c]);
+                this->Bounds[2 * c + 1] = std::max(this->Bounds[2 * c + 1], q[c]);
+            }
+        }
         return this->Bounds;
     }
 
@@ -409,6 +427,38 @@ void LodManager::updateScene()
         vi.projValid = true;
     }
 
+    // A placed cloud (setModelMatrix): everything below works in the cloud's
+    // own frame, so the camera goes there. scene = R·local + t, hence
+    //   camera   local = Rᵀ(scene − t)
+    //   plane    n·x + d = 0  →  (Rᵀn)·x_local + (n·t + d) = 0
+    //   proj     world→NDC ∘ local→world
+    if (hasModel_) {
+        const double* c = vi.camPos;
+        double d[3] = { c[0] - modelT_[0], c[1] - modelT_[1], c[2] - modelT_[2] };
+        double lc[3];
+        for (int i = 0; i < 3; ++i)
+            lc[i] = modelR_[0][i] * d[0] + modelR_[1][i] * d[1] + modelR_[2][i] * d[2];
+        std::copy_n(lc, 3, vi.camPos);
+        for (int p = 0; p < 6; ++p) {
+            double* pl = vi.frustum + 4 * p;
+            double n[3];
+            for (int i = 0; i < 3; ++i)
+                n[i] = modelR_[0][i] * pl[0] + modelR_[1][i] * pl[1] + modelR_[2][i] * pl[2];
+            pl[3] += pl[0] * modelT_[0] + pl[1] * modelT_[1] + pl[2] * modelT_[2];
+            std::copy_n(n, 3, pl);
+        }
+        if (vi.projValid) {
+            double out[16];
+            for (int i = 0; i < 4; ++i)
+                for (int j = 0; j < 4; ++j) {
+                    double acc = 0.0;
+                    for (int k = 0; k < 4; ++k) acc += vi.proj[4 * i + k] * model16_[4 * k + j];
+                    out[4 * i + j] = acc;
+                }
+            std::copy_n(out, 16, vi.proj);
+        }
+    }
+
     // ── Parametri di qualità/budget, diversi se si sta trascinando la camera ─
     // spacing: spaziatura obiettivo dei punti a schermo, in pixel. È il
     // parametro che dà un significato ASSOLUTO alla domanda "quanti punti
@@ -652,10 +702,14 @@ void LodManager::updateClippingRange()
     // quella dell'actor corrente, altrimenti il volume di vista si restringe
     // progressivamente ad ogni frame (feedback loop) e la nuvola sparirebbe
     // a pezzi mano a mano che ci si allontana.
-    const float* gb0 = cloud_->globalBmin();
-    const float* gb1 = cloud_->globalBmax();
-    renderer_->ResetCameraClippingRange(
-        gb0[0], gb1[0], gb0[1], gb1[1], gb0[2], gb1[2]);
+    double gb[6];
+    cloudSceneBounds(gb);
+    if (sceneBounds_[0] <= sceneBounds_[1])
+        for (int c = 0; c < 3; ++c) {
+            gb[2 * c]     = std::min(gb[2 * c],     sceneBounds_[2 * c]);
+            gb[2 * c + 1] = std::max(gb[2 * c + 1], sceneBounds_[2 * c + 1]);
+        }
+    renderer_->ResetCameraClippingRange(gb);
 
     // Il near plane appena calcolato è una frazione FISSA dell'estensione
     // dell'INTERA nuvola (via la tolleranza del renderer), non della
@@ -676,6 +730,56 @@ void LodManager::updateClippingRange()
     double* range = cam->GetClippingRange();
     if (nearWanted < range[0])
         cam->SetClippingRange(nearWanted, range[1]);
+}
+
+void LodManager::cloudSceneBounds(double out[6]) const
+{
+    const float* b0 = cloud_->globalBmin();
+    const float* b1 = cloud_->globalBmax();
+    if (!hasModel_) {
+        for (int c = 0; c < 3; ++c) { out[2 * c] = b0[c]; out[2 * c + 1] = b1[c]; }
+        return;
+    }
+    for (int c = 0; c < 3; ++c) {
+        out[2 * c]     =  std::numeric_limits<double>::max();
+        out[2 * c + 1] = -std::numeric_limits<double>::max();
+    }
+    for (int k = 0; k < 8; ++k) {
+        const double p[3] = { (k & 1) ? b1[0] : b0[0], (k & 2) ? b1[1] : b0[1], (k & 4) ? b1[2] : b0[2] };
+        for (int i = 0; i < 3; ++i) {
+            const double q = modelR_[i][0] * p[0] + modelR_[i][1] * p[1] + modelR_[i][2] * p[2] + modelT_[i];
+            out[2 * i]     = std::min(out[2 * i],     q);
+            out[2 * i + 1] = std::max(out[2 * i + 1], q);
+        }
+    }
+}
+
+void LodManager::setModelMatrix(const double* m)
+{
+    static const double kId[16] = { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 };
+    if (!m) m = kId;
+    std::copy_n(m, 16, model16_);
+    for (int i = 0; i < 3; ++i) {
+        for (int j = 0; j < 3; ++j) modelR_[i][j] = m[4 * i + j];
+        modelT_[i] = m[4 * i + 3];
+    }
+    hasModel_ = !std::equal(m, m + 16, kId);
+    auto apply = [&](vtkActor* a) {
+        if (!a) return;
+        if (!hasModel_) { a->SetUserMatrix(nullptr); return; }
+        vtkNew<vtkMatrix4x4> mm;
+        for (int i = 0; i < 4; ++i)
+            for (int j = 0; j < 4; ++j) mm->SetElement(i, j, m[4 * i + j]);
+        a->SetUserMatrix(mm);
+    };
+    apply(actor_);
+    apply(boxActor_);
+    lastSignature_.clear();   // the view of this cloud changed: re-evaluate
+}
+
+void LodManager::setSceneBounds(const double b[6])
+{
+    std::copy_n(b, 6, sceneBounds_);
 }
 
 // ── Coverage-driven octree cut ───────────────────────────────────────────────
@@ -1403,8 +1507,8 @@ size_t LodManager::rebuildCloud(const std::vector<NodeTake>& takes)
     // etichetta (label) > overlay > modalità corrente.
     const bool densMode = (colorMode_ == ColorMode::Density && densityMap_);
     const bool elevMode = (colorMode_ == ColorMode::Elevation);
-    const bool srcMode  = (colorMode_ == ColorMode::Source && attrCloud_
-                           && attrCloud_->isMultiSource());
+    const bool srcMode  = (colorMode_ == ColorMode::Source
+                           && (paletteAlways_ || (attrCloud_ && attrCloud_->isMultiSource())));
     const auto& srcPal  = srcPalette_;
 
     // Attribute mode: split by whether the field gets a fixed categorical
@@ -2044,6 +2148,7 @@ void LodManager::rebuildBoxes(const std::vector<NodeTake>& rendered,
         boxActor_->GetProperty()->SetLineWidth(1.0f);
         boxActor_->GetProperty()->LightingOff();
         boxActor_->PickableOff();   // non deve interferire con lasso/picking
+        if (vtkMatrix4x4* um = actor_->GetUserMatrix()) boxActor_->SetUserMatrix(um);
     }
     boxMapper_->SetInputData(poly);
 

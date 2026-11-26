@@ -7,6 +7,12 @@
 #include "MainWindow.h"
 #include "FlowProgressDialog.h"
 #include "RustImporter.h"
+#include "Registration.h"
+#include "PointMask.h"
+#include "SourceExport.h"
+#include "SourceExportDialog.h"
+#include <QThread>
+#include "AlignDialog.h"
 #ifdef __APPLE__
 #include "MacApp.h"
 #endif
@@ -20,6 +26,9 @@
 #include <QMessageBox>
 #include <QtConcurrent/QtConcurrent>
 #include <QFuture>
+#include <QFile>
+#include <QRegularExpression>
+#include <array>
 #include <random>
 #include <cmath>
 #include <chrono>
@@ -74,10 +83,8 @@ static void generateDemo(const QString& oocPath, int nPoints = 2'000'000)
 QString importWithProgress(const QString& srcPath, QWidget* parent,
                            bool preserveSourceOrder)
 {
-    // Il file .ooc di destinazione viene messo nella stessa cartella del
-    // sorgente, con lo stesso nome ma estensione .ooc (es. scan.las -> scan.ooc).
-    QString oocPath = QFileInfo(srcPath).path() + "/" +
-                      QFileInfo(srcPath).completeBaseName() + ".ooc";
+    QString oocPath = chooseImportDestination(parent, srcPath);
+    if (oocPath.isEmpty()) return {};
 
     if (QFileInfo::exists(oocPath)) {
         // Se un .ooc con lo stesso nome esiste già, chiedi all'utente se
@@ -88,6 +95,7 @@ QString importWithProgress(const QString& srcPath, QWidget* parent,
                 .arg(QFileInfo(oocPath).fileName()));
         if (btn == QMessageBox::Yes) return oocPath;
     }
+    if (!checkNewCloudSidecars(parent, oocPath)) return {};
 
     // Tempo e picco di RSS di ogni fase dell'import, stampati a stdout alla
     // fine (stesso report di `--import`). Creato dopo la domanda "Re-import?"
@@ -482,12 +490,252 @@ static int runMergeMode(const QStringList& srcs, const QString& dest,
     return 0;
 }
 
+// 16 numbers (row-major 4×4) from a string or a file's text; false if not a
+// rigid transformation.
+static bool parseRigid(const QString& text, Rigid3d& out)
+{
+    return rigidFromText(text.toStdString(), out);
+}
+
+static QString matrixText(const Rigid3d& T)
+{
+    return QString::fromStdString(rigidToText(T));
+}
+
+// ── runRegisterMode ───────────────────────────────────────────────────────────
+//
+//   OocViewer --register <reference.ooc> <moving.ooc> [--pairs pairs.txt]
+//                        [--init "m00 … m33" | --init-file M.txt] [--max-dist D]
+//                        [--samples N] [--no-fine] [--out M.txt]
+//
+//   The alignment of the GUI (File → Import and align…), headless: coarse
+//   from homologous point pairs (one pair per line, "rx ry rz  mx my mz" in
+//   world coordinates: reference point, then the same point in the moving
+//   cloud), then G-ICP. Prints the moving → reference transformation, the
+//   one `--append … --transform` takes.
+static int runRegisterMode(const QString& refPath, const QString& movPath, const QString& pairsPath,
+                           const Rigid3d* init, double maxDist, size_t samples, bool fine,
+                           const QString& outPath)
+{
+    QTextStream out(stdout), err(stderr);
+    QString e1, e2;
+    auto ref = openCloudSource(refPath, &e1);
+    auto mov = openCloudSource(movPath, &e2);
+    auto* refO = dynamic_cast<OocCloud*>(ref.get());
+    auto* movO = dynamic_cast<OocCloud*>(mov.get());
+    if (!refO || !movO) {
+        err << "register: both clouds must be .ooc files " << e1 << " " << e2 << "\n";
+        return 1;
+    }
+    Rigid3d T = init ? *init : Rigid3d{};
+    double coarseRms = 0;
+    if (!pairsPath.isEmpty()) {
+        QFile f(pairsPath);
+        if (!f.open(QIODevice::ReadOnly | QIODevice::Text)) {
+            err << "register: cannot read " << pairsPath << "\n";
+            return 1;
+        }
+        std::vector<Vec3d> src, dst;
+        for (const QString& line : QString::fromUtf8(f.readAll()).split('\n')) {
+            const QString l = line.section('#', 0, 0).trimmed();
+            if (l.isEmpty()) continue;
+            const QStringList t = l.split(QRegularExpression("[\\s,;]+"), Qt::SkipEmptyParts);
+            if (t.size() != 6) { err << "register: bad pair line: " << line << "\n"; return 1; }
+            dst.push_back({ t[0].toDouble(), t[1].toDouble(), t[2].toDouble() });
+            src.push_back({ t[3].toDouble(), t[4].toDouble(), t[5].toDouble() });
+        }
+        std::vector<double> resid;
+        if (!fitRigid(src, dst, T, &resid, &coarseRms)) {
+            err << "register: need at least 3 non-collinear pairs\n";
+            return 1;
+        }
+        out << QString("coarse: %1 pairs, RMS %2 m (rotation %3°, translation %4 m)\n")
+                   .arg(src.size()).arg(coarseRms, 0, 'f', 4).arg(T.angleDeg(), 0, 'f', 4)
+                   .arg(T.translationNorm(), 0, 'f', 3);
+        for (size_t i = 0; i < resid.size(); ++i)
+            out << QString("  pair %1: %2 m\n").arg(i + 1).arg(resid[i], 0, 'f', 4);
+    }
+    if (fine) {
+        FineAlignParams fp;
+        fp.maxCorrDist = maxDist;
+        fp.coarseRms = coarseRms;
+        if (samples > 0) { fp.refSamples = samples * 2; fp.movSamples = samples; }
+        const auto t0 = std::chrono::steady_clock::now();
+        const FineAlignResult r = fineAlign(*refO, refO->origin(), *movO, movO->origin(), T, fp,
+            [&](int stage, int it, double rms, double fit) {
+                out << QString("  G-ICP stage %1 iteration %2: RMS %3 m, overlap %4 %\n")
+                           .arg(stage + 1).arg(it + 1).arg(rms, 0, 'f', 5).arg(fit * 100, 0, 'f', 1);
+                out.flush();
+                return true;
+            });
+        if (!r.ok) { err << "register: " << QString::fromStdString(r.error) << "\n"; return 1; }
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        out << QString("fine (G-ICP): %1 + %2 sample points, spacing %3 m, %4 iterations%5, "
+                       "RMS %6 m within %7 m, overlap %8 %, %9 ms\n")
+                   .arg(r.refPoints).arg(r.movPoints).arg(r.spacing, 0, 'f', 4).arg(r.gicp.iterations)
+                   .arg(r.gicp.converged ? " (converged)" : "").arg(r.gicp.rms, 0, 'f', 5)
+                   .arg(r.gicp.finalCorrDist, 0, 'f', 4).arg(r.gicp.fitness * 100, 0, 'f', 1).arg(ms, 0, 'f', 0);
+        T = r.worldT;
+    }
+    out << "moving → reference (row-major):\n" << matrixText(T);
+    if (!outPath.isEmpty()) {
+        QFile f(outPath);
+        if (!f.open(QIODevice::WriteOnly | QIODevice::Text)) { err << "register: cannot write " << outPath << "\n"; return 1; }
+        f.write(matrixText(T).toUtf8());
+    }
+    return 0;
+}
+
+// ── runAppendMode ─────────────────────────────────────────────────────────────
+//
+//   OocViewer --append <target.ooc> <src1> [<src2> ...] [--output <out.ooc>]
+//
+//   Adds already-registered .las / .e57 / .ooc data to an existing .ooc,
+//   inserting the points into its octree and rewriting only the nodes that
+//   change (Rust importer only, rust/ooc_import/src/append.rs).
+static int runAppendMode(const QString& target, const QStringList& srcs, const QString& output,
+                         const Rigid3d* transform = nullptr)
+{
+    QTextStream out(stdout), err(stderr);
+    if (!RustImporter::compiledIn()) {
+        err << "append: this build has no Rust importer (CMake OOC_RUST_IMPORTER)\n";
+        return 1;
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    RustImporter::AppendResult res;
+    QString e;
+    std::array<double, 16> m{};
+    if (transform) m = transform->toMatrix();
+    if (!RustImporter::appendFiles(target, srcs, output, {}, &res, &e, {}, transform ? m.data() : nullptr)) {
+        err << "append: " << (e.isEmpty() ? "failed" : e) << "\n";
+        return 1;
+    }
+    const double ms = std::chrono::duration<double, std::milli>(
+                          std::chrono::steady_clock::now() - t0).count();
+    out << QString("added %1 points from %2 file(s) → %3: %4 points, %5 sources, %6 nodes "
+                   "(%7 rewritten, %8 new) in %9 ms; %10 MB file, %11 MB of obsolete data removed, "
+                   "%12 KB left in small gaps%13\n")
+               .arg(res.pointsAdded).arg(srcs.size())
+               .arg(QFileInfo(output.isEmpty() ? target : output).fileName())
+               .arg(res.pointsTotal).arg(res.sourcesTotal).arg(res.nodesTotal)
+               .arg(res.nodesRewritten).arg(res.nodesAdded).arg(ms, 0, 'f', 1)
+               .arg(res.fileBytes / (1024.0 * 1024.0), 0, 'f', 1)
+               .arg(res.obsoleteBytes / (1024.0 * 1024.0), 0, 'f', 1)
+               .arg(res.deadBytes / 1024)
+               .arg(res.maskCarried ? "; hidden points and labels carried over" : "");
+    return 0;
+}
+
 // ── runExportMode ─────────────────────────────────────────────────────────────
 //
 //   The counterpart to --import, and the only way to check the claim that OOC1
 //   v3 is lossless: import a file, export it, compare the two. A round trip
 //   that has to be driven through a GUI is a round trip nobody runs, so it
 //   lives here as well as in the File menu.
+// ── runExportSourcesMode ─────────────────────────────────────────────────────
+//   OocViewer --export-sources <in.ooc> [--sources all|aligned|0,2,…]
+//             [--format las|laz|e57] [--frame aligned|original]
+//             (--out-dir DIR | --out FILE | --combined FILE)
+//             [--no-matrix] [--no-order]
+//   File → Export sources… without the window (SourceExport).
+static int runExportSourcesMode(const QStringList& args, int at)
+{
+    QTextStream out(stdout), err(stderr);
+    QString in, sel = "all", format = "las", frame = "aligned", outDir, outFile, combined;
+    bool matrix = true, order = true, noHidden = false;
+    QString classes, original;
+    for (int i = at + 1; i < args.size(); ++i) {
+        const QString& a = args[i];
+        auto next = [&]() { return i + 1 < args.size() ? args[++i] : QString(); };
+        if      (a == "--original") original = next();
+        else if (a == "--classes")  classes = next();
+        else if (a == "--exclude-hidden") noHidden = true;
+        else if (a == "--sources")  sel = next();
+        else if (a == "--format")   format = next().toLower();
+        else if (a == "--frame")    frame = next().toLower();
+        else if (a == "--out-dir")  outDir = next();
+        else if (a == "--out")      outFile = next();
+        else if (a == "--combined") combined = next();
+        else if (a == "--no-matrix") matrix = false;
+        else if (a == "--no-order")  order = false;
+        else if (!a.startsWith("--") && in.isEmpty()) in = a;
+    }
+    const int outs = !outDir.isEmpty() + !outFile.isEmpty() + !combined.isEmpty();
+    if (in.isEmpty() || outs != 1 || !(format == "las" || format == "laz" || format == "e57")
+        || !(frame == "aligned" || frame == "original")) {
+        err << "usage: OocViewer --export-sources <in.ooc> [--sources all|aligned|0,2,...]\n"
+               "                 [--format las|laz|e57] [--frame aligned|original]\n"
+               "                 (--out-dir DIR | --out FILE | --combined FILE)\n"
+               "                 [--original all|ID,ID,...] [--no-matrix] [--no-order]\n"
+               "                 [--classes all|ID=CODE,ID=CODE,...] [--exclude-hidden]\n"
+               "\n"
+               "  Writes chosen sources of a cloud to LAS, LAZ or E57: one file each into\n"
+               "  DIR, one source to FILE, or all of them into one FILE. --frame original\n"
+               "  writes aligned sources as they were before alignment (inverse of their\n"
+               "  registration, original coordinate system). Each aligned source's\n"
+               "  registration matrix goes next to its file unless --no-matrix.\n"
+               "  --original ids (or all) does so for those sources only. The point mask\n"
+               "  (<in.ooc>.ooc1mask) adds: --classes writes labels as LAS class codes\n"
+               "  (all: a suggested code each, else label ID=CODE), --exclude-hidden leaves\n"
+               "  out the hidden points.\n";
+        return 2;
+    }
+    OocCloud cloud;
+    if (!cloud.load(in)) { err << "export-sources: cannot open " << in << "\n"; return 1; }
+    SourceExportJob job;
+    for (int id : SourceExport::sourceIds(cloud)) {
+        const bool pick = sel == "all" ? SourceExport::exportable(cloud, id)
+                        : sel == "aligned" ? SourceExport::registration(cloud, id).aligned
+                        : sel.split(',').contains(QString::number(id));
+        if (pick) job.sources.push_back(id);
+    }
+    if (job.sources.empty()) {
+        err << "export-sources: no source matches '" << sel << "'. Sources:\n";
+        for (int id : SourceExport::sourceIds(cloud))
+            err << "  " << id << "  " << SourceExport::sourceName(cloud, id) << "  "
+                << SourceExport::sourceFormatName(cloud, id)
+                << (SourceExport::registration(cloud, id).aligned ? "  aligned" : "") << "\n";
+        return 2;
+    }
+    job.format = format == "e57" ? SourceExportJob::Format::E57 : format == "laz" ? SourceExportJob::Format::Laz
+                                                                                  : SourceExportJob::Format::Las;
+    job.frame = frame == "original" ? SourceExportJob::Frame::Original : SourceExportJob::Frame::Aligned;
+    if (!original.isEmpty())
+        for (int id : job.sources)
+            if (original == "all" || original.split(',').contains(QString::number(id)))
+                job.frameOf[id] = SourceExportJob::Frame::Original;
+    PointMask mask;
+    if (!classes.isEmpty() || noHidden) {
+        mask.init(cloud);
+        if (!mask.load(in + ".ooc1mask")) { err << "export-sources: no point mask for " << in << "\n"; return 2; }
+        job.mask = &mask;
+        job.includeHidden = !noHidden;
+        for (int l = 0; l < kMaxLabels && !classes.isEmpty(); ++l) {
+            const QString name = QString::fromLatin1(mask.label(l).name);
+            if (name.isEmpty()) continue;
+            if (classes == "all") job.classOf[l] = std::max(0, SourceExport::suggestedClass(name) >= 0 ? SourceExport::suggestedClass(name) : 64 + l);
+        }
+        if (classes != "all")
+            for (const QString& kv : classes.split(',', Qt::SkipEmptyParts)) {
+                const QStringList p = kv.split('=');
+                if (p.size() == 2) job.classOf[p[0].toInt()] = p[1].toInt();
+            }
+    }
+    job.combined = !combined.isEmpty();
+    job.outPath = !combined.isEmpty() ? combined : !outFile.isEmpty() ? outFile : outDir;
+    job.outIsFile = !outFile.isEmpty();
+    job.writeMatrix = matrix;
+    job.preserveOrder = order;
+    QStringList written;
+    QString e;
+    QElapsedTimer t;
+    t.start();
+    if (!SourceExport::run(cloud, job, &written, &e)) { err << "export-sources: " << e << "\n"; return 1; }
+    for (const QString& f : written) out << "wrote " << f << " (" << QFileInfo(f).size() << " bytes)\n";
+    out << "export-sources: " << job.sources.size() << " source(s) in " << t.elapsed() << " ms\n";
+    return 0;
+}
+
 static int runExportMode(const QString& oocPath, QString dest,
                          bool preserveOrder, bool quiet, int sourceId)
 {
@@ -646,6 +894,44 @@ int main(int argc, char* argv[])
         }
     }
 
+    // ── Modalità export di sorgenti (headless) ────────────────────────────
+    {
+        const QStringList args = app.arguments();
+        const int at = args.indexOf("--export-sources");
+        if (at >= 0) return runExportSourcesMode(args, at);
+    }
+
+    // ── Dialog di export delle sorgenti, da solo ──────────────────────────
+    //   OocViewer --export-sources-dialog <in.ooc> [--snapshot out.png]
+    {
+        const QStringList args = app.arguments();
+        const int at = args.indexOf("--export-sources-dialog");
+        if (at >= 0) {
+            const QString in = at + 1 < args.size() ? args[at + 1] : QString();
+            const int sn = args.indexOf("--snapshot");
+            OocCloud cloud;
+            if (in.isEmpty() || !cloud.load(in)) {
+                QTextStream(stderr) << "usage: OocViewer --export-sources-dialog <in.ooc> [--snapshot out.png]\n";
+                return 2;
+            }
+            PointMask mask;   // the cloud's labels and hidden points, as in the window
+            mask.init(cloud);
+            const PointMask* maskPtr = mask.load(in + ".ooc1mask") ? &mask : nullptr;
+            if (sn >= 0 && sn + 1 < args.size()) {
+                SourceExportDialog dlg(cloud, maskPtr);
+                dlg.show();
+                QApplication::processEvents();
+                QThread::msleep(300);
+                QApplication::processEvents();
+                return dlg.grab().save(args[sn + 1]) ? 0 : 1;
+            }
+            QString status;
+            const bool ok = SourceExportDialog::execAndRun(cloud, nullptr, &status, maskPtr);
+            if (!status.isEmpty()) QTextStream(stdout) << status.trimmed() << "\n";
+            return ok ? 0 : 1;
+        }
+    }
+
     // ── Modalità export (headless) ────────────────────────────────────────
     {
         const QStringList args = app.arguments();
@@ -688,6 +974,145 @@ int main(int argc, char* argv[])
         }
     }
 
+    // ── Modalità append (headless) ────────────────────────────────────────
+    {
+        const QStringList args = app.arguments();
+        const int at = args.indexOf("--append");
+        if (at >= 0) {
+            QStringList positional;   // <target.ooc> <src1> <src2> ...
+            QString     output;
+            QString     transformText;
+            bool        badFlag = false;
+            for (int i = at + 1; i < args.size(); ++i) {
+                const QString& a = args[i];
+                if (a == "--output") {
+                    if (i + 1 < args.size()) output = args[++i]; else badFlag = true;
+                }
+                else if (a == "--transform") {
+                    if (i + 1 < args.size()) transformText = args[++i]; else badFlag = true;
+                }
+                else if (a == "--transform-file") {
+                    QFile f(i + 1 < args.size() ? args[++i] : QString());
+                    if (f.open(QIODevice::ReadOnly | QIODevice::Text)) transformText = QString::fromUtf8(f.readAll());
+                    else badFlag = true;
+                }
+                else if (a.startsWith("--")) { /* not ours: ignore */ }
+                else positional << a;
+            }
+            if (badFlag || positional.size() < 2
+                || QFileInfo(positional[0]).suffix().toLower() != "ooc") {
+                QTextStream(stderr)
+                    << "usage: OocViewer --append <target.ooc> <src1.las|.e57|.ooc> [<src2> ...]\n"
+                       "                 [--output <out.ooc>]\n"
+                       "                 [--transform \"m00 ... m33\" | --transform-file M.txt]\n"
+                       "\n"
+                       "  Adds already-registered point clouds to an existing .ooc: their points\n"
+                       "  are inserted into its octree as given (no registration, no\n"
+                       "  reprojection) and only the nodes that change are rewritten. Each added\n"
+                       "  file becomes a source of the (now multi-source) cloud. The target is\n"
+                       "  replaced atomically, or left untouched with --output. Hidden points and\n"
+                       "  labels (.ooc1mask) are carried over.\n";
+                return 2;
+            }
+            Rigid3d T;
+            if (!transformText.isEmpty() && !parseRigid(transformText, T)) {
+                QTextStream(stderr) << "append: --transform needs 16 numbers forming a rigid transformation\n";
+                return 2;
+            }
+            return runAppendMode(positional[0], positional.mid(1), output,
+                                 transformText.isEmpty() ? nullptr : &T);
+        }
+    }
+
+    // ── Modalità align (interattiva, senza la finestra principale) ─────────
+    //   OocViewer --align <reference.ooc> <moving.ooc> [--pairs pairs.txt] [--out M.txt]
+    //   Opens the alignment window on two .ooc files and prints the moving →
+    //   reference matrix when it is accepted (for --append … --transform).
+    {
+        const QStringList args = app.arguments();
+        const int at = args.indexOf("--align");
+        if (at >= 0) {
+            QStringList positional;
+            QString pairs, outPath;
+            for (int i = at + 1; i < args.size(); ++i) {
+                if (args[i] == "--pairs" && i + 1 < args.size()) pairs = args[++i];
+                else if (args[i] == "--out" && i + 1 < args.size()) outPath = args[++i];
+                else if (!args[i].startsWith("--")) positional << args[i];
+            }
+            QString e1, e2;
+            std::unique_ptr<ICloudSource> ref = positional.size() == 2 ? openCloudSource(positional[0], &e1) : nullptr;
+            std::unique_ptr<ICloudSource> mov = positional.size() == 2 ? openCloudSource(positional[1], &e2) : nullptr;
+            auto* refO = dynamic_cast<OocCloud*>(ref.get());
+            auto* movO = dynamic_cast<OocCloud*>(mov.get());
+            if (!refO || !movO) {
+                QTextStream(stderr) << "usage: OocViewer --align <reference.ooc> <moving.ooc> [--pairs pairs.txt] [--out M.txt]\n"
+                                    << e1 << " " << e2 << "\n";
+                return 2;
+            }
+            double mo[3];
+            std::copy_n(movO->origin(), 3, mo);
+            AlignDialog dlg(ref.get(), refO->origin(), QFileInfo(positional[0]).fileName(),
+                            std::move(mov), mo, QFileInfo(positional[1]).fileName());
+            if (!pairs.isEmpty()) {
+                QString e;
+                if (!dlg.loadPairs(pairs, &e)) { QTextStream(stderr) << "align: " << e << "\n"; return 1; }
+            }
+            if (dlg.exec() != QDialog::Accepted) return 1;
+            const QString mt = matrixText(dlg.transform());
+            QTextStream(stdout) << dlg.summary() << "\nmoving → reference (row-major):\n" << mt;
+            if (!outPath.isEmpty()) {
+                QFile f(outPath);
+                if (f.open(QIODevice::WriteOnly | QIODevice::Text)) f.write(mt.toUtf8());
+            }
+            return 0;
+        }
+    }
+
+    // ── Modalità register (headless) ──────────────────────────────────────
+    {
+        const QStringList args = app.arguments();
+        const int at = args.indexOf("--register");
+        if (at >= 0) {
+            QStringList positional;
+            QString pairs, outPath, initText;
+            double  maxDist = 0;
+            size_t  samples = 0;
+            bool    fine = true, bad = false;
+            for (int i = at + 1; i < args.size(); ++i) {
+                const QString& a = args[i];
+                auto next = [&]() -> QString { if (i + 1 < args.size()) return args[++i]; bad = true; return {}; };
+                if      (a == "--pairs")     pairs = next();
+                else if (a == "--out")       outPath = next();
+                else if (a == "--init")      initText = next();
+                else if (a == "--init-file") {
+                    QFile f(next());
+                    if (f.open(QIODevice::ReadOnly | QIODevice::Text)) initText = QString::fromUtf8(f.readAll()); else bad = true;
+                }
+                else if (a == "--max-dist")  maxDist = next().toDouble();
+                else if (a == "--samples")   samples = next().toULongLong();
+                else if (a == "--no-fine")   fine = false;
+                else if (a.startsWith("--")) { /* not ours */ }
+                else positional << a;
+            }
+            Rigid3d init;
+            if (!initText.isEmpty() && !parseRigid(initText, init)) bad = true;
+            if (bad || positional.size() != 2) {
+                QTextStream(stderr)
+                    << "usage: OocViewer --register <reference.ooc> <moving.ooc> [--pairs pairs.txt]\n"
+                       "                 [--init \"m00 ... m33\" | --init-file M.txt] [--max-dist D]\n"
+                       "                 [--samples N] [--no-fine] [--out M.txt]\n"
+                       "\n"
+                       "  Rigid alignment of the moving cloud onto the reference: coarse from\n"
+                       "  homologous point pairs (lines \"rx ry rz  mx my mz\", world coordinates),\n"
+                       "  then fine with Generalized-ICP. Prints the moving -> reference matrix\n"
+                       "  that --append ... --transform takes.\n";
+                return 2;
+            }
+            return runRegisterMode(positional[0], positional[1], pairs, initText.isEmpty() ? nullptr : &init,
+                                   maxDist, samples, fine, outPath);
+        }
+    }
+
     // ── Modalità merge (headless) ─────────────────────────────────────────
     {
         const QStringList args = app.arguments();
@@ -714,12 +1139,14 @@ int main(int argc, char* argv[])
             if (badFlag || positional.size() < 2
                 || QFileInfo(positional[0]).suffix().toLower() != "ooc") {
                 QTextStream(stderr)
-                    << "usage: OocViewer --merge <out.ooc> <src1.las|.e57> [<src2> ...]\n"
+                    << "usage: OocViewer --merge <out.ooc> <src1.las|.e57|.ooc> [<src2> ...]\n"
                        "                 [--internal-max N] [--leaf-max N] [--max-level N]\n"
                        "                 [--streaming] [--preserve-order]\n"
                        "\n"
-                       "  Merges LAS/E57 files into one .ooc whose points remember which file\n"
-                       "  they came from (View → Color by → Source file; --export --source N\n"
+                       "  Merges LAS/E57 files or OOC files into one rebuilt octree whose points\n"
+                       "  remember which source file they came from. OOC cannot be mixed with\n"
+                       "  LAS/E57 in the same merge. OOC masks and labels follow their points.\n"
+                       "  View → Color by → Source file; --export --source N\n"
                        "  writes one source back). The sources must share a coordinate system:\n"
                        "  they are merged as given, without reprojection.\n";
                 return 2;
@@ -880,7 +1307,7 @@ int main(int argc, char* argv[])
         // Più file selezionati insieme (.las/.e57) = unione in un unico
         // .ooc multi-sorgente, con gli stessi dialog della GUI.
         const QStringList picked = QFileDialog::getOpenFileNames(
-            nullptr, "Open point cloud (select several .las/.e57 to merge them)", {}, filter);
+            nullptr, "Open point cloud (select several .las/.e57 or .ooc files to merge)", {}, filter);
         const QString chosen = picked.isEmpty() ? QString() : picked.first();
 
         if (picked.size() > 1) {

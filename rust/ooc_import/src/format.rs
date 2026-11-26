@@ -63,6 +63,30 @@ pub enum SourceFormat {
     Multi = 4,
 }
 
+impl AttrSchema {
+    pub fn from_u32(v: u32) -> Option<AttrSchema> {
+        Some(match v {
+            0 => AttrSchema::None,
+            1 => AttrSchema::RawLas,
+            2 => AttrSchema::CanonicalE57,
+            3 => AttrSchema::Multi,
+            _ => return None,
+        })
+    }
+}
+
+impl SourceFormat {
+    pub fn from_u32(v: u32) -> SourceFormat {
+        match v {
+            1 => SourceFormat::Las,
+            2 => SourceFormat::Laz,
+            3 => SourceFormat::E57,
+            4 => SourceFormat::Multi,
+            _ => SourceFormat::Unknown,
+        }
+    }
+}
+
 /// Bytes in front of the source's own record in a Multi attribute record:
 /// u16 source id (little-endian) at offset 0, then 6 reserved zero bytes, so
 /// the source record keeps the 8-byte alignment it has on its own.
@@ -241,7 +265,45 @@ impl Default for NodeDesc {
     }
 }
 
+/// Little-endian field readers for the parsers below (`b` is long enough:
+/// callers slice exactly one record).
+fn rd_u32(b: &[u8], o: usize) -> u32 {
+    u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
+}
+fn rd_i32(b: &[u8], o: usize) -> i32 {
+    rd_u32(b, o) as i32
+}
+fn rd_f32(b: &[u8], o: usize) -> f32 {
+    f32::from_bits(rd_u32(b, o))
+}
+fn rd_u64(b: &[u8], o: usize) -> u64 {
+    let mut a = [0u8; 8];
+    a.copy_from_slice(&b[o..o + 8]);
+    u64::from_le_bytes(a)
+}
+fn rd_f64(b: &[u8], o: usize) -> f64 {
+    f64::from_bits(rd_u64(b, o))
+}
+
 impl NodeDesc {
+    /// Parses one 80-byte on-disk record (the inverse of write_to).
+    pub fn from_bytes(b: &[u8]) -> NodeDesc {
+        let mut child_idx = [0i32; 8];
+        for (c, v) in child_idx.iter_mut().enumerate() {
+            *v = rd_i32(b, 16 + 4 * c);
+        }
+        NodeDesc {
+            data_offset: rd_u64(b, 0),
+            point_count: rd_u32(b, 8),
+            child_mask: b[12],
+            child_idx,
+            bmin: [rd_f32(b, 48), rd_f32(b, 52), rd_f32(b, 56)],
+            bmax: [rd_f32(b, 60), rd_f32(b, 64), rd_f32(b, 68)],
+            level: rd_i32(b, 72),
+            self_idx: rd_i32(b, 76),
+        }
+    }
+
     pub fn write_to(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.data_offset.to_le_bytes());
         out.extend_from_slice(&self.point_count.to_le_bytes());
@@ -270,6 +332,10 @@ pub struct NodeAttrDesc {
 }
 
 impl NodeAttrDesc {
+    pub fn from_bytes(b: &[u8]) -> NodeAttrDesc {
+        NodeAttrDesc { attr_offset: rd_u64(b, 0), attr_count: rd_u32(b, 8), block_bytes8: rd_u32(b, 12) }
+    }
+
     pub fn write_to(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.attr_offset.to_le_bytes());
         out.extend_from_slice(&self.attr_count.to_le_bytes());
@@ -286,6 +352,10 @@ pub struct BlobEntry {
 }
 
 impl BlobEntry {
+    pub fn from_bytes(b: &[u8]) -> BlobEntry {
+        BlobEntry { tag: rd_u32(b, 0), flags: rd_u32(b, 4), offset: rd_u64(b, 8), size: rd_u64(b, 16) }
+    }
+
     pub fn write_to(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.tag.to_le_bytes());
         out.extend_from_slice(&self.flags.to_le_bytes());
@@ -322,7 +392,74 @@ pub struct OocHeader {
     pub source_count: u32,
 }
 
+/// Header sizes of the layouts that have existed: the node table starts right
+/// after the header, so this is also where it begins (oocHeaderSizeForVersion).
+pub fn header_size_for_version(version: u32) -> Option<u64> {
+    match version {
+        1 => Some(48),
+        2 => Some(64),
+        3 => Some(HEADER_BYTES),
+        _ => None,
+    }
+}
+
+/// Build parameters a v1 file was written with (OocBuildParams::v1Defaults):
+/// v1 recorded none, and the builder of the time had them hard-coded.
+pub const V1_PARAMS: BuildParams = BuildParams { internal_max: 8000, leaf_max: 50000, max_level: 10 };
+
 impl OocHeader {
+    /// Parses a header of any known version, normalised to the v3 fields: a
+    /// v1/v2 file reports no origin, attributes or blobs (all zero), and a v1
+    /// file the parameters in V1_PARAMS. `b` holds at least the first
+    /// header_size_for_version(version) bytes. Returns (header, version).
+    pub fn parse(b: &[u8]) -> Result<(OocHeader, u32), String> {
+        if b.len() < 8 {
+            return Err("truncated header".into());
+        }
+        if rd_u32(b, 0) != OOC_MAGIC {
+            return Err("not an OOC1 file (bad magic)".into());
+        }
+        let version = rd_u32(b, 4);
+        let size = header_size_for_version(version)
+            .ok_or_else(|| format!("OOC format version {version} is not supported"))?;
+        if (b.len() as u64) < size {
+            return Err("truncated header".into());
+        }
+        let mut h = OocHeader {
+            total_points: rd_u64(b, 8),
+            global_bmin: [rd_f32(b, 16), rd_f32(b, 20), rd_f32(b, 24)],
+            global_bmax: [rd_f32(b, 28), rd_f32(b, 32), rd_f32(b, 36)],
+            node_count: rd_u32(b, 40),
+            ..Default::default()
+        };
+        if version == 1 {
+            h.internal_max = V1_PARAMS.internal_max;
+            h.leaf_max = V1_PARAMS.leaf_max;
+            h.max_level = V1_PARAMS.max_level;
+            return Ok((h, version));
+        }
+        h.internal_max = rd_u32(b, 44);
+        h.leaf_max = rd_u32(b, 48);
+        h.max_level = rd_u32(b, 52);
+        if version == 2 {
+            return Ok((h, version));
+        }
+        h.origin = [rd_f64(b, 64), rd_f64(b, 72), rd_f64(b, 80)];
+        h.attr_table_offset = rd_u64(b, 88);
+        h.attr_bytes_total = rd_u64(b, 96);
+        h.blob_dir_offset = rd_u64(b, 104);
+        h.blob_count = rd_u32(b, 112);
+        h.attr_schema = rd_u32(b, 116);
+        h.attr_stride = rd_u32(b, 120);
+        h.attr_flags = rd_u32(b, 124);
+        h.canon_field_mask = rd_u32(b, 128);
+        h.source_format = rd_u32(b, 132);
+        h.source_point_rec_len = rd_u32(b, 136);
+        h.source_point_format = rd_u32(b, 140);
+        h.source_count = rd_u32(b, 144);
+        Ok((h, version))
+    }
+
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut o = Vec::with_capacity(HEADER_BYTES as usize);
         o.extend_from_slice(&OOC_MAGIC.to_le_bytes());
@@ -389,6 +526,8 @@ pub struct SourceInfo {
     /// (multi_source_stride). The builder itself moves records padded to
     /// attr_record_stride(); the writer compacts them per node.
     pub multi_strides: Vec<u32>,
+    /// Optional per-point flags carried through a build, never written into records.
+    pub mask_collector: Option<std::sync::Arc<crate::mask::MaskCollector>>,
 }
 
 impl SourceInfo {
@@ -400,6 +539,10 @@ impl SourceInfo {
     }
     pub fn has_attributes(&self) -> bool {
         self.attr_record_stride() != 0
+    }
+
+    pub fn build_record_stride(&self) -> u32 {
+        self.attr_record_stride() + if self.mask_collector.is_some() { 8 } else { 0 }
     }
 }
 
@@ -514,5 +657,60 @@ impl PointSet {
     /// True when the attribute array is exactly len × stride bytes.
     pub fn is_consistent(&self) -> bool {
         self.attr.len() == self.xyz.len() * self.stride as usize
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn header_round_trip() {
+        let h = OocHeader {
+            total_points: 123_456_789_012,
+            global_bmin: [-1.5, 2.0, -3.25],
+            global_bmax: [4.0, 5.5, 6.75],
+            node_count: 4321,
+            internal_max: 8000,
+            leaf_max: 50000,
+            max_level: 12,
+            origin: [500_000.125, 4_500_000.5, 12.0],
+            attr_table_offset: 1 << 20,
+            attr_bytes_total: 999,
+            blob_dir_offset: 1 << 33,
+            blob_count: 7,
+            attr_schema: 3,
+            attr_stride: 48,
+            attr_flags: 3,
+            canon_field_mask: 0x41,
+            source_format: 4,
+            source_point_rec_len: 26,
+            source_point_format: 2,
+            source_count: 5,
+        };
+        let b = h.to_bytes();
+        let (p, v) = OocHeader::parse(&b).unwrap();
+        assert_eq!(v, 3);
+        assert_eq!(p.to_bytes(), b);
+    }
+
+    #[test]
+    fn node_round_trip() {
+        let n = NodeDesc {
+            data_offset: 0x1234_5678_9ABC,
+            point_count: 8000,
+            child_mask: 0b1010_0101,
+            child_idx: [1, -1, 3, -1, -1, 6, -1, 8],
+            bmin: [0.5, -0.25, 1.0],
+            bmax: [2.0, 3.0, 4.0],
+            level: 3,
+            self_idx: 17,
+        };
+        let mut b = Vec::new();
+        n.write_to(&mut b);
+        assert_eq!(b.len(), NODE_DESC_BYTES as usize);
+        let mut c = Vec::new();
+        NodeDesc::from_bytes(&b).write_to(&mut c);
+        assert_eq!(b, c);
     }
 }

@@ -11,6 +11,7 @@
 use crate::ctx::{Ctx, LogLevel};
 use crate::format::BuildParams;
 use crate::import::{kind_of, peek_bbox, probe, run_import, ImportRequest, ImportSummary, Mode};
+use crate::append::{run_append, AppendRequest};
 use crate::merge::{run_merge, MergeRequest};
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -320,4 +321,109 @@ pub unsafe extern "C" fn ooc_rs_merge(
     }))
     .unwrap_or_else(|p| Err(panic_message(p)));
     finish_result(outcome, result)
+}
+
+#[repr(C)]
+pub struct OocRsAppendResult {
+    pub points_added: u64,
+    pub points_total: u64,
+    pub nodes_total: u64,
+    pub nodes_rewritten: u64,
+    pub nodes_added: u64,
+    pub file_bytes: u64,
+    pub dead_bytes: u64,
+    pub obsolete_bytes: u64,
+    pub sources_total: u32,
+    pub mask_carried: i32,
+    pub error: [c_char; 1024],
+}
+
+/// Adds `src_count` already-registered LAS / E57 / OOC1 files to the
+/// existing .ooc at `target`. The result replaces `target` atomically, or —
+/// when `base.dst_path` is non-null and non-empty — is written there and
+/// `target` is left as it is. Of `base` only the threads, memory figures and
+/// callbacks are used (the tree keeps the target's build parameters).
+/// Returns 1 on success; on failure `out.error` holds a message and nothing
+/// was changed.
+///
+/// # Safety
+/// `target` and the `src_count` strings of `src_paths` must be NUL-terminated
+/// and valid for the call; `base` must point to a valid OocRsImportParams
+/// (whose src_path is ignored) with thread-safe callbacks; `out` must point
+/// to a writable OocRsAppendResult; `transform16` is null or points to 16
+/// doubles (row-major 4×4 rigid transformation applied to the added data).
+#[no_mangle]
+pub unsafe extern "C" fn ooc_rs_append(
+    target: *const c_char,
+    src_paths: *const *const c_char,
+    src_count: i32,
+    base: *const OocRsImportParams,
+    transform16: *const f64,
+    out: *mut OocRsAppendResult,
+) -> i32 {
+    if base.is_null() || out.is_null() {
+        return 0;
+    }
+    // SAFETY: both pointers come from the caller and are valid for this call.
+    let (params, result) = unsafe { (&*base, &mut *out) };
+    result.points_added = 0;
+    result.points_total = 0;
+    result.nodes_total = 0;
+    result.nodes_rewritten = 0;
+    result.nodes_added = 0;
+    result.file_bytes = 0;
+    result.dead_bytes = 0;
+    result.obsolete_bytes = 0;
+    result.sources_total = 0;
+    result.mask_carried = 0;
+    result.error[0] = 0;
+
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        if src_paths.is_null() || src_count <= 0 {
+            return Err("No files to add".to_string());
+        }
+        // SAFETY: the caller passes an array of src_count string pointers.
+        let ptrs = unsafe { std::slice::from_raw_parts(src_paths, src_count as usize) };
+        let mut srcs = Vec::with_capacity(ptrs.len());
+        for &p in ptrs {
+            srcs.push(c_path(p)?);
+        }
+        let output = if params.dst_path.is_null() {
+            None
+        } else {
+            Some(c_path(params.dst_path)?).filter(|p| !p.as_os_str().is_empty())
+        };
+        let transform = if transform16.is_null() {
+            None
+        } else {
+            // SAFETY: the caller passes 16 doubles when the pointer is non-null.
+            let v = unsafe { std::slice::from_raw_parts(transform16, 16) };
+            let mut m = [0.0; 16];
+            m.copy_from_slice(v);
+            Some(m)
+        };
+        let req = AppendRequest { target: c_path(target)?, srcs, output, transform };
+        run_append(&req, &make_ctx(params))
+    }))
+    .unwrap_or_else(|p| Err(panic_message(p)));
+
+    match outcome {
+        Ok(s) => {
+            result.points_added = s.points_added;
+            result.points_total = s.points_total;
+            result.nodes_total = s.nodes_total;
+            result.nodes_rewritten = s.nodes_rewritten;
+            result.nodes_added = s.nodes_added;
+            result.file_bytes = s.file_bytes;
+            result.dead_bytes = s.dead_bytes;
+            result.obsolete_bytes = s.obsolete_removed;
+            result.sources_total = s.sources_total;
+            result.mask_carried = s.mask_carried as i32;
+            1
+        }
+        Err(msg) => {
+            write_c_string(&mut result.error, &msg);
+            0
+        }
+    }
 }

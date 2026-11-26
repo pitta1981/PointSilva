@@ -177,6 +177,7 @@ private:
     QString       label_, band_;
     long long     done_ = 0, total_ = 0;
     bool          inMemory_ = false;
+    bool          append_   = false;    // adding data to an existing cloud
     QStringList   seen_;
     int           overallMax_ = 0;
     int           floor_      = 0;

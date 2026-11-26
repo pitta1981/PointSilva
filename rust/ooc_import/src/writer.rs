@@ -14,6 +14,7 @@
 //! difference between the points declared and the points actually written are
 //! all reported as errors instead of producing a silently inconsistent file.
 
+use crate::compact;
 use crate::ctx::Result;
 use crate::format::*;
 use std::fs::{File, OpenOptions};
@@ -23,13 +24,13 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 #[cfg(unix)]
-fn write_at(f: &File, buf: &[u8], off: u64) -> io::Result<()> {
+pub(crate) fn write_at(f: &File, buf: &[u8], off: u64) -> io::Result<()> {
     use std::os::unix::fs::FileExt;
     f.write_all_at(buf, off)
 }
 
 #[cfg(windows)]
-fn write_at(f: &File, mut buf: &[u8], mut off: u64) -> io::Result<()> {
+pub(crate) fn write_at(f: &File, mut buf: &[u8], mut off: u64) -> io::Result<()> {
     use std::os::windows::fs::FileExt;
     while !buf.is_empty() {
         let n = f.seek_write(buf, off)?;
@@ -71,10 +72,43 @@ pub fn tree_node_bound(n_pts: i64, start_level: i32, p: &BuildParams) -> u64 {
     geo.min(cons)
 }
 
+/// What the octree builder needs from the file it writes into: node slots,
+/// their boxes and links, and the one call that stores a node's points. The
+/// fresh-file writer (OocWriter) and the in-place append (append.rs) both
+/// provide it, so the same TreeBuilder builds subtrees for either.
+pub trait NodeSink: Sync {
+    fn new_node(&self, level: i32, bmin: [f32; 3], bmax: [f32; 3]) -> Result<u32>;
+    fn set_node_box(&self, idx: u32, bmin: [f32; 3], bmax: [f32; 3], level: i32) -> Result<()>;
+    fn link_child(&self, parent: u32, octant: usize, child: u32) -> Result<()>;
+    fn write_node_payload(&self, idx: u32, xyz: &[Point3f], attr: &[u8]) -> Result<()>;
+}
+
+impl NodeSink for OocWriter {
+    fn new_node(&self, level: i32, bmin: [f32; 3], bmax: [f32; 3]) -> Result<u32> {
+        OocWriter::new_node(self, level, bmin, bmax)
+    }
+    fn set_node_box(&self, idx: u32, bmin: [f32; 3], bmax: [f32; 3], level: i32) -> Result<()> {
+        self.update_node(idx, |nd| {
+            nd.bmin = bmin;
+            nd.bmax = bmax;
+            nd.level = level;
+        })
+    }
+    fn link_child(&self, parent: u32, octant: usize, child: u32) -> Result<()> {
+        OocWriter::link_child(self, parent, octant, child)
+    }
+    fn write_node_payload(&self, idx: u32, xyz: &[Point3f], attr: &[u8]) -> Result<()> {
+        OocWriter::write_node_payload(self, idx, xyz, attr)
+    }
+}
+
 pub struct WriteSummary {
     pub nodes: u64,
     pub points: u64,
     pub file_bytes: u64,
+    /// Bytes of the file no piece uses (alignment padding, a remainder of
+    /// the node-table slack nothing fits in) — verified on the written file.
+    pub unused_bytes: u64,
 }
 
 pub struct OocWriter {
@@ -83,6 +117,8 @@ pub struct OocWriter {
     header: OocHeader,
     blobs: Vec<OocBlob>,
     attr_stride: u32,
+    build_stride: u32,
+    mask_collector: Option<std::sync::Arc<crate::mask::MaskCollector>>,
     nodes: Vec<Mutex<NodeDesc>>,
     attr_nodes: Vec<Mutex<NodeAttrDesc>>,
     node_cursor: AtomicU32,
@@ -109,6 +145,10 @@ impl OocWriter {
             return Err(format!("Unsupported node table size {max_nodes}"));
         }
         let attr_stride = src.attr_record_stride();
+        let build_stride = src.build_record_stride();
+        if src.mask_collector.is_some() && src.schema != AttrSchema::Multi {
+            return Err("Mask propagation requires a multi-source build".into());
+        }
         let mut header = OocHeader {
             total_points,
             global_bmin: bmin,
@@ -196,6 +236,8 @@ impl OocWriter {
             header,
             blobs,
             attr_stride,
+            build_stride,
+            mask_collector: src.mask_collector.clone(),
             nodes,
             attr_nodes,
             node_cursor: AtomicU32::new(0),
@@ -242,7 +284,7 @@ impl OocWriter {
         if n > u32::MAX as u64 {
             return Err("A node holds more than 2^32 points".into());
         }
-        let stride = self.attr_stride as u64;
+        let stride = self.build_stride as u64;
         if attr.len() as u64 != n * stride {
             return Err(format!(
                 "Node {idx}: attribute bytes ({}) do not match {} points × stride {}",
@@ -291,61 +333,22 @@ impl OocWriter {
     /// table plus one run per source at that source's own stride — the
     /// padding to the longest source record exists only while building.
     fn write_multi_node(&self, idx: u32, xyz: &[Point3f], attr: &[u8]) -> Result<()> {
-        let n = xyz.len();
-        let in_stride = self.attr_stride as usize;
         let has_index = self.header.attr_flags & ATTR_FLAG_SOURCE_INDEX != 0;
-        let strides = &self.multi_strides;
-        let ns = strides.len();
-
-        let id_of = |i: usize| u16::from_le_bytes([attr[i * in_stride], attr[i * in_stride + 1]]) as usize;
-        let mut counts = vec![0usize; ns];
-        for i in 0..n {
-            let id = id_of(i);
-            if id >= ns || xyz[i].pad as usize != id {
-                return Err(format!("Node {idx}: point {i} has an invalid source id {id}"));
+        let stride = self.attr_stride as usize;
+        let work_stride = self.build_stride as usize;
+        let mut records = Vec::new();
+        let input = if self.mask_collector.is_some() {
+            records.reserve(xyz.len() * stride);
+            for record in attr.chunks_exact(work_stride) {
+                records.extend_from_slice(&record[..stride]);
             }
-            counts[id] += 1;
-        }
-        let runs: Vec<usize> = (0..ns).filter(|&s| counts[s] > 0).collect();
-
-        let header = RUN_HEADER_BYTES as usize + RUN_ENTRY_BYTES as usize * runs.len();
-        let mut first_pt = vec![0usize; ns];
-        let mut rec_at = vec![0usize; ns];
-        let (mut pt, mut at) = (0usize, header);
-        for &s in &runs {
-            first_pt[s] = pt;
-            rec_at[s] = at;
-            pt += counts[s];
-            at += counts[s] * strides[s] as usize;
-        }
-        let block_len = at;
-        if block_len % 8 != 0 || (block_len / 8) as u64 > u32::MAX as u64 {
-            return Err(format!("Node {idx}: attribute block too large ({block_len} B)"));
-        }
-
-        let mut block = vec![0u8; block_len];
-        block[0..4].copy_from_slice(&(runs.len() as u32).to_le_bytes());
-        for (r, &s) in runs.iter().enumerate() {
-            let e = RUN_HEADER_BYTES as usize + RUN_ENTRY_BYTES as usize * r;
-            block[e..e + 2].copy_from_slice(&(s as u16).to_le_bytes());
-            block[e + 4..e + 8].copy_from_slice(&(counts[s] as u32).to_le_bytes());
-        }
-        let mut out_xyz = vec![Point3f::default(); n];
-        let mut seen = vec![0usize; ns];
-        for i in 0..n {
-            let s = id_of(i);
-            let k = seen[s];
-            seen[s] += 1;
-            out_xyz[first_pt[s] + k] = xyz[i];
-            let m = strides[s] as usize;
-            let body = if has_index { m - 8 } else { m };
-            let src = &attr[i * in_stride..(i + 1) * in_stride];
-            let dst = &mut block[rec_at[s] + k * m..rec_at[s] + (k + 1) * m];
-            dst[..body].copy_from_slice(&src[..body]);
-            if has_index {
-                dst[body..].copy_from_slice(&src[in_stride - 8..]);
-            }
-        }
+            records.as_slice()
+        } else {
+            attr
+        };
+        let enc = encode_multi_node(idx, xyz, input, stride, &self.multi_strides, has_index)?;
+        let n = xyz.len();
+        let block_len = enc.block.len();
 
         let pt_bytes = n as u64 * POINT_BYTES;
         let pt_off = self.point_cursor.fetch_add(pt_bytes, Ordering::Relaxed);
@@ -353,14 +356,14 @@ impl OocWriter {
             return Err("More points written than the file declares (point region overflow)".into());
         }
         let mut buf = Vec::new();
-        points_to_bytes(&out_xyz, &mut buf);
+        points_to_bytes(&enc.xyz, &mut buf);
         write_at(&self.file, &buf, pt_off).map_err(|e| format!("I/O error writing {}: {e}", self.path.display()))?;
 
         let a_off = self.attr_cursor.fetch_add(block_len as u64, Ordering::Relaxed);
         if a_off + block_len as u64 > self.attr_region_end {
             return Err("Attribute region overflow".into());
         }
-        write_at(&self.file, &block, a_off).map_err(|e| format!("I/O error writing {}: {e}", self.path.display()))?;
+        write_at(&self.file, &enc.block, a_off).map_err(|e| format!("I/O error writing {}: {e}", self.path.display()))?;
 
         self.update_node(idx, |nd| {
             nd.data_offset = pt_off;
@@ -368,11 +371,15 @@ impl OocWriter {
         })?;
         let slot = self.attr_nodes.get(idx as usize).ok_or("Node index out of range")?;
         *lock(slot) = NodeAttrDesc { attr_offset: a_off, attr_count: n as u32, block_bytes8: (block_len / 8) as u32 };
+        if let Some(mask) = &self.mask_collector {
+            let flags = enc.order.iter().map(|&i| attr[i as usize * work_stride + stride]).collect();
+            mask.record(idx, flags);
+        }
         Ok(())
     }
 
-    /// Blob payload + directory, then header and index tables over the
-    /// reserved region (finalizeOutput).
+    /// Index tables, blobs and directory, packed with the payloads so the
+    /// file is as small as the format allows, then verified (finalizeOutput).
     pub fn finalize(mut self) -> Result<WriteSummary> {
         let point_end = self.point_cursor.load(Ordering::Relaxed);
         let attr_end = self.attr_cursor.load(Ordering::Relaxed);
@@ -395,108 +402,170 @@ impl OocWriter {
         let node_count = (self.node_cursor.load(Ordering::Relaxed) as usize).min(self.nodes.len());
         let io = |e: io::Error, what: &str, p: &Path| format!("I/O error writing {what} to {}: {e}", p.display());
 
-        let mut cursor = self.attr_region_end;
-        let mut dir = Vec::with_capacity(self.blobs.len());
+        // ── Layout: as small as the format allows ─────────────────────────
+        // The node table was reserved for an upper bound on the node count;
+        // the slack the real count leaves is filled with payloads taken from
+        // the end of the file (compact.rs), and the attribute table, the
+        // blobs and their directory go wherever the planner puts them. Only
+        // alignment padding (< 8 B after a piece) and a remainder of the
+        // slack no payload fits in can stay unused.
+        let mut descs: Vec<NodeDesc> = self.nodes[..node_count].iter().map(|s| *lock(s)).collect();
+        let has_table = self.header.attr_table_offset != 0;
+        let mut attrs: Vec<NodeAttrDesc> =
+            if has_table { self.attr_nodes[..node_count].iter().map(|s| *lock(s)).collect() } else { Vec::new() };
+        let fixed = if self.multi_strides.is_empty() { self.attr_stride as u64 } else { 0 };
+        let reserved = compact::align(HEADER_BYTES + node_count as u64 * NODE_DESC_BYTES);
+        let mut pieces = compact::node_pieces(&descs, &attrs, fixed);
+        let table_at = pieces.len();
+        if has_table {
+            pieces.push(compact::Piece { src: None, len: node_count as u64 * NODE_ATTR_BYTES });
+        }
+        let blob_at = pieces.len();
         for b in &self.blobs {
-            let e = BlobEntry { tag: b.tag, flags: b.flags, offset: cursor, size: b.data.len() as u64 };
-            if e.size > 0 {
-                write_at(&self.file, &b.data, cursor).map_err(|er| io(er, "metadata blob", &self.path))?;
-            }
-            cursor += e.size;
-            cursor = (cursor + 7) & !7u64;
-            dir.push(e);
+            pieces.push(compact::Piece { src: None, len: b.data.len() as u64 });
         }
-        if !dir.is_empty() {
-            self.header.blob_dir_offset = cursor;
-            self.header.blob_count = dir.len() as u32;
-            let mut bytes = Vec::with_capacity(dir.len() * BLOB_ENTRY_BYTES as usize);
-            for e in &dir {
-                e.write_to(&mut bytes);
-            }
-            write_at(&self.file, &bytes, cursor).map_err(|er| io(er, "blob directory", &self.path))?;
+        let dir_at = pieces.len();
+        if !self.blobs.is_empty() {
+            pieces.push(compact::Piece { src: None, len: self.blobs.len() as u64 * BLOB_ENTRY_BYTES });
         }
+        // A freshly written file may be moved whole (up to 1 GiB): the head
+        // slack is then closed even when no payload is small enough for it.
+        let payload: u64 = pieces.iter().filter(|p| p.src.is_some()).map(|p| p.len).sum();
+        let plan = compact::plan(reserved, &pieces, payload.min(1 << 30));
+        compact::apply(&self.file, &self.path, &pieces, &plan)?;
+        compact::set_node_offsets(&mut descs, &mut attrs, &pieces, &plan);
 
-        self.header.node_count = node_count as u32;
-        write_at(&self.file, &self.header.to_bytes(), 0).map_err(|er| io(er, "header", &self.path))?;
-
-        let mut table = Vec::with_capacity(node_count * NODE_DESC_BYTES as usize);
-        for slot in &self.nodes[..node_count] {
-            lock(slot).write_to(&mut table);
-        }
-        write_at(&self.file, &table, HEADER_BYTES).map_err(|er| io(er, "node table", &self.path))?;
-
-        if self.header.attr_table_offset != 0 {
+        if has_table {
+            self.header.attr_table_offset = plan.dst[table_at];
             let mut at = Vec::with_capacity(node_count * NODE_ATTR_BYTES as usize);
-            for slot in &self.attr_nodes[..node_count] {
-                lock(slot).write_to(&mut at);
+            for a in &attrs {
+                a.write_to(&mut at);
             }
             write_at(&self.file, &at, self.header.attr_table_offset)
                 .map_err(|er| io(er, "attribute table", &self.path))?;
         }
-        let file_bytes = self.file.metadata().map(|m| m.len()).unwrap_or(0);
-        Ok(WriteSummary { nodes: node_count as u64, points: self.header.total_points, file_bytes })
+        if !self.blobs.is_empty() {
+            let mut dir = Vec::with_capacity(self.blobs.len() * BLOB_ENTRY_BYTES as usize);
+            for (k, b) in self.blobs.iter().enumerate() {
+                let off = if b.data.is_empty() { 0 } else { plan.dst[blob_at + k] };
+                if !b.data.is_empty() {
+                    write_at(&self.file, &b.data, off).map_err(|er| io(er, "metadata blob", &self.path))?;
+                }
+                BlobEntry { tag: b.tag, flags: b.flags, offset: off, size: b.data.len() as u64 }.write_to(&mut dir);
+            }
+            self.header.blob_dir_offset = plan.dst[dir_at];
+            self.header.blob_count = self.blobs.len() as u32;
+            write_at(&self.file, &dir, self.header.blob_dir_offset).map_err(|er| io(er, "blob directory", &self.path))?;
+        }
+
+        self.header.node_count = node_count as u32;
+        write_at(&self.file, &self.header.to_bytes(), 0).map_err(|er| io(er, "header", &self.path))?;
+        let mut table = Vec::with_capacity(node_count * NODE_DESC_BYTES as usize);
+        for d in &descs {
+            d.write_to(&mut table);
+        }
+        write_at(&self.file, &table, HEADER_BYTES).map_err(|er| io(er, "node table", &self.path))?;
+        self.file.set_len(plan.end).map_err(|er| io(er, "the file length", &self.path))?;
+
+        // Every byte accounted for: no overlap, nothing past the end.
+        // (Structure only: a merge adds its source list afterwards.)
+        let layout = compact::check_layout(&crate::reader::OocFile::open_structure(&self.path)?)?;
+        let file_bytes = layout.file_bytes;
+        Ok(WriteSummary { nodes: node_count as u64, points: self.header.total_points, file_bytes, unused_bytes: layout.unused })
     }
 }
 
-/// Appends blobs to a finished .ooc file: the new payloads go where the blob
-/// directory was, followed by the old directory entries plus the new ones,
-/// and the header's directory offset and count are patched in place.
-///
-/// For metadata only known once the build is over (the merge's per-source
-/// point counts and bounding boxes). Everything before the old directory is
-/// left untouched, so a failure here leaves the points and the tree intact.
+/// A Multi node ready for the file: points regrouped by source and the
+/// attribute block (run table + runs), plus where each output point came from.
+pub struct MultiNode {
+    pub xyz: Vec<Point3f>,
+    pub block: Vec<u8>,
+    /// order[k] = index in the input of output point k.
+    pub order: Vec<u32>,
+}
+
+/// Regroups a node's points by source (stable) and encodes its attribute
+/// block as a run table followed by one run per source at that source's
+/// stored stride. Input records are `in_stride` bytes, padded to the longest
+/// source; with `has_index` their last 8 bytes are the source index.
+pub fn encode_multi_node(
+    idx: u32,
+    xyz: &[Point3f],
+    attr: &[u8],
+    in_stride: usize,
+    strides: &[u32],
+    has_index: bool,
+) -> Result<MultiNode> {
+    let n = xyz.len();
+    let ns = strides.len();
+    if attr.len() != n * in_stride {
+        return Err(format!("Node {idx}: attribute bytes do not match the point count"));
+    }
+    let id_of = |i: usize| u16::from_le_bytes([attr[i * in_stride], attr[i * in_stride + 1]]) as usize;
+    let mut counts = vec![0usize; ns];
+    for i in 0..n {
+        let id = id_of(i);
+        if id >= ns || xyz[i].pad as usize != id {
+            return Err(format!("Node {idx}: point {i} has an invalid source id {id}"));
+        }
+        if strides[id] as usize > in_stride {
+            return Err(format!("Node {idx}: source {id} record does not fit the padded record"));
+        }
+        counts[id] += 1;
+    }
+    let runs: Vec<usize> = (0..ns).filter(|&s| counts[s] > 0).collect();
+
+    let header = RUN_HEADER_BYTES as usize + RUN_ENTRY_BYTES as usize * runs.len();
+    let mut first_pt = vec![0usize; ns];
+    let mut rec_at = vec![0usize; ns];
+    let (mut pt, mut at) = (0usize, header);
+    for &s in &runs {
+        first_pt[s] = pt;
+        rec_at[s] = at;
+        pt += counts[s];
+        at += counts[s] * strides[s] as usize;
+    }
+    let block_len = at;
+    if block_len % 8 != 0 || (block_len / 8) as u64 > u32::MAX as u64 {
+        return Err(format!("Node {idx}: attribute block too large ({block_len} B)"));
+    }
+
+    let mut block = vec![0u8; block_len];
+    block[0..4].copy_from_slice(&(runs.len() as u32).to_le_bytes());
+    for (r, &s) in runs.iter().enumerate() {
+        let e = RUN_HEADER_BYTES as usize + RUN_ENTRY_BYTES as usize * r;
+        block[e..e + 2].copy_from_slice(&(s as u16).to_le_bytes());
+        block[e + 4..e + 8].copy_from_slice(&(counts[s] as u32).to_le_bytes());
+    }
+    let mut out_xyz = vec![Point3f::default(); n];
+    let mut order = vec![0u32; n];
+    let mut seen = vec![0usize; ns];
+    for i in 0..n {
+        let s = id_of(i);
+        let k = seen[s];
+        seen[s] += 1;
+        out_xyz[first_pt[s] + k] = xyz[i];
+        order[first_pt[s] + k] = i as u32;
+        let m = strides[s] as usize;
+        let body = if has_index { m - 8 } else { m };
+        let src = &attr[i * in_stride..(i + 1) * in_stride];
+        let dst = &mut block[rec_at[s] + k * m..rec_at[s] + (k + 1) * m];
+        dst[..body].copy_from_slice(&src[..body]);
+        if has_index {
+            dst[body..].copy_from_slice(&src[in_stride - 8..]);
+        }
+    }
+    Ok(MultiNode { xyz: out_xyz, block, order })
+}
+
+/// Adds blobs to a finished .ooc file — metadata only known once the build
+/// is over (the merge's per-source point counts and bounding boxes). The
+/// blobs and the directory are laid out again with the rest (compact.rs), so
+/// the file stays as compact as the writer left it; a compact file has its
+/// blob directory anywhere, not necessarily at the end.
 pub fn append_blobs(path: &Path, blobs: &[OocBlob]) -> Result<()> {
-    use std::io::Read;
     if blobs.is_empty() {
         return Ok(());
     }
-    let io = |e: io::Error| format!("I/O error appending metadata to {}: {e}", path.display());
-    let mut f = OpenOptions::new().read(true).write(true).open(path).map_err(io)?;
-    let len = f.metadata().map_err(io)?.len();
-    let mut hdr = [0u8; HEADER_BYTES as usize];
-    f.read_exact(&mut hdr).map_err(io)?;
-    let u32_at = |o: usize| u32::from_le_bytes([hdr[o], hdr[o + 1], hdr[o + 2], hdr[o + 3]]);
-    let u64_at = |o: usize| {
-        let mut b = [0u8; 8];
-        b.copy_from_slice(&hdr[o..o + 8]);
-        u64::from_le_bytes(b)
-    };
-    if u32_at(0) != OOC_MAGIC || u32_at(4) != OOC_VERSION {
-        return Err(format!("{} is not an OOC1 v3 file", path.display()));
-    }
-    const DIR_OFFSET_AT: usize = 104;
-    const DIR_COUNT_AT: usize = 112;
-    let old_off = u64_at(DIR_OFFSET_AT);
-    let old_count = u32_at(DIR_COUNT_AT) as u64;
-
-    let mut dir = Vec::new();
-    let mut cursor = if old_off != 0 && old_count != 0 {
-        let bytes = old_count * BLOB_ENTRY_BYTES;
-        if old_off.checked_add(bytes).map_or(true, |end| end > len) {
-            return Err(format!("{} has a blob directory past its end", path.display()));
-        }
-        dir.resize(bytes as usize, 0u8);
-        use std::io::{Seek, SeekFrom};
-        f.seek(SeekFrom::Start(old_off)).map_err(io)?;
-        f.read_exact(&mut dir).map_err(io)?;
-        old_off
-    } else {
-        (len + 7) & !7u64
-    };
-
-    for b in blobs {
-        let e = BlobEntry { tag: b.tag, flags: b.flags, offset: cursor, size: b.data.len() as u64 };
-        if e.size > 0 {
-            write_at(&f, &b.data, cursor).map_err(io)?;
-        }
-        cursor = (cursor + e.size + 7) & !7u64;
-        e.write_to(&mut dir);
-    }
-    write_at(&f, &dir, cursor).map_err(io)?;
-    f.set_len(cursor + dir.len() as u64).map_err(io)?;
-
-    let count = (dir.len() as u64 / BLOB_ENTRY_BYTES) as u32;
-    write_at(&f, &cursor.to_le_bytes(), DIR_OFFSET_AT as u64).map_err(io)?;
-    write_at(&f, &count.to_le_bytes(), DIR_COUNT_AT as u64).map_err(io)?;
-    Ok(())
+    compact::add_blobs(path, blobs).map(|_| ())
 }
