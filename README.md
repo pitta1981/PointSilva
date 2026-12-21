@@ -16,8 +16,8 @@ to render hundreds of millions of points in real time.
 
 GitHub **Releases** provides native archives for `ubuntu-latest`, `macos-latest`
 and `windows-latest`, including Qt/VTK, PDAL, ONNX Runtime CPU and the KPConv
-models with their JSON contracts. Extract the archive and run `bin/OocViewer`
-(Linux), `bin/OocViewer.exe` (Windows) or `OocViewer.app` (macOS). Select an ONNX
+models with their JSON contracts. Extract the archive and run `bin/PointSilvaStudio`
+(Linux), `bin/PointSilvaStudio.exe` (Windows) or `PointSilvaStudio.app` (macOS). Select an ONNX
 file from the included `models` directory when configuring AI classification.
 
 The Linux build requires a graphical desktop, OpenGL drivers and a glibc version

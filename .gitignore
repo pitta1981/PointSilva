@@ -82,3 +82,6 @@ bench/evict
 # Rust importer build output
 core/rust/ooc_import/target/
 __pycache__/
+
+# Claude working outputs (drafts, figures, tables)
+Claude outputs/
