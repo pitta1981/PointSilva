@@ -1296,6 +1296,7 @@ int main(int argc, char* argv[])
         if (!splash) return;
         splash->waitMinimum();
         splash->hide();
+        QApplication::processEvents();   // via dallo schermo prima che il dialogo si apra
     };
 
     if (!arg.isEmpty()) {

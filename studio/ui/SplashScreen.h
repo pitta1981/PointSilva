@@ -1,13 +1,17 @@
 #pragma once
 #include <QElapsedTimer>
-#include <QSplashScreen>
+#include <QPixmap>
+#include <QWidget>
 
 // ── Splash screen ────────────────────────────────────────────────────────────
 //   Shown as soon as the GUI starts, before the file chooser, for at least
 //   kSplashMinMs. It is always on top, so it hides by itself when a dialog
 //   opens; a native file panel is not a QDialog the application sees being
 //   shown, so the caller hides the splash before opening one.
-class SplashScreen : public QSplashScreen
+//
+//   Not a QSplashScreen: on macOS its show() blocks for a full second (Qt
+//   6.12) before anything appears, which is most of the start-up time.
+class SplashScreen : public QWidget
 {
     Q_OBJECT
 public:
@@ -26,12 +30,15 @@ public:
     // Returns when kSplashMinMs have passed since it first appeared.
     void waitMinimum();
 
+    // Closes it once `window`, already shown, is on screen.
+    void finish(QWidget* window);
+
 protected:
-    void drawContents(QPainter* p) override;
-    void mousePressEvent(QMouseEvent*) override {}   // the base class would hide it
+    void paintEvent(QPaintEvent*) override;
     bool eventFilter(QObject* obj, QEvent* ev) override;
 
 private:
+    QPixmap       art_;
     QElapsedTimer shown_;
     int           percent_ = -1;
     QString       message_;
