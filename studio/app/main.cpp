@@ -20,6 +20,7 @@
 #include "MacApp.h"
 #endif
 #include <QApplication>
+#include <QIcon>
 #include <QTextStream>
 #include <QSurfaceFormat>
 #include <QVTKOpenGLNativeWidget.h>
@@ -836,6 +837,14 @@ int main(int argc, char* argv[])
     app.setOrganizationName("PointSilva");
     app.setApplicationName("PointSilva Studio");
     app.setApplicationVersion(psver::version());
+    app.setDesktopFileName("pointsilva-studio");   // Linux: matches the .desktop file / icon
+    {
+        // Window, taskbar and Dock icon, from the sizes compiled into the binary.
+        QIcon icon;
+        for (int px : {16, 32, 48, 64, 128, 256, 512})
+            icon.addFile(QStringLiteral(":/branding/icons/pointsilva-%1.png").arg(px));
+        app.setWindowIcon(icon);
+    }
     migrateLegacySettings();
 
     // ── --importer rust|cpp ───────────────────────────────────────────────

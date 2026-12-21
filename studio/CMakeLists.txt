@@ -112,6 +112,31 @@ if(_branding)
         FILES ${_branding})
 endif()
 
+# ── Application icon ─────────────────────────────────────────────────────────
+#   Window / taskbar / Dock icon at run time (any platform): the PNGs are
+#   compiled in as :/branding/icons/pointsilva-<size>.png and main.cpp builds
+#   one QIcon from them. On top of that, each platform's file-level icon:
+#     Windows  .rc → PointSilvaStudio.ico, shown by Explorer for the .exe
+#     macOS    PointSilvaStudio.icns, copied into <app>/Contents/Resources
+#     Linux    installed into the hicolor theme + a .desktop file
+#              (cmake/Packaging.cmake)
+set(PS_ICON_DIR "${CMAKE_CURRENT_SOURCE_DIR}/branding")
+file(GLOB _icons CONFIGURE_DEPENDS "${PS_ICON_DIR}/icons/pointsilva-*.png")
+qt_add_resources(PointSilvaStudio studio_icons
+    PREFIX "/branding" BASE "${PS_ICON_DIR}" FILES ${_icons})
+if(WIN32)
+    target_sources(PointSilvaStudio PRIVATE "${PS_ICON_DIR}/PointSilvaStudio.rc")
+    set_source_files_properties("${PS_ICON_DIR}/PointSilvaStudio.rc" PROPERTIES
+        OBJECT_DEPENDS "${PS_ICON_DIR}/PointSilvaStudio.ico")
+elseif(APPLE)
+    set(PS_MACOS_ICON "${PS_ICON_DIR}/PointSilvaStudio.icns")
+    set_source_files_properties("${PS_MACOS_ICON}" PROPERTIES
+        MACOSX_PACKAGE_LOCATION Resources)
+    target_sources(PointSilvaStudio PRIVATE "${PS_MACOS_ICON}")
+    set_target_properties(PointSilvaStudio PROPERTIES
+        MACOSX_BUNDLE_ICON_FILE PointSilvaStudio.icns)
+endif()
+
 # The executable lands at the top of the build tree (<build>/PointSilvaStudio),
 # where the bench scripts and the docs expect it — not in <build>/studio/.
 if(NOT CMAKE_RUNTIME_OUTPUT_DIRECTORY)

@@ -24,6 +24,18 @@ install(TARGETS PointSilvaStudio BUNDLE DESTINATION . COMPONENT Runtime
 install(DIRECTORY "${CMAKE_SOURCE_DIR}/models" DESTINATION . COMPONENT Runtime
     FILES_MATCHING PATTERN "*.onnx" PATTERN "*.json")
 install(FILES "${CMAKE_SOURCE_DIR}/README.md" DESTINATION . COMPONENT Runtime)
+if(UNIX AND NOT APPLE)
+    # Launcher entry and icon theme, to be copied under ~/.local/share (or
+    # /usr/share) by whoever installs the archive.
+    set(_branding "${CMAKE_SOURCE_DIR}/studio/branding")
+    install(FILES "${_branding}/pointsilva-studio.desktop"
+        DESTINATION share/applications COMPONENT Runtime)
+    foreach(_size 16 32 48 64 128 256 512)
+        install(FILES "${_branding}/icons/pointsilva-${_size}.png"
+            DESTINATION share/icons/hicolor/${_size}x${_size}/apps
+            RENAME pointsilva-studio.png COMPONENT Runtime)
+    endforeach()
+endif()
 get_filename_component(_ort_prefix "${ONNXRUNTIME_INCLUDE_DIR}" DIRECTORY)
 install(FILES "${_ort_prefix}/LICENSE" "${_ort_prefix}/ThirdPartyNotices.txt"
     DESTINATION licenses/onnxruntime COMPONENT Runtime OPTIONAL)

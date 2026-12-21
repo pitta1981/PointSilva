@@ -60,6 +60,9 @@ set(CMAKE_AUTOMOC ON)
 if(APPLE)
     enable_language(OBJCXX)
 endif()
+if(WIN32)
+    enable_language(RC)   # studio/branding/PointSilvaStudio.rc: the .exe icon
+endif()
 
 # ── Qt 6 ────────────────────────────────────────────────────────────────────
 include(cmake/Dependencies.cmake)

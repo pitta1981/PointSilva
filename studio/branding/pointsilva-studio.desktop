@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=PointSilva Studio
+GenericName=Point cloud viewer
+Comment=View and process large point clouds
+Exec=PointSilvaStudio %F
+Icon=pointsilva-studio
+Terminal=false
+Categories=Graphics;Science;Geoscience;
+StartupWMClass=PointSilvaStudio
