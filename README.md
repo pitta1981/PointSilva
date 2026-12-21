@@ -33,12 +33,48 @@ git push origin v1.0.0
 
 **Actions → Build and release → Run workflow** builds downloadable artifacts
 without publishing a release. Pull requests do not trigger the workflows.
-Packaging uses CMake/CPack, with no custom Python scripts. To package locally,
-configure with `-DOOC_PACKAGE=ON`, build, then run `cpack --config
-build/CPackConfig.cmake -C Release -B dist` (use `build/app/CPackConfig.cmake`
-when the dependency superbuild is active). Packaging requires Qt ≥ 6.7, all
-format/AI dependencies and, on Linux, `patchelf`; a missing dependency stops
-configuration. The first build can take several hours; subsequent builds reuse
+The workflows call `build_unix.sh` (Linux/macOS) and `build_windows.ps1`
+(Windows). The same scripts prepare PDAL with pinned vcpkg ports, download a
+checksum-verified ONNX Runtime SDK, build the application and package it with
+CMake/CPack. VTK is built automatically when missing. Dependencies stay in
+`.deps/`, build output in `build-release/`, and archives in `dist/`.
+
+To reproduce a release locally, initialize the submodules and install Git,
+CMake, a C++20 compiler, Rust/Cargo and Qt **6.10.2** (including OpenGLWidgets).
+On Windows use the MSVC x64 Qt SDK and Visual Studio C++ tools. Set
+`QT_ROOT_DIR` to the Qt SDK directory containing `lib/cmake/Qt6`.
+
+Linux (Ubuntu) also needs:
+
+```bash
+sudo apt-get install build-essential ninja-build autoconf autoconf-archive automake libtool pkg-config patchelf libxerces-c-dev libgl1-mesa-dev libglu1-mesa-dev libxkbcommon-x11-0 libxcb-cursor0
+export QT_ROOT_DIR="$HOME/Qt/6.10.2/gcc_64"
+bash ./build_unix.sh
+```
+
+On macOS, install the Xcode command line tools and Homebrew prerequisites:
+
+```bash
+brew install ninja xerces-c libomp autoconf autoconf-archive automake libtool pkg-config
+export QT_ROOT_DIR="$HOME/Qt/6.10.2/macos"
+bash ./build_unix.sh
+```
+
+On Windows, from PowerShell:
+
+```powershell
+$env:QT_ROOT_DIR = 'C:/Qt/6.10.2/msvc2022_64'
+./build_windows.ps1
+```
+
+The default runs all phases. To run them separately, pass `dependencies`,
+`build` or `package` to the Unix script, or `-Phase dependencies`, `-Phase build`
+or `-Phase package` to the Windows script. GitHub Actions uses these phases to
+restore/save caches between steps. `BUILD_JOBS` defaults to 3; `BUILD_TYPE`
+defaults to Release and `VTK_VERSION` to 9.6.0. System tools and Qt must already
+be installed; the scripts do not run apt, brew or install Qt themselves.
+
+The first build can take several hours; subsequent builds reuse
 cached PDAL dependencies and the installed VTK libraries. VTK is saved after a
 complete installation even if the application build or packaging later fails.
 Its cache is specific to the OS, CPU architecture, runner image/toolchain, Qt

@@ -82,3 +82,7 @@ bench/evict
 # Rust importer build output
 core/rust/ooc_import/target/
 __pycache__/
+
+# Local release dependencies and archives
+.deps/
+dist/
