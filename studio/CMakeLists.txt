@@ -27,11 +27,14 @@ endif()
 set(STUDIO_SOURCES
     app/main.cpp
     app/MainWindow.cpp
+    app/PsVersion.cpp
     ui/AlignDialog.cpp
     ui/FlowProgressDialog.cpp
     ui/LassoOverlay.cpp
     ui/SourceCombo.cpp
     ui/SourceExportDialog.cpp
+    ui/SplashArt.cpp
+    ui/SplashScreen.cpp
     ui/ViewGizmo.cpp
     render/AttrColoring.cpp
     render/InteractorStyle.cpp
@@ -91,6 +94,20 @@ if(APPLE)
 endif()
 
 add_executable(PointSilvaStudio ${STUDIO_SOURCES})
+ps_add_version_info(PointSilvaStudio)
+
+# ── Branding (optional) ──────────────────────────────────────────────────────
+#   Splash / About picture and text font, compiled in as :/branding/… when they
+#   are there. Without them SplashArt draws a plain background and uses the
+#   system font.
+file(GLOB _branding CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/branding/*.png"
+    "${CMAKE_CURRENT_SOURCE_DIR}/branding/fonts/*.ttf")
+if(_branding)
+    qt_add_resources(PointSilvaStudio studio_branding
+        PREFIX "/branding" BASE "${CMAKE_CURRENT_SOURCE_DIR}/branding"
+        FILES ${_branding})
+endif()
 
 # The executable lands at the top of the build tree (<build>/PointSilvaStudio),
 # where the bench scripts and the docs expect it — not in <build>/studio/.

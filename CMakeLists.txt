@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(PointSilva LANGUAGES C CXX)
+project(PointSilva VERSION 1.0.0 LANGUAGES C CXX)
 
 # ── Layout ───────────────────────────────────────────────────────────────────
 #   PointSilva is two products built from one tree:
@@ -66,6 +66,7 @@ include(cmake/Dependencies.cmake)
 if(OOC_USING_SUPERBUILD)
     return()
 endif()
+include(cmake/PsVersion.cmake)
 find_package(Qt6 REQUIRED COMPONENTS Core Widgets Concurrent)
 
 # ── VTK 9.6 (Studio only) ─────────────────────────────────────────────────
