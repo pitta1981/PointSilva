@@ -80,5 +80,5 @@ bench/tools/
 bench/evict
 
 # Rust importer build output
-rust/ooc_import/target/
+core/rust/ooc_import/target/
 __pycache__/

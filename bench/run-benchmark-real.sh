@@ -36,7 +36,7 @@
 # richiedere molto tempo e banda. Lo script lo segnala ma non lo impedisce.
 #
 # ── Import OOC1: sempre --streaming ────────────────────────────────────────
-# `OocViewer --import` da riga di comando NON sceglie mai da solo la build
+# `PointSilvaStudio --import` da riga di comando NON sceglie mai da solo la build
 # out-of-core in base alla RAM disponibile — quell'euristica esiste solo nel
 # flusso della GUI. Senza --streaming, un dataset reale che non ci sta in RAM
 # va in OOM-kill A METÀ COSTRUZIONE, silenziosamente, lasciando un .ooc di
@@ -107,10 +107,10 @@ done
 # ── Trova l'eseguibile ───────────────────────────────────────────────────────
 VIEWER=""
 for d in build-rust build; do
-    [[ -x "$ROOT/$d/OocViewer" ]] && { VIEWER="$ROOT/$d/OocViewer"; break; }
+    [[ -x "$ROOT/$d/PointSilvaStudio" ]] && { VIEWER="$ROOT/$d/PointSilvaStudio"; break; }
 done
 if [[ -z "$VIEWER" ]]; then
-    echo "OocViewer non trovato. Compila prima, es.:" >&2
+    echo "PointSilvaStudio non trovato. Compila prima, es.:" >&2
     echo "  cmake -S '$ROOT' -B '$ROOT/build-rust' -DCMAKE_BUILD_TYPE=Release" >&2
     echo "  cmake --build '$ROOT/build-rust' -j8" >&2
     exit 1
@@ -204,7 +204,7 @@ evict_dataset_files() {
 ONLY_CSV=",$ONLY,"
 
 # fd 3, non stdin: i comandi lanciati dentro il loop (pdal, i converter,
-# OocViewer) non devono ereditare lo stdin del ciclo `read`.
+# PointSilvaStudio) non devono ereditare lo stdin del ciclo `read`.
 while IFS='|' read -r -u3 NAME SRC || [[ -n "${NAME:-}" ]]; do
     [[ -z "$NAME" || "$NAME" == \#* ]] && continue
     if [[ -n "$ONLY" && "$ONLY_CSV" != *",$NAME,"* ]]; then continue; fi

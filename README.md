@@ -1,8 +1,16 @@
-# OocViewer — Large Point Cloud Viewer
+# PointSilva — large point clouds, out of core
 
-Interactive desktop viewer for LiDAR/point cloud datasets of arbitrary size.
-Uses a greedy screen-space LOD system over an out-of-core octree to render
-hundreds of millions of points in real time.
+PointSilva is two products built from this repository:
+
+* **PointSilva Core** ([`core/`](core/)) — the library that reads, writes,
+  converts and serves point clouds: the OOC1 format, the Potree and COPC
+  backends, LAS/LAZ/E57 import and export.
+* **PointSilva Studio** ([`studio/`](studio/)) — the desktop application that
+  views and processes them, built on Core. The executable is `PointSilvaStudio`.
+
+Studio is an interactive viewer for LiDAR/point cloud datasets of arbitrary
+size. It uses a greedy screen-space LOD system over Core's out-of-core octree
+to render hundreds of millions of points in real time.
 
 ## Downloading a ready-to-run build
 
@@ -98,7 +106,7 @@ encoding is libE57Format's to choose.
 | `.e57` | When libE57Format is present (submodule, auto-built), lossless | When libE57Format is present |
 
 `.las` and `.e57` are imported by default by the **Rust importer**
-(`rust/ooc_import`, see [its README](rust/ooc_import/README.md)): a
+(`core/rust/ooc_import`, see [its README](core/rust/ooc_import/README.md)): a
 memory-safe re-implementation of the LAS/E57 readers and of the OOC1 writer
 that produces the same files as the C++ code. The C++ importer stays available
 with `--importer cpp` or `OOC_IMPORTER=cpp`, and always handles `.laz`.
@@ -150,8 +158,8 @@ Inputs must already share a coordinate system; no reprojection is performed.
   on top of the record, plus 8 with `--preserve-order`). The render payload
   stays 16 B/pt and is drawn exactly as any other file.
 
-Layout details: *Multi-source files* in [OocFormat.h](OocFormat.h) and
-[merge.rs](rust/ooc_import/src/merge.rs). `tests/check_merged_ooc.py` checks a
+Layout details: *Multi-source files* in [OocFormat.h](core/format/OocFormat.h) and
+[merge.rs](core/rust/ooc_import/src/merge.rs). `tests/check_merged_ooc.py` checks a
 merged file point by point against its sources.
 
 ### Adding data to an existing cloud, registered or not
@@ -221,38 +229,38 @@ cloud's in aligned exports and the original one in original exports.
 ## Command line
 
 ```bash
-OocViewer <file>                       # open (imports first if needed)
+PointSilvaStudio <file>                       # open (imports first if needed)
 
-OocViewer --import <src> [<out.ooc>] [--preserve-order] [--streaming]
+PointSilvaStudio --import <src> [<out.ooc>] [--preserve-order] [--streaming]
                                        # headless conversion to .ooc
 
-OocViewer --importer rust|cpp ...      # which importer handles .las/.e57
+PointSilvaStudio --importer rust|cpp ...      # which importer handles .las/.e57
                                        # (also: OOC_IMPORTER=rust|cpp)
 
-OocViewer --export <in.ooc> [<out.las|.laz|.e57>] [--no-order] [--source N]
+PointSilvaStudio --export <in.ooc> [<out.las|.laz|.e57>] [--no-order] [--source N]
                                        # write it back out (merged file: source N)
 
-OocViewer --export-sources <in.ooc> [--sources all|aligned|0,2,...]
+PointSilvaStudio --export-sources <in.ooc> [--sources all|aligned|0,2,...]
           [--format las|laz|e57] [--frame aligned|original]
           (--out-dir DIR | --out FILE | --combined FILE) [--no-matrix] [--no-order]
                                        # File → Export sources… headless
-OocViewer --export-sources-dialog <in.ooc>
+PointSilvaStudio --export-sources-dialog <in.ooc>
                                        # its dialog on its own
 
-OocViewer --merge <out.ooc> <src1> <src2> ... [--preserve-order] [--streaming]
+PointSilvaStudio --merge <out.ooc> <src1> <src2> ... [--preserve-order] [--streaming]
                                        # several .las/.e57 → one multi-source .ooc
 
-OocViewer --append <cloud.ooc> <src1> [<src2> ...] [--output <out.ooc>]
+PointSilvaStudio --append <cloud.ooc> <src1> [<src2> ...] [--output <out.ooc>]
           [--transform "m00 ... m33" | --transform-file M.txt]
                                        # add data to an existing cloud (moved by a rigid 4x4)
 
-OocViewer --align <ref.ooc> <data.ooc> [--pairs pairs.txt] [--out M.txt]
+PointSilvaStudio --align <ref.ooc> <data.ooc> [--pairs pairs.txt] [--out M.txt]
                                        # alignment window: pairs + G-ICP → matrix
-OocViewer --register <ref.ooc> <data.ooc> [--pairs pairs.txt] [--init M]
+PointSilvaStudio --register <ref.ooc> <data.ooc> [--pairs pairs.txt] [--init M]
           [--max-dist D] [--samples N] [--no-fine] [--out M.txt]
                                        # the same, headless
 
-OocViewer --bench <file> [<file2>] \
+PointSilvaStudio --bench <file> [<file2>] \
           [--repeat N] [--threads N] [--budget N|0] \
           [--first-frame N] [--first-frame-warm N] [--first-frame-level N] \
           [--file-order] [--priority-order] [--priority-spacing PX] \
@@ -262,8 +270,8 @@ OocViewer --bench <file> [<file2>] \
 A round trip, and the check that it was one:
 
 ```bash
-OocViewer --import scan.las scan.ooc --preserve-order
-OocViewer --export scan.ooc roundtrip.las
+PointSilvaStudio --import scan.las scan.ooc --preserve-order
+PointSilvaStudio --export scan.ooc roundtrip.las
 cmp scan.las roundtrip.las          # identical
 ```
 
@@ -329,9 +337,9 @@ both decoded the *same* cloud, so the timings are known to be measuring
 identical work:
 
 ```bash
-OocViewer --import scan.las scan.ooc
+PointSilvaStudio --import scan.las scan.ooc
 pdal pipeline copc.json                       # scan.las -> scan.copc.laz
-OocViewer --bench scan.ooc scan.copc.laz --repeat 3
+PointSilvaStudio --bench scan.ooc scan.copc.laz --repeat 3
 ```
 
 Every run additionally measures a *level-capped* first frame — replaying
@@ -368,6 +376,33 @@ box-based ratios are not local or surface densities. The point centroid is also
 computed in the background by reading all stored points; the operation can be
 cancelled and its reads contribute to subsequent session I/O metrics. Counts and
 the centroid include hidden points.
+
+## Source layout
+
+The code is split in two, along the line between *having* the points and
+*using* them:
+
+| Directory | Builds | Contents |
+|-----------|--------|----------|
+| [`core/`](core/) | PointSilva Core — static library `pointsilva_core` (CMake alias `PointSilva::Core`) | Reads, writes, converts and serves point clouds. Depends on Qt Core only: no VTK, no Qt Widgets. |
+| &nbsp;&nbsp;`base/` | | `ICloudSource` (the contract every backend serves points through), `SelectionResult`, `RigidTransform`, mmap / spill / threading helpers, build metrics |
+| &nbsp;&nbsp;`format/` | | OOC1: on-disk layout, reader and octree builder, per-point attributes, `.ooc1mask` flag sidecar |
+| &nbsp;&nbsp;`sources/` | | the other backends (Potree 1/2, COPC) and the factory that opens any of them by path |
+| &nbsp;&nbsp;`io/` | | import from LAS/LAZ/E57 (C++ readers and the Rust importer), export, multi-source export, E57 metadata |
+| &nbsp;&nbsp;`rust/ooc_import/` | | the Rust importer crate |
+| [`studio/`](studio/) | PointSilva Studio — executable `PointSilvaStudio` | Visualisation and processing, on top of Core. |
+| &nbsp;&nbsp;`app/` | | `main` (GUI and command line), `MainWindow`, macOS integration |
+| &nbsp;&nbsp;`ui/` | | dialogs and widgets |
+| &nbsp;&nbsp;`render/` | | LOD selection and drawing (VTK), interaction, colour by attribute, per-source view state |
+| &nbsp;&nbsp;`processing/` | | selection, neighbour search, noise filter, tree detection, KPConv classification, registration, statistics, density |
+| &nbsp;&nbsp;`benchmark/` | | the storage benchmark behind `--bench` |
+
+The dependency goes one way only. Core is compiled with its own include
+directories and nothing else, so a Core file that includes a Studio header
+does not build.
+
+The file format keeps its own name — OOC1, `.ooc` files, `OOC_*` build
+options and environment variables — independent of the product names.
 
 ## Requirements
 
@@ -407,7 +442,7 @@ git submodule update --init --recursive
 ## Building on Linux (Ubuntu 24.04)
 
 > **Note:** The VTK packages available in the Ubuntu APT repository are built
-> against Qt 5. OocViewer requires Qt 6, so VTK must be compiled from source.
+> against Qt 5. PointSilva Studio requires Qt 6, so VTK must be compiled from source.
 
 ### 1 — Install build tools and Qt 6
 
@@ -448,7 +483,7 @@ cmake --build /tmp/vtk-build --target install -j$(nproc)
 
 This takes 15–30 minutes. You can reuse the install across projects.
 
-### 3 — Configure and build OocViewer
+### 3 — Configure and build PointSilva
 
 ```bash
 cmake -S . -B build -G Ninja \
@@ -458,7 +493,7 @@ cmake -S . -B build -G Ninja \
 cmake --build build -j$(nproc)
 ```
 
-The executable is at `build/OocViewer`.
+The executable is at `build/PointSilvaStudio`.
 
 ---
 
@@ -496,7 +531,7 @@ Optional, for `.laz` support:
 C:\vcpkg\vcpkg install pdal --triplet x64-windows
 ```
 
-### 4 — Configure and build OocViewer
+### 4 — Configure and build PointSilva
 
 Open a **Developer Command Prompt for VS 2022** (or any terminal where `cl.exe`
 is in PATH), then:
@@ -510,7 +545,7 @@ cmake -S . -B build ^
 cmake --build build --config Release -j %NUMBER_OF_PROCESSORS%
 ```
 
-The executable is at `build\Release\OocViewer.exe`.
+The executable is at `build\Release\PointSilvaStudio.exe`.
 
 ---
 
@@ -543,7 +578,7 @@ cmake --build build --config Release
 The defaults are QtBase 6.10.1, VTK 9.6.0 and Xerces-C++ 3.3.0. Only required
 VTK modules are enabled. Downloads, build trees and installations are kept
 under `build/_deps`; the application sub-build is under `build/app`. The
-executable remains `build/Release/OocViewer.exe` with Visual Studio, including
+executable remains `build/Release/PointSilvaStudio.exe` with Visual Studio, including
 its runtime DLLs and Qt plugins. Single-configuration generators put it directly
 in `build`.
 
@@ -570,6 +605,7 @@ to complete upstream source trees for the missing libraries.
 |--------|---------|-------------|
 | `OOC_ENABLE_OPENMP` | `ON` | Parallel acceleration for the OOC builder |
 | `OOC_RUST_IMPORTER` | `ON` | Build the Rust LAS/E57 importer when `cargo` is found |
+| `OOC_BUILD_TESTS` | `ON` | Build the C++ unit tests (`ctest --test-dir build`) |
 | `OOC_FETCH_DEPENDENCIES` | `ON` | Download/build missing Qt, VTK and Xerces |
 | `OOC_DEPS_ROOT` | `build/_deps` | Dependency sources, build trees and installations |
 | `OOC_DEPS_JOBS` | `2` | Parallel compilation jobs per dependency |

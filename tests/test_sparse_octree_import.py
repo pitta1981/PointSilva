@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Regression test: python3 tests/test_sparse_octree_import.py build/OocViewer"""
+"""Regression test: python3 tests/test_sparse_octree_import.py build/PointSilvaStudio"""
 
 import os
 from pathlib import Path

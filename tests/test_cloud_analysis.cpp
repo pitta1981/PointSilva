@@ -1,4 +1,4 @@
-#include "../CloudAnalysis.h"
+#include "CloudAnalysis.h"
 
 #include <cassert>
 #include <limits>

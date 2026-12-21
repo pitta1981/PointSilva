@@ -36,7 +36,7 @@ configure_file("${CMAKE_CURRENT_LIST_DIR}/DeployMsvcRuntime.cmake.in"
                "${CMAKE_CURRENT_BINARY_DIR}/DeployMsvcRuntime.cmake.in" @ONLY)
 file(GENERATE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/DeployMsvcRuntime-$<CONFIG>.cmake"
     INPUT "${CMAKE_CURRENT_BINARY_DIR}/DeployMsvcRuntime.cmake.in")
-add_custom_command(TARGET OocViewer POST_BUILD
+add_custom_command(TARGET PointSilvaStudio POST_BUILD
     COMMAND "${CMAKE_COMMAND}" -P
         "${CMAKE_CURRENT_BINARY_DIR}/DeployMsvcRuntime-$<CONFIG>.cmake"
     COMMENT "Deploying MSVC runtime DLLs and Qt plugins"

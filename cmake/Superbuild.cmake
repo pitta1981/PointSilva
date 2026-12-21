@@ -170,7 +170,7 @@ foreach(_var IN ITEMS Qt6_DIR VTK_DIR E57Format_DIR LAZPERF_DIR PDAL_DIR
     endif()
 endforeach()
 string(REPLACE ";" "|" _search_prefixes "${_prefixes}")
-ExternalProject_Add(OocViewer
+ExternalProject_Add(PointSilvaStudio
     SOURCE_DIR "${CMAKE_SOURCE_DIR}" BINARY_DIR "${CMAKE_BINARY_DIR}/app"
     STAMP_DIR "${OOC_DEPS_ROOT}/stamps/app"
     DOWNLOAD_COMMAND "" UPDATE_COMMAND ""

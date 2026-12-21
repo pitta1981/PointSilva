@@ -1,5 +1,25 @@
 cmake_minimum_required(VERSION 3.20)
-project(OocViewer LANGUAGES C CXX)
+project(PointSilva LANGUAGES C CXX)
+
+# ── Layout ───────────────────────────────────────────────────────────────────
+#   PointSilva is two products built from one tree:
+#
+#   core/    PointSilva Core — the point-cloud architecture: the OOC1 format,
+#            the other ICloudSource backends (Potree 1/2, COPC), import from
+#            LAS/LAZ/E57 (C++ and Rust), export, append, sidecars. Built as
+#            the static library `pointsilva_core` (alias PointSilva::Core):
+#            Qt Core only — no VTK, no Qt Widgets — so it can be linked by a
+#            command-line tool or a service as well as by the application.
+#   studio/  PointSilva Studio — the application: rendering and LOD (VTK),
+#            interaction, UI, and the processing that runs on a loaded cloud
+#            (selection, filters, classification, registration, statistics).
+#            Built as the executable `PointSilvaStudio`, linked against Core.
+#
+#   The dependency only goes one way: Core sees its own headers and nothing
+#   of Studio, so an include across the line fails to compile.
+#
+#   This file holds what both share: build type, language level, and the
+#   third-party packages (found or built once, here).
 option(OOC_PACKAGE "Enable ready-to-run CPack archives" OFF)
 if(OOC_PACKAGE AND UNIX AND NOT APPLE)
     set(QT_DEPLOY_USE_PATCHELF ON)
@@ -46,7 +66,7 @@ if(OOC_USING_SUPERBUILD)
 endif()
 find_package(Qt6 REQUIRED COMPONENTS Core Widgets Concurrent)
 
-# ── VTK 9.6 ─────────────────────────────────────────────────────────────────
+# ── VTK 9.6 (Studio only) ─────────────────────────────────────────────────
 find_package(VTK 9.0 REQUIRED COMPONENTS
     CommonCore CommonDataModel
     RenderingCore RenderingOpenGL2
@@ -214,21 +234,12 @@ target_include_directories(OocViewer PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 # Unix). Qt already pulls it in transitively, but link it explicitly to be safe.
 find_package(Threads REQUIRED)
 
-target_link_libraries(OocViewer PRIVATE
-    Qt6::Core Qt6::Widgets Qt6::Concurrent
-    ${VTK_LIBRARIES}
-    Threads::Threads
-)
-
-if(ONNXRUNTIME_INCLUDE_DIR AND ONNXRUNTIME_LIBRARY)
-    target_include_directories(OocViewer PRIVATE ${ONNXRUNTIME_INCLUDE_DIR})
-    target_link_libraries(OocViewer PRIVATE ${ONNXRUNTIME_LIBRARY})
-    target_compile_definitions(OocViewer PRIVATE HAVE_ONNXRUNTIME)
-endif()
-vtk_module_autoinit(TARGETS OocViewer MODULES ${VTK_LIBRARIES})
-
-# ── Optional: OpenMP acceleration for OOC build ─────────────────────────────
+# ── Optional: OpenMP acceleration ────────────────────────────────────────────
+#   Used by the octree build and the readers (Core) and by TressDetector
+#   (Studio). Each target links OpenMP::OpenMP_CXX itself when
+#   OOC_HAVE_OPENMP is set.
 option(OOC_ENABLE_OPENMP "Enable OpenMP acceleration for OOC build" ON)
+set(OOC_HAVE_OPENMP FALSE)
 if(OOC_ENABLE_OPENMP)
     if(APPLE)
         # Apple Clang ships without OpenMP; wire up Homebrew's libomp manually.
@@ -257,7 +268,7 @@ if(OOC_ENABLE_OPENMP)
     find_package(OpenMP QUIET)
     if(OpenMP_CXX_FOUND)
         message(STATUS "OpenMP support: YES")
-        target_link_libraries(OocViewer PRIVATE OpenMP::OpenMP_CXX)
+        set(OOC_HAVE_OPENMP TRUE)
     else()
         message(STATUS "OpenMP support: NO  (OpenMP not found; using single-thread fallback)")
     endif()
@@ -265,7 +276,29 @@ else()
     message(STATUS "OpenMP support: OFF (using single-thread fallback)")
 endif()
 
-# ── Optional: E57 support ────────────────────────────────────────────────────
+# ── Optional: COPC / LAZ via laz-perf (Core) ──────────────────────────────
+# COPC (https://copc.io) is LAZ 1.4 carrying its own octree hierarchy, so it can
+# be viewed in place with no import step. Reading one node means decoding one
+# LAZ chunk, which needs a chunk-level decompressor: PDAL does not expose one
+# (its lazperf copy is private), so laz-perf is used directly.
+# Prefer a system-installed LAZPERF; fall back to the bundled submodule.
+# If the submodule is missing: git submodule update --init --recursive
+find_package(LAZPERF QUIET)
+if(LAZPERF_FOUND)
+    set(OOC_COPC_LIB LAZPERF::lazperf)
+    message(STATUS "COPC support: YES (system laz-perf)")
+elseif(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/external/laz-perf/cpp/CMakeLists.txt")
+    message(STATUS "COPC support: YES (building laz-perf from submodule)")
+    set(WITH_TESTS      OFF CACHE BOOL "" FORCE)   # its tests download a fixture
+    set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE) # static: no runtime dep to ship
+    add_subdirectory(external/laz-perf EXCLUDE_FROM_ALL)
+    set(OOC_COPC_LIB lazperf)
+else()
+    set(OOC_COPC_LIB "")
+    message(STATUS "COPC support: NO  (run: git submodule update --init --recursive)")
+endif()
+
+# ── Optional: E57 support (Core) ──────────────────────────────────────────
 # Prefer a system-installed libE57Format; fall back to the bundled submodule.
 # If the submodule is missing: git submodule update --init --recursive
 find_package(E57Format QUIET)
@@ -278,87 +311,37 @@ if(NOT E57Format_FOUND AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/external/libE57Fo
 endif()
 if(E57Format_FOUND)
     message(STATUS "E57 support:  YES")
-    target_link_libraries(OocViewer PRIVATE E57Format)
-    target_compile_definitions(OocViewer PRIVATE HAVE_E57)
 else()
     message(STATUS "E57 support:  NO  (run: git submodule update --init --recursive)")
 endif()
 
-# ── Optional: LAZ support via PDAL ───────────────────────────────────────────
+# ── Optional: LAZ support via PDAL (Core) ─────────────────────────────────
 # Install PDAL: https://pdal.io  (or: apt install libpdal-dev)
 # NOTE: PDAL loads the entire file into RAM; use direct LAS reader for large .las
 find_package(PDAL QUIET)
 if(PDAL_FOUND)
     message(STATUS "PDAL support: YES (LAZ enabled)")
-    target_link_libraries(OocViewer PRIVATE ${PDAL_LIBRARIES})
-    target_include_directories(OocViewer PRIVATE ${PDAL_INCLUDE_DIRS})
-    target_compile_definitions(OocViewer PRIVATE HAVE_PDAL)
 else()
     message(STATUS "PDAL support: NO  (install PDAL to enable .laz reading)")
 endif()
 
-# ── Optional: memory-safe Rust importer (LAS / E57 → OOC1) ───────────────────
-# rust/ooc_import re-implements the LAS and E57 readers and the OOC1 v3 writer
-# (in-memory and streaming octree build) in Rust, behind a small C ABI. It is
-# built by cargo as a static library and linked in; RustImporter.cpp is the
-# C++ side. At run time it is the default for .las/.e57 and can be switched
-# off with OOC_IMPORTER=cpp or --importer cpp; LAZ always uses the C++ path.
-option(OOC_RUST_IMPORTER "Build the memory-safe Rust LAS/E57 importer" ON)
-set(_rust_importer FALSE)
-if(OOC_RUST_IMPORTER)
-    find_program(CARGO_EXECUTABLE cargo HINTS "$ENV{HOME}/.cargo/bin" /opt/homebrew/bin /usr/local/bin)
-    if(CARGO_EXECUTABLE)
-        set(_rs_dir        "${CMAKE_CURRENT_SOURCE_DIR}/rust/ooc_import")
-        set(_rs_target_dir "${CMAKE_BINARY_DIR}/rust-target")
-        if(CMAKE_BUILD_TYPE STREQUAL "Debug")
-            set(_rs_profile debug)
-            set(_rs_flags "")
-        else()
-            set(_rs_profile release)
-            set(_rs_flags "--release")
-        endif()
-        if(MSVC)
-            set(_rs_lib "${_rs_target_dir}/${_rs_profile}/ooc_import.lib")
-        else()
-            set(_rs_lib "${_rs_target_dir}/${_rs_profile}/libooc_import.a")
-        endif()
-        set(_rs_env "CARGO_TARGET_DIR=${_rs_target_dir}")
-        if(APPLE AND CMAKE_OSX_DEPLOYMENT_TARGET)
-            list(APPEND _rs_env "MACOSX_DEPLOYMENT_TARGET=${CMAKE_OSX_DEPLOYMENT_TARGET}")
-        endif()
-        file(GLOB_RECURSE _rs_sources CONFIGURE_DEPENDS "${_rs_dir}/src/*.rs")
-        add_custom_command(
-            OUTPUT  "${_rs_lib}"
-            COMMAND ${CMAKE_COMMAND} -E env --unset=MAKEFLAGS --unset=MFLAGS ${_rs_env}
-                    "${CARGO_EXECUTABLE}" build ${_rs_flags} --lib
-                    --manifest-path "${_rs_dir}/Cargo.toml"
-            DEPENDS ${_rs_sources} "${_rs_dir}/Cargo.toml" "${_rs_dir}/Cargo.lock"
-            COMMENT "Building the Rust importer (cargo ${_rs_profile})"
-            USES_TERMINAL
-            VERBATIM)
-        add_custom_target(ooc_import_rs DEPENDS "${_rs_lib}")
-        add_dependencies(OocViewer ooc_import_rs)
-        target_include_directories(OocViewer PRIVATE "${_rs_dir}/include")
-        target_link_libraries(OocViewer PRIVATE "${_rs_lib}")
-        if(APPLE)
-            target_link_libraries(OocViewer PRIVATE iconv)
-        elseif(WIN32)
-            target_link_libraries(OocViewer PRIVATE ws2_32 userenv ntdll bcrypt advapi32)
-        else()
-            target_link_libraries(OocViewer PRIVATE dl m)
-        endif()
-        target_compile_definitions(OocViewer PRIVATE HAVE_RUST_IMPORTER)
-        set(_rust_importer TRUE)
-        message(STATUS "Rust importer: YES (${CARGO_EXECUTABLE}, ${_rs_profile})")
-    else()
-        message(STATUS "Rust importer: NO  (cargo not found — https://rustup.rs)")
-    endif()
-else()
-    message(STATUS "Rust importer: OFF")
-endif()
+# ── The two halves ───────────────────────────────────────────────────────────
+add_subdirectory(core)
+add_subdirectory(studio)
 
-if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
-    include(cmake/DeployMsvc.cmake)
+# ── Tests ────────────────────────────────────────────────────────────────────
+#   ctest --test-dir <build>
+option(OOC_BUILD_TESTS "Build the C++ unit tests" ON)
+if(OOC_BUILD_TESTS)
+    enable_testing()
+    add_executable(test_cloud_analysis
+        tests/test_cloud_analysis.cpp
+        studio/processing/CloudAnalysis.cpp)
+    target_include_directories(test_cloud_analysis PRIVATE studio/processing)
+    target_link_libraries(test_cloud_analysis PRIVATE PointSilva::Core)
+    # The test relies on assert(): keep it active in Release builds too.
+    target_compile_options(test_cloud_analysis PRIVATE -UNDEBUG)
+    add_test(NAME cloud_analysis COMMAND test_cloud_analysis)
 endif()
 
 message(STATUS "")
