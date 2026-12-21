@@ -75,7 +75,10 @@ jobs:
           EOF_TRIPLET
           case "$RUNNER_OS" in
             Linux) echo 'set(VCPKG_CMAKE_SYSTEM_NAME Linux)' >> .deps/triplets/release.cmake ;;
-            macOS) echo 'set(VCPKG_CMAKE_SYSTEM_NAME Darwin)' >> .deps/triplets/release.cmake ;;
+            macOS)
+              echo 'set(VCPKG_CMAKE_SYSTEM_NAME Darwin)' >> .deps/triplets/release.cmake
+              echo 'set(VCPKG_LINKER_FLAGS "-Wl,-headerpad_max_install_names")' >> .deps/triplets/release.cmake
+              ;;
           esac
           workspace="$GITHUB_WORKSPACE"
           if [ "$RUNNER_OS" = Windows ]; then workspace="$(pwd -W)"; fi
