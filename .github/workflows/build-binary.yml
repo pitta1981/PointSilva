@@ -15,6 +15,9 @@ jobs:
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 360
     env:
+      QT_VERSION: '6.10.2'
+      VTK_VERSION: '9.6.0'
+      BUILD_TYPE: Release
       VCPKG_BINARY_SOURCES: clear;files,${{ github.workspace }}/.cache/vcpkg,readwrite
     steps:
       - uses: actions/checkout@v4
@@ -34,7 +37,7 @@ jobs:
 
       - uses: jurplel/install-qt-action@v4
         with:
-          version: '6.10.2'
+          version: ${{ env.QT_VERSION }}
           cache: true
 
       - uses: actions/checkout@v4
@@ -72,7 +75,10 @@ jobs:
           EOF_TRIPLET
           case "$RUNNER_OS" in
             Linux) echo 'set(VCPKG_CMAKE_SYSTEM_NAME Linux)' >> .deps/triplets/release.cmake ;;
-            macOS) echo 'set(VCPKG_CMAKE_SYSTEM_NAME Darwin)' >> .deps/triplets/release.cmake ;;
+            macOS)
+              echo 'set(VCPKG_CMAKE_SYSTEM_NAME Darwin)' >> .deps/triplets/release.cmake
+              echo 'set(VCPKG_LINKER_FLAGS "-Wl,-headerpad_max_install_names")' >> .deps/triplets/release.cmake
+              ;;
           esac
           workspace="$GITHUB_WORKSPACE"
           if [ "$RUNNER_OS" = Windows ]; then workspace="$(pwd -W)"; fi
@@ -100,6 +106,15 @@ jobs:
           path: .cache/vcpkg
           key: ${{ steps.pdal-cache.outputs.cache-primary-key }}
 
+      - name: Upload vcpkg failure logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vcpkg-logs-${{ runner.os }}-${{ runner.arch }}
+          path: .deps/vcpkg/buildtrees/**/*.log
+          include-hidden-files: true
+          retention-days: 7
+
       - name: Install native ONNX Runtime SDK
         shell: bash
         run: |
@@ -121,22 +136,48 @@ jobs:
           if [ "$RUNNER_OS" = Windows ]; then workspace="$(pwd -W)"; fi
           echo "ONNXRUNTIME_ROOT=$workspace/.deps/onnxruntime-$sdk-1.23.2" >> "$GITHUB_ENV"
 
+      - name: Identify VTK cache toolchain
+        id: vtk-toolchain
+        shell: bash
+        run: |
+          if [ -z "${ImageVersion:-}" ]; then exit 0; fi
+          printf '%s\n' "$ImageOS" "$ImageVersion" "$GITHUB_WORKSPACE" "$QT_ROOT_DIR" "$(cmake --version)" > .deps/vtk-toolchain.txt
+          fingerprint="$(cmake -E sha256sum .deps/vtk-toolchain.txt)"
+          echo "id=${fingerprint%% *}" >> "$GITHUB_OUTPUT"
+
+      - name: Restore installed VTK
+        if: steps.vtk-toolchain.outputs.id != ''
+        id: vtk-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: build-release/_deps/install/vtk-${{ env.VTK_VERSION }}
+          key: vtk-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.BUILD_TYPE }}-qt${{ env.QT_VERSION }}-vtk${{ env.VTK_VERSION }}-${{ steps.vtk-toolchain.outputs.id }}-${{ hashFiles('cmake/Superbuild.cmake', 'cmake/Dependencies.cmake') }}
+
       - name: Configure
         shell: bash
         run: |
           cargo --version
-          cmake -S . -B build-release -DCMAKE_BUILD_TYPE=Release -DOOC_DEPS_JOBS=3 -DOOC_PACKAGE=ON \
-            -DCMAKE_PREFIX_PATH="$OOC_PDAL_PREFIX;$QT_ROOT_DIR" -DQt6_DIR="$QT_ROOT_DIR/lib/cmake/Qt6"
+          cmake -S . -B build-release -DCMAKE_BUILD_TYPE="$BUILD_TYPE" -DOOC_DEPS_JOBS=3 -DOOC_PACKAGE=ON -DOOC_VTK_VERSION="$VTK_VERSION" \
+            -DCMAKE_PREFIX_PATH="$OOC_PDAL_PREFIX;$QT_ROOT_DIR;$GITHUB_WORKSPACE/build-release/_deps/install/vtk-$VTK_VERSION" \
+            -DQt6_DIR="$QT_ROOT_DIR/lib/cmake/Qt6"
 
       - name: Build
-        run: cmake --build build-release --config Release --parallel 3
+        run: cmake --build build-release --config ${{ env.BUILD_TYPE }} --parallel 3
+
+      # ExternalProject writes the install stamp only after a complete installation.
+      - name: Save installed VTK even if the application build failed
+        if: always() && steps.vtk-cache.outputs.cache-primary-key != '' && steps.vtk-cache.outputs.cache-hit != 'true' && hashFiles('build-release/_deps/stamps/ooc-vtk/**/ooc-vtk-install') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: build-release/_deps/install/vtk-${{ env.VTK_VERSION }}
+          key: ${{ steps.vtk-cache.outputs.cache-primary-key }}
 
       - name: Create native archive with CPack
         shell: bash
         run: |
           config=build-release/CPackConfig.cmake
           if [ ! -f "$config" ]; then config=build-release/app/CPackConfig.cmake; fi
-          cpack --config "$config" -C Release -B dist
+          cpack --config "$config" -C "$BUILD_TYPE" -B dist
 
       - uses: actions/upload-artifact@v4
         with:

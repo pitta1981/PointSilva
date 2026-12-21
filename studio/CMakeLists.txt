@@ -17,6 +17,13 @@
 #
 #   Reaches the data only through PointSilva Core (linked below).
 
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+    cmake_minimum_required(VERSION 3.20)
+    project(PointSilvaStudio LANGUAGES NONE)
+    message(FATAL_ERROR
+        "Configure from the repository root, not studio/: cmake -S .. -B ../build")
+endif()
+
 set(STUDIO_SOURCES
     app/main.cpp
     app/MainWindow.cpp
@@ -87,8 +94,10 @@ add_executable(PointSilvaStudio ${STUDIO_SOURCES})
 
 # The executable lands at the top of the build tree (<build>/PointSilvaStudio),
 # where the bench scripts and the docs expect it — not in <build>/studio/.
-set_target_properties(PointSilvaStudio PROPERTIES
-    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+if(NOT CMAKE_RUNTIME_OUTPUT_DIRECTORY)
+    set_target_properties(PointSilvaStudio PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+endif()
 
 target_include_directories(PointSilvaStudio PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/app"

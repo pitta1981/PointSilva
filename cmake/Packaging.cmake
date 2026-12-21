@@ -40,11 +40,12 @@ if(WIN32)
         DESTINATION ${CMAKE_INSTALL_BINDIR} COMPONENT Runtime OPTIONAL)
 else()
     if(APPLE)
+        get_filename_component(_qt_libdir "${Qt6_DIR}/../.." ABSOLUTE)
         get_filename_component(_vtk_libdir "${VTK_DIR}/../.." ABSOLUTE)
         get_filename_component(_xerces_libdir "${XercesC_LIBRARY_RELEASE}" DIRECTORY)
         qt_generate_deploy_app_script(TARGET PointSilvaStudio OUTPUT_SCRIPT _deploy NO_TRANSLATIONS
             DEPLOY_TOOL_OPTIONS "-libpath=$ENV{OOC_PDAL_PREFIX}/lib" "-libpath=${_ort_prefix}/lib"
-                "-libpath=${_vtk_libdir}" "-libpath=${_xerces_libdir}")
+                "-libpath=${_vtk_libdir}" "-libpath=${_xerces_libdir}" "-libpath=${_qt_libdir}")
     else()
         # Override Qt's system-directory exclusions: ship linked libraries apart
         # from glibc and the loader, which must come from the user's Linux system.
@@ -79,8 +80,9 @@ else()
             include(BundleUtilities)
             set(_app "${CMAKE_INSTALL_PREFIX}/PointSilvaStudio.app")
             file(GLOB_RECURSE _plugins "${_app}/Contents/PlugIns/*.dylib")
+            # Qt 6 framework IDs use @rpath; search the bundle before the SDK.
             fixup_bundle("${_app}" "${_plugins}"
-                "$ENV{OOC_PDAL_PREFIX}/lib;@_ort_prefix@/lib;@_vtk_libdir@;@_xerces_libdir@")
+                "${_app}/Contents/Frameworks;@_qt_libdir@;$ENV{OOC_PDAL_PREFIX}/lib;@_ort_prefix@/lib;@_vtk_libdir@;@_xerces_libdir@")
             execute_process(COMMAND codesign --force --deep --sign - "${_app}"
                 COMMAND_ERROR_IS_FATAL ANY)
         ]] _fix_bundle @ONLY)
