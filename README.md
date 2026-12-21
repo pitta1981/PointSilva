@@ -39,7 +39,11 @@ build/CPackConfig.cmake -C Release -B dist` (use `build/app/CPackConfig.cmake`
 when the dependency superbuild is active). Packaging requires Qt ≥ 6.7, all
 format/AI dependencies and, on Linux, `patchelf`; a missing dependency stops
 configuration. The first build can take several hours; subsequent builds reuse
-cached PDAL dependencies.
+cached PDAL dependencies and the installed VTK libraries. VTK is saved after a
+complete installation even if the application build or packaging later fails.
+Its cache is specific to the OS, CPU architecture, runner image/toolchain, Qt
+and VTK versions, build configuration and dependency build settings. Changes
+to application code or packaging alone do not invalidate it.
 
 ## Storage backends
 
