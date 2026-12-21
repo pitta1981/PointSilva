@@ -1,0 +1,148 @@
+name: Build binary
+
+on:
+  workflow_call:
+    inputs:
+      runner:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 360
+    env:
+      VCPKG_BINARY_SOURCES: clear;files,${{ github.workspace }}/.cache/vcpkg,readwrite
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Install Linux build tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build autoconf autoconf-archive automake libtool pkg-config patchelf libxerces-c-dev libgl1-mesa-dev libglu1-mesa-dev libxkbcommon-x11-0 libxcb-cursor0
+
+      - name: Install macOS build tools
+        if: runner.os == 'macOS'
+        run: brew install ninja xerces-c libomp autoconf autoconf-archive automake libtool pkg-config
+
+      - uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.8.3'
+          cache: true
+
+      - uses: actions/checkout@v4
+        with:
+          repository: microsoft/vcpkg
+          ref: '2025.10.17'
+          path: .deps/vcpkg
+          persist-credentials: false
+
+      - name: Use fixed upstream json-schema-validator port
+        shell: bash
+        run: |
+          git -C .deps/vcpkg fetch --depth 1 origin c6ce9a33bfc559512901ccf71bcfdc947ae34f63
+          git -C .deps/vcpkg checkout FETCH_HEAD -- ports/json-schema-validator
+
+      - uses: actions/cache/restore@v4
+        id: pdal-cache
+        with:
+          path: .cache/vcpkg
+          key: pdal-2025.10.17-${{ runner.os }}-${{ runner.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            pdal-2025.10.17-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Configure native PDAL dependencies
+        shell: bash
+        run: |
+          mkdir -p .cache/vcpkg .deps/triplets
+          arch=x64
+          if [ "$RUNNER_ARCH" = ARM64 ]; then arch=arm64; fi
+          cat > .deps/triplets/release.cmake <<EOF_TRIPLET
+          set(VCPKG_TARGET_ARCHITECTURE $arch)
+          set(VCPKG_CRT_LINKAGE dynamic)
+          set(VCPKG_LIBRARY_LINKAGE dynamic)
+          set(VCPKG_BUILD_TYPE release)
+          EOF_TRIPLET
+          case "$RUNNER_OS" in
+            Linux) echo 'set(VCPKG_CMAKE_SYSTEM_NAME Linux)' >> .deps/triplets/release.cmake ;;
+            macOS) echo 'set(VCPKG_CMAKE_SYSTEM_NAME Darwin)' >> .deps/triplets/release.cmake ;;
+          esac
+          workspace="$GITHUB_WORKSPACE"
+          if [ "$RUNNER_OS" = Windows ]; then workspace="$(pwd -W)"; fi
+          echo "OOC_PDAL_PREFIX=$workspace/.deps/vcpkg/installed/release" >> "$GITHUB_ENV"
+
+      - name: Build PDAL on Unix
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          .deps/vcpkg/bootstrap-vcpkg.sh -disableMetrics
+          .deps/vcpkg/vcpkg install 'pdal[core]:release' --overlay-triplets="$GITHUB_WORKSPACE/.deps/triplets" --disable-metrics
+
+      - name: Build PDAL on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          & ./.deps/vcpkg/bootstrap-vcpkg.bat -disableMetrics
+          & ./.deps/vcpkg/vcpkg.exe install 'pdal[core]:release' "--overlay-triplets=$env:GITHUB_WORKSPACE/.deps/triplets" --disable-metrics
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Save compiled dependencies even if the build failed
+        if: always() && steps.pdal-cache.outputs.cache-primary-key != '' && steps.pdal-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .cache/vcpkg
+          key: ${{ steps.pdal-cache.outputs.cache-primary-key }}
+
+      - name: Install native ONNX Runtime SDK
+        shell: bash
+        run: |
+          case "$RUNNER_OS/$RUNNER_ARCH" in
+            Linux/X64) sdk=linux-x64; sha=1fa4dcaef22f6f7d5cd81b28c2800414350c10116f5fdd46a2160082551c5f9b ;;
+            macOS/ARM64) sdk=osx-arm64; sha=b4d513ab2b26f088c66891dbbc1408166708773d7cc4163de7bdca0e9bbb7856 ;;
+            macOS/X64) sdk=osx-x86_64; sha=d10359e16347b57d9959f7e80a225a5b4a66ed7d7e007274a15cae86836485a6 ;;
+            Windows/X64) sdk=win-x64; sha=0b38df9af21834e41e73d602d90db5cb06dbd1ca618948b8f1d66d607ac9f3cd ;;
+            *) echo "Unsupported runner: $RUNNER_OS/$RUNNER_ARCH"; exit 1 ;;
+          esac
+          extension=tgz
+          if [ "$RUNNER_OS" = Windows ]; then extension=zip; fi
+          archive="onnxruntime-$sdk-1.23.2.$extension"
+          curl --fail --location --retry 3 "https://github.com/microsoft/onnxruntime/releases/download/v1.23.2/$archive" -o ".deps/$archive"
+          actual="$(cmake -E sha256sum ".deps/$archive")"
+          test "${actual%% *}" = "$sha"
+          cmake -E chdir .deps cmake -E tar xf "$archive"
+          workspace="$GITHUB_WORKSPACE"
+          if [ "$RUNNER_OS" = Windows ]; then workspace="$(pwd -W)"; fi
+          echo "ONNXRUNTIME_ROOT=$workspace/.deps/onnxruntime-$sdk-1.23.2" >> "$GITHUB_ENV"
+
+      - name: Configure
+        shell: bash
+        run: |
+          cargo --version
+          cmake -S . -B build-release -DCMAKE_BUILD_TYPE=Release -DOOC_DEPS_JOBS=3 -DOOC_PACKAGE=ON \
+            -DCMAKE_PREFIX_PATH="$OOC_PDAL_PREFIX;$QT_ROOT_DIR" -DQt6_DIR="$QT_ROOT_DIR/lib/cmake/Qt6"
+
+      - name: Build
+        run: cmake --build build-release --config Release --parallel 3
+
+      - name: Create native archive with CPack
+        shell: bash
+        run: |
+          config=build-release/CPackConfig.cmake
+          if [ ! -f "$config" ]; then config=build-release/app/CPackConfig.cmake; fi
+          cpack --config "$config" -C Release -B dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: binary-${{ runner.os }}-${{ runner.arch }}
+          path: |
+            dist/*.zip
+            dist/*.tar.gz
+          if-no-files-found: error
+          compression-level: 0

@@ -172,9 +172,14 @@ bool KPConvClassifier::initOrt(QString* err)
         opts.AddConfigEntry("session.intra_op.allow_spinning", "0");
         opts.SetIntraOpNumThreads(intra);
         opts.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
+#ifdef _WIN32
+        const std::wstring nativeModelPath = modelPath_.toStdWString();
+#else
+        const std::string nativeModelPath = modelPath_.toStdString();
+#endif
         ort_->session = std::make_unique<Ort::Session>(
             ort_->env,
-            modelPath_.toStdString().c_str(),
+            nativeModelPath.c_str(),
             opts);
 
         // Content sniffing (see ModelKind's doc comment): decide V1 vs V2

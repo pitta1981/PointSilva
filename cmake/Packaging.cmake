@@ -1,0 +1,99 @@
+# Portable runtime archives. Enable explicitly with -DOOC_PACKAGE=ON.
+if(Qt6_VERSION VERSION_LESS 6.7)
+    message(FATAL_ERROR "Packaging requires Qt 6.7 or newer for runtime deployment")
+endif()
+if(NOT PDAL_FOUND OR NOT ONNXRUNTIME_INCLUDE_DIR OR NOT ONNXRUNTIME_LIBRARY
+   OR NOT _copc_lib OR NOT E57Format_FOUND OR NOT _rust_importer)
+    message(FATAL_ERROR "Packages require PDAL, ONNX Runtime, E57, laz-perf and the Rust importer")
+endif()
+
+include(GNUInstallDirs)
+set(CMAKE_INSTALL_LIBDIR lib)
+set_target_properties(OocViewer PROPERTIES INSTALL_RPATH "$ORIGIN/../lib")
+if(UNIX AND NOT APPLE)
+    find_program(QT_DEPLOY_PATCHELF_EXECUTABLE patchelf REQUIRED)
+endif()
+if(APPLE)
+    set_target_properties(OocViewer PROPERTIES MACOSX_BUNDLE TRUE
+        MACOSX_BUNDLE_GUI_IDENTIFIER org.oocviewer.OocViewer
+        INSTALL_RPATH "@executable_path/../Frameworks")
+endif()
+
+install(TARGETS OocViewer BUNDLE DESTINATION . COMPONENT Runtime
+    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR} COMPONENT Runtime)
+install(DIRECTORY "${CMAKE_SOURCE_DIR}/models" DESTINATION . COMPONENT Runtime
+    FILES_MATCHING PATTERN "*.onnx" PATTERN "*.json")
+install(FILES "${CMAKE_SOURCE_DIR}/README.md" DESTINATION . COMPONENT Runtime)
+get_filename_component(_ort_prefix "${ONNXRUNTIME_INCLUDE_DIR}" DIRECTORY)
+install(FILES "${_ort_prefix}/LICENSE" "${_ort_prefix}/ThirdPartyNotices.txt"
+    DESTINATION licenses/onnxruntime COMPONENT Runtime OPTIONAL)
+if(DEFINED ENV{OOC_PDAL_PREFIX})
+    install(DIRECTORY "$ENV{OOC_PDAL_PREFIX}/share/" DESTINATION licenses/vcpkg
+        COMPONENT Runtime FILES_MATCHING PATTERN copyright)
+endif()
+
+if(WIN32)
+    # The existing MSVC post-build deployment already collects DLLs and Qt plugins.
+    install(DIRECTORY "$<TARGET_FILE_DIR:OocViewer>/" DESTINATION ${CMAKE_INSTALL_BINDIR}
+        COMPONENT Runtime FILES_MATCHING PATTERN "*.dll" PATTERN "*.conf")
+    install(FILES "${_ort_prefix}/lib/onnxruntime_providers_shared.dll"
+        DESTINATION ${CMAKE_INSTALL_BINDIR} COMPONENT Runtime OPTIONAL)
+else()
+    if(APPLE)
+        get_filename_component(_vtk_libdir "${VTK_DIR}/../.." ABSOLUTE)
+        get_filename_component(_xerces_libdir "${XercesC_LIBRARY_RELEASE}" DIRECTORY)
+        qt_generate_deploy_app_script(TARGET OocViewer OUTPUT_SCRIPT _deploy NO_TRANSLATIONS
+            DEPLOY_TOOL_OPTIONS "-libpath=$ENV{OOC_PDAL_PREFIX}/lib" "-libpath=${_ort_prefix}/lib"
+                "-libpath=${_vtk_libdir}" "-libpath=${_xerces_libdir}")
+    else()
+        # Override Qt's system-directory exclusions: ship linked libraries apart
+        # from glibc and the loader, which must come from the user's Linux system.
+        qt6_generate_deploy_script(TARGET OocViewer OUTPUT_SCRIPT _deploy CONTENT "
+            qt6_deploy_runtime_dependencies(
+                EXECUTABLE \"$<TARGET_FILE:OocViewer>\"
+                GENERATE_QT_CONF NO_TRANSLATIONS
+                POST_EXCLUDE_REGEXES
+                    \"/lib(c|m|mvec|dl|pthread|rt|resolv|util|anl)[.]so[^/]*$\"
+                    \"/ld-linux[^/]*$\")
+        ")
+        install(FILES "${_ort_prefix}/lib/libonnxruntime_providers_shared.so"
+            DESTINATION ${CMAKE_INSTALL_LIBDIR} COMPONENT Runtime OPTIONAL)
+    endif()
+    install(SCRIPT "${_deploy}" COMPONENT Runtime)
+    if(UNIX AND NOT APPLE)
+        # Qt adjusts its plugins, but third-party libraries also need local paths.
+        string(CONFIGURE [[
+            file(GLOB _libraries "${CMAKE_INSTALL_PREFIX}/lib/*.so*")
+            foreach(_library IN LISTS _libraries)
+                if(NOT IS_SYMLINK "${_library}")
+                    execute_process(COMMAND "@QT_DEPLOY_PATCHELF_EXECUTABLE@"
+                        --set-rpath "$ORIGIN" "${_library}" COMMAND_ERROR_IS_FATAL ANY)
+                endif()
+            endforeach()
+        ]] _fix_rpaths @ONLY)
+        install(CODE "${_fix_rpaths}" COMPONENT Runtime)
+    endif()
+    if(APPLE)
+        # Fix up non-Qt libraries as well, then sign the final bundle ad hoc.
+        string(CONFIGURE [[
+            include(BundleUtilities)
+            set(_app "${CMAKE_INSTALL_PREFIX}/OocViewer.app")
+            file(GLOB_RECURSE _plugins "${_app}/Contents/PlugIns/*.dylib")
+            fixup_bundle("${_app}" "${_plugins}"
+                "$ENV{OOC_PDAL_PREFIX}/lib;@_ort_prefix@/lib;@_vtk_libdir@;@_xerces_libdir@")
+            execute_process(COMMAND codesign --force --deep --sign - "${_app}"
+                COMMAND_ERROR_IS_FATAL ANY)
+        ]] _fix_bundle @ONLY)
+        install(CODE "${_fix_bundle}" COMPONENT Runtime)
+    endif()
+endif()
+
+set(CPACK_PACKAGE_NAME OocViewer)
+set(CPACK_PACKAGE_FILE_NAME "OocViewer-${CMAKE_SYSTEM_NAME}-${CMAKE_SYSTEM_PROCESSOR}")
+set(CPACK_INSTALL_CMAKE_PROJECTS "${CMAKE_BINARY_DIR};${CMAKE_PROJECT_NAME};Runtime;/")
+if(WIN32 OR APPLE)
+    set(CPACK_GENERATOR ZIP)
+else()
+    set(CPACK_GENERATOR TGZ)
+endif()
+include(CPack)

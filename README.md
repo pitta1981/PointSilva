@@ -12,6 +12,35 @@ Studio is an interactive viewer for LiDAR/point cloud datasets of arbitrary
 size. It uses a greedy screen-space LOD system over Core's out-of-core octree
 to render hundreds of millions of points in real time.
 
+## Downloading a ready-to-run build
+
+GitHub **Releases** provides native archives for `ubuntu-latest`, `macos-latest`
+and `windows-latest`, including Qt/VTK, PDAL, ONNX Runtime CPU and the KPConv
+models with their JSON contracts. Extract the archive and run `bin/OocViewer`
+(Linux), `bin/OocViewer.exe` (Windows) or `OocViewer.app` (macOS). Select an ONNX
+file from the included `models` directory when configuring AI classification.
+
+The Linux build requires a graphical desktop, OpenGL drivers and a glibc version
+at least as recent as the Ubuntu runner. The macOS archive targets the runner's
+CPU architecture and is ad-hoc signed, without Apple notarization.
+
+Push a version tag to build and publish all three archives together:
+
+```bash
+git tag v1.0.0
+git push origin v1.0.0
+```
+
+**Actions → Build and release → Run workflow** builds downloadable artifacts
+without publishing a release. Pull requests do not trigger the workflows.
+Packaging uses CMake/CPack, with no custom Python scripts. To package locally,
+configure with `-DOOC_PACKAGE=ON`, build, then run `cpack --config
+build/CPackConfig.cmake -C Release -B dist` (use `build/app/CPackConfig.cmake`
+when the dependency superbuild is active). Packaging requires Qt ≥ 6.7, all
+format/AI dependencies and, on Linux, `patchelf`; a missing dependency stops
+configuration. The first build can take several hours; subsequent builds reuse
+cached PDAL dependencies.
+
 ## Storage backends
 
 The octree the renderer walks can come from either of two storage backends,
