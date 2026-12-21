@@ -1,0 +1,145 @@
+# ─────────────────────────────────────────────────────────────────────────────
+#  PointSilva Studio — visualisation and processing of point clouds served by
+#  PointSilva Core
+# ─────────────────────────────────────────────────────────────────────────────
+#
+#   app/         main (GUI and command-line entry points), MainWindow, macOS
+#                integration.
+#   ui/          dialogs and widgets (progress, alignment, export, source
+#                combo, view gizmo, lasso overlay).
+#   render/      LOD selection and drawing (LodManager, VTK), interaction,
+#                colour by attribute, per-source view state.
+#   processing/  algorithms on a loaded cloud: lasso / plane selection,
+#                neighbour search, noise filter, tree detection, KPConv
+#                classification, registration (pairs + G-ICP), statistics,
+#                density, analysis.
+#   benchmark/   the storage benchmark (same workload over every backend).
+#
+#   Reaches the data only through PointSilva Core (linked below).
+
+set(STUDIO_SOURCES
+    app/main.cpp
+    app/MainWindow.cpp
+    ui/AlignDialog.cpp
+    ui/FlowProgressDialog.cpp
+    ui/LassoOverlay.cpp
+    ui/SourceCombo.cpp
+    ui/SourceExportDialog.cpp
+    ui/ViewGizmo.cpp
+    render/AttrColoring.cpp
+    render/InteractorStyle.cpp
+    render/LodManager.cpp
+    render/SourceState.cpp
+    processing/CloudAnalysis.cpp
+    processing/CloudStats.cpp
+    processing/DensityMap.cpp
+    processing/LassoSelector.cpp
+    processing/NeighborSearch.cpp
+    processing/NoiseFilter.cpp
+    processing/PlaneSelector.cpp
+    processing/Registration.cpp
+    processing/TressDetector.cpp
+    benchmark/CloudBenchmark.cpp
+)
+
+# ── Optional: ONNX Runtime (KPConv AI semantic classification) ────────────────
+find_path(ONNXRUNTIME_INCLUDE_DIR
+    NAMES onnxruntime_cxx_api.h
+    HINTS
+        /opt/homebrew/include/onnxruntime
+        /opt/homebrew/Cellar/onnxruntime/1.26.0_1/include/onnxruntime
+        /usr/local/include/onnxruntime
+    PATH_SUFFIXES onnxruntime
+)
+find_library(ONNXRUNTIME_LIBRARY
+    NAMES onnxruntime
+    HINTS /opt/homebrew/lib /usr/local/lib
+)
+if(ONNXRUNTIME_INCLUDE_DIR AND ONNXRUNTIME_LIBRARY)
+    message(STATUS "ONNX Runtime: YES  (${ONNXRUNTIME_LIBRARY})")
+    list(APPEND STUDIO_SOURCES processing/KPConvClassifier.cpp)
+else()
+    message(STATUS "ONNX Runtime: NO   (install via: brew install onnxruntime)")
+endif()
+
+if(APPLE)
+    list(APPEND STUDIO_SOURCES app/MacTrackpad.mm app/MacApp.mm)
+endif()
+
+add_executable(PointSilvaStudio ${STUDIO_SOURCES})
+
+# The executable lands at the top of the build tree (<build>/PointSilvaStudio),
+# where the bench scripts and the docs expect it — not in <build>/studio/.
+set_target_properties(PointSilvaStudio PROPERTIES
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+
+target_include_directories(PointSilvaStudio PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/app"
+    "${CMAKE_CURRENT_SOURCE_DIR}/ui"
+    "${CMAKE_CURRENT_SOURCE_DIR}/render"
+    "${CMAKE_CURRENT_SOURCE_DIR}/processing"
+    "${CMAKE_CURRENT_SOURCE_DIR}/benchmark"
+)
+
+target_link_libraries(PointSilvaStudio PRIVATE
+    PointSilva::Core
+    Qt6::Core Qt6::Widgets Qt6::Concurrent
+    ${VTK_LIBRARIES}
+    Threads::Threads
+)
+
+if(OOC_HAVE_OPENMP)
+    target_link_libraries(PointSilvaStudio PRIVATE OpenMP::OpenMP_CXX)
+endif()
+
+if(ONNXRUNTIME_INCLUDE_DIR AND ONNXRUNTIME_LIBRARY)
+    target_include_directories(PointSilvaStudio PRIVATE ${ONNXRUNTIME_INCLUDE_DIR})
+    target_link_libraries(PointSilvaStudio PRIVATE ${ONNXRUNTIME_LIBRARY})
+    target_compile_definitions(PointSilvaStudio PRIVATE HAVE_ONNXRUNTIME)
+endif()
+vtk_module_autoinit(TARGETS PointSilvaStudio MODULES ${VTK_LIBRARIES})
+
+# ── macOS: keep the linker and its libLTO in step ────────────────────────────
+#   On macOS the link is driven by the SYSTEM linker (/usr/bin/ld), but a
+#   non-Apple Clang — Homebrew LLVM, which is what this project is usually
+#   built with — hands it ITS OWN libLTO.dylib through -lto_library. ld loads
+#   that library as soon as any input carries LLVM bitcode (some Homebrew
+#   dylibs do), and a libLTO newer than the system linker can then abort the
+#   link outright, with no reference to the offending file:
+#
+#       LLVM ERROR: Unsupported stack probing method
+#       clang++: error: unable to execute command: Abort trap: 6
+#
+#   Nothing here is built with LTO, so the fix is simply to let the system
+#   linker use the system libLTO. Applied only when one is actually found, so
+#   a machine without Xcode / the Command Line Tools is left as it was, and
+#   only for a non-Apple Clang — Apple's own already pairs them correctly.
+if(APPLE AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+    execute_process(
+        COMMAND xcode-select -p
+        OUTPUT_VARIABLE _xcode_dev_dir
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        ERROR_QUIET
+    )
+    find_file(OOC_SYSTEM_LIBLTO libLTO.dylib
+        HINTS
+            "${_xcode_dev_dir}/usr/lib"
+            "${_xcode_dev_dir}/Toolchains/XcodeDefault.xctoolchain/usr/lib"
+            /Library/Developer/CommandLineTools/usr/lib
+            /Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib
+        NO_DEFAULT_PATH
+    )
+    mark_as_advanced(OOC_SYSTEM_LIBLTO)
+    if(OOC_SYSTEM_LIBLTO)
+        message(STATUS "Link: system libLTO (${OOC_SYSTEM_LIBLTO})")
+        target_link_options(PointSilvaStudio PRIVATE "LINKER:-lto_library,${OOC_SYSTEM_LIBLTO}")
+    else()
+        message(STATUS "Link: system libLTO not found; using the compiler's own")
+    endif()
+endif()
+
+# Windows: copy the runtime DLLs next to the executable (POST_BUILD on this
+# target, so it has to be attached in this directory).
+if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
+    include("${PROJECT_SOURCE_DIR}/cmake/DeployMsvc.cmake")
+endif()

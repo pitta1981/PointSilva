@@ -42,10 +42,10 @@ done
 # ── Trova l'eseguibile ───────────────────────────────────────────────────────
 VIEWER=""
 for d in build-rust build; do
-    [[ -x "$ROOT/$d/OocViewer" ]] && { VIEWER="$ROOT/$d/OocViewer"; break; }
+    [[ -x "$ROOT/$d/PointSilvaStudio" ]] && { VIEWER="$ROOT/$d/PointSilvaStudio"; break; }
 done
 if [[ -z "$VIEWER" ]]; then
-    echo "OocViewer non trovato. Compila prima, es.:" >&2
+    echo "PointSilvaStudio non trovato. Compila prima, es.:" >&2
     echo "  cmake -S '$ROOT' -B '$ROOT/build-rust' -DCMAKE_BUILD_TYPE=Release" >&2
     echo "  cmake --build '$ROOT/build-rust' -j8" >&2
     exit 1

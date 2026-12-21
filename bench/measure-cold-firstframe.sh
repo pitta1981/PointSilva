@@ -28,9 +28,9 @@ done
 
 VIEWER=""
 for d in build-rust build; do
-    [[ -x "$ROOT/$d/OocViewer" ]] && { VIEWER="$ROOT/$d/OocViewer"; break; }
+    [[ -x "$ROOT/$d/PointSilvaStudio" ]] && { VIEWER="$ROOT/$d/PointSilvaStudio"; break; }
 done
-[[ -n "$VIEWER" ]] || { echo "OocViewer non trovato" >&2; exit 1; }
+[[ -n "$VIEWER" ]] || { echo "PointSilvaStudio non trovato" >&2; exit 1; }
 
 EVICT="$ROOT/bench/evict"
 if [[ ! -x "$EVICT" ]]; then

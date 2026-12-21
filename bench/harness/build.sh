@@ -1,6 +1,6 @@
 #!/bin/zsh
 # Builds one of the headless harnesses in this directory against an existing
-# Ninja build of the viewer:
+# Ninja build of PointSilva Studio:
 #
 #     bench/harness/build.sh <viewer build dir> <harness.cpp> <output name>
 #
@@ -21,12 +21,15 @@
 set -e
 B=${1:A}; SRC=${2:A}; OUT=$3
 cd $B
-CC=$(ninja -t commands CMakeFiles/OocViewer.dir/LodManager.cpp.o | tail -1)
-CC=${CC//CMakeFiles\/OocViewer.dir\/LodManager.cpp.o/$OUT.o}
+# Object paths of the PointSilvaStudio target (studio/CMakeLists.txt).
+EXE=PointSilvaStudio
+DIR=studio/CMakeFiles/$EXE.dir
+CC=$(ninja -t commands $DIR/render/LodManager.cpp.o | tail -1)
+CC=${CC//$DIR\/render\/LodManager.cpp.o/$OUT.o}
 CC=$(echo "$CC" | sed -E "s# -c [^ ]*LodManager.cpp# -c $SRC#")
 eval "$CC"
-LD=$(ninja -t commands OocViewer | tail -1)
-LD=${LD//CMakeFiles\/OocViewer.dir\/main.cpp.o/$OUT.o}
-LD=$(echo "$LD" | sed -E "s# -o OocViewer # -o $OUT #")
+LD=$(ninja -t commands $EXE | tail -1)
+LD=${LD//$DIR\/app\/main.cpp.o/$OUT.o}
+LD=$(echo "$LD" | sed -E "s# -o $EXE # -o $OUT #")
 eval "$LD"
 echo "built $B/$OUT"
