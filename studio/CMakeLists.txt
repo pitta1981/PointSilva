@@ -46,20 +46,37 @@ set(STUDIO_SOURCES
 find_path(ONNXRUNTIME_INCLUDE_DIR
     NAMES onnxruntime_cxx_api.h
     HINTS
+        $ENV{ONNXRUNTIME_ROOT}/include
         /opt/homebrew/include/onnxruntime
         /opt/homebrew/Cellar/onnxruntime/1.26.0_1/include/onnxruntime
         /usr/local/include/onnxruntime
+        /usr/include/onnxruntime
+        /opt/onnxruntime/include
     PATH_SUFFIXES onnxruntime
 )
 find_library(ONNXRUNTIME_LIBRARY
     NAMES onnxruntime
-    HINTS /opt/homebrew/lib /usr/local/lib
+    HINTS
+        $ENV{ONNXRUNTIME_ROOT}/lib
+        /opt/homebrew/lib
+        /usr/local/lib
+        /usr/lib
+        /usr/lib/x86_64-linux-gnu
+        /opt/onnxruntime/lib
 )
 if(ONNXRUNTIME_INCLUDE_DIR AND ONNXRUNTIME_LIBRARY)
     message(STATUS "ONNX Runtime: YES  (${ONNXRUNTIME_LIBRARY})")
     list(APPEND STUDIO_SOURCES processing/KPConvClassifier.cpp)
 else()
-    message(STATUS "ONNX Runtime: NO   (install via: brew install onnxruntime)")
+    if(APPLE)
+        message(STATUS "ONNX Runtime: NO   (install via: brew install onnxruntime)")
+        message(STATUS "               or set -DONNXRUNTIME_ROOT=/path/to/onnxruntime")
+    elseif(UNIX AND NOT APPLE)
+        message(STATUS "ONNX Runtime: NO   (install via: sudo apt-get install libonnxruntime-dev)")
+        message(STATUS "               or set -DONNXRUNTIME_ROOT=/path/to/onnxruntime")
+    elseif(WIN32)
+        message(STATUS "ONNX Runtime: NO   (or set -DONNXRUNTIME_ROOT=/path/to/onnxruntime)")
+    endif()
 endif()
 
 if(APPLE)

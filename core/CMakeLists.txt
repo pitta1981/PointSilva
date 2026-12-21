@@ -134,6 +134,8 @@ if(OOC_RUST_IMPORTER)
 else()
     message(STATUS "Rust importer: OFF")
 endif()
+# For cmake/Packaging.cmake, which runs at the top level.
+set(OOC_HAVE_RUST_IMPORTER ${_rust_importer} PARENT_SCOPE)
 
 message(STATUS "")
 message(STATUS "  Formats supported (import / export):")

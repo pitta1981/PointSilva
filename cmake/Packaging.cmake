@@ -3,23 +3,23 @@ if(Qt6_VERSION VERSION_LESS 6.7)
     message(FATAL_ERROR "Packaging requires Qt 6.7 or newer for runtime deployment")
 endif()
 if(NOT PDAL_FOUND OR NOT ONNXRUNTIME_INCLUDE_DIR OR NOT ONNXRUNTIME_LIBRARY
-   OR NOT _copc_lib OR NOT E57Format_FOUND OR NOT _rust_importer)
+   OR NOT OOC_COPC_LIB OR NOT E57Format_FOUND OR NOT OOC_HAVE_RUST_IMPORTER)
     message(FATAL_ERROR "Packages require PDAL, ONNX Runtime, E57, laz-perf and the Rust importer")
 endif()
 
 include(GNUInstallDirs)
 set(CMAKE_INSTALL_LIBDIR lib)
-set_target_properties(OocViewer PROPERTIES INSTALL_RPATH "$ORIGIN/../lib")
+set_target_properties(PointSilvaStudio PROPERTIES INSTALL_RPATH "$ORIGIN/../lib")
 if(UNIX AND NOT APPLE)
     find_program(QT_DEPLOY_PATCHELF_EXECUTABLE patchelf REQUIRED)
 endif()
 if(APPLE)
-    set_target_properties(OocViewer PROPERTIES MACOSX_BUNDLE TRUE
-        MACOSX_BUNDLE_GUI_IDENTIFIER org.oocviewer.OocViewer
+    set_target_properties(PointSilvaStudio PROPERTIES MACOSX_BUNDLE TRUE
+        MACOSX_BUNDLE_GUI_IDENTIFIER org.pointsilva.PointSilvaStudio
         INSTALL_RPATH "@executable_path/../Frameworks")
 endif()
 
-install(TARGETS OocViewer BUNDLE DESTINATION . COMPONENT Runtime
+install(TARGETS PointSilvaStudio BUNDLE DESTINATION . COMPONENT Runtime
     RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR} COMPONENT Runtime)
 install(DIRECTORY "${CMAKE_SOURCE_DIR}/models" DESTINATION . COMPONENT Runtime
     FILES_MATCHING PATTERN "*.onnx" PATTERN "*.json")
@@ -34,7 +34,7 @@ endif()
 
 if(WIN32)
     # The existing MSVC post-build deployment already collects DLLs and Qt plugins.
-    install(DIRECTORY "$<TARGET_FILE_DIR:OocViewer>/" DESTINATION ${CMAKE_INSTALL_BINDIR}
+    install(DIRECTORY "$<TARGET_FILE_DIR:PointSilvaStudio>/" DESTINATION ${CMAKE_INSTALL_BINDIR}
         COMPONENT Runtime FILES_MATCHING PATTERN "*.dll" PATTERN "*.conf")
     install(FILES "${_ort_prefix}/lib/onnxruntime_providers_shared.dll"
         DESTINATION ${CMAKE_INSTALL_BINDIR} COMPONENT Runtime OPTIONAL)
@@ -42,15 +42,15 @@ else()
     if(APPLE)
         get_filename_component(_vtk_libdir "${VTK_DIR}/../.." ABSOLUTE)
         get_filename_component(_xerces_libdir "${XercesC_LIBRARY_RELEASE}" DIRECTORY)
-        qt_generate_deploy_app_script(TARGET OocViewer OUTPUT_SCRIPT _deploy NO_TRANSLATIONS
+        qt_generate_deploy_app_script(TARGET PointSilvaStudio OUTPUT_SCRIPT _deploy NO_TRANSLATIONS
             DEPLOY_TOOL_OPTIONS "-libpath=$ENV{OOC_PDAL_PREFIX}/lib" "-libpath=${_ort_prefix}/lib"
                 "-libpath=${_vtk_libdir}" "-libpath=${_xerces_libdir}")
     else()
         # Override Qt's system-directory exclusions: ship linked libraries apart
         # from glibc and the loader, which must come from the user's Linux system.
-        qt6_generate_deploy_script(TARGET OocViewer OUTPUT_SCRIPT _deploy CONTENT "
+        qt6_generate_deploy_script(TARGET PointSilvaStudio OUTPUT_SCRIPT _deploy CONTENT "
             qt6_deploy_runtime_dependencies(
-                EXECUTABLE \"$<TARGET_FILE:OocViewer>\"
+                EXECUTABLE \"$<TARGET_FILE:PointSilvaStudio>\"
                 GENERATE_QT_CONF NO_TRANSLATIONS
                 POST_EXCLUDE_REGEXES
                     \"/lib(c|m|mvec|dl|pthread|rt|resolv|util|anl)[.]so[^/]*$\"
@@ -77,7 +77,7 @@ else()
         # Fix up non-Qt libraries as well, then sign the final bundle ad hoc.
         string(CONFIGURE [[
             include(BundleUtilities)
-            set(_app "${CMAKE_INSTALL_PREFIX}/OocViewer.app")
+            set(_app "${CMAKE_INSTALL_PREFIX}/PointSilvaStudio.app")
             file(GLOB_RECURSE _plugins "${_app}/Contents/PlugIns/*.dylib")
             fixup_bundle("${_app}" "${_plugins}"
                 "$ENV{OOC_PDAL_PREFIX}/lib;@_ort_prefix@/lib;@_vtk_libdir@;@_xerces_libdir@")
@@ -88,8 +88,8 @@ else()
     endif()
 endif()
 
-set(CPACK_PACKAGE_NAME OocViewer)
-set(CPACK_PACKAGE_FILE_NAME "OocViewer-${CMAKE_SYSTEM_NAME}-${CMAKE_SYSTEM_PROCESSOR}")
+set(CPACK_PACKAGE_NAME PointSilvaStudio)
+set(CPACK_PACKAGE_FILE_NAME "PointSilvaStudio-${CMAKE_SYSTEM_NAME}-${CMAKE_SYSTEM_PROCESSOR}")
 set(CPACK_INSTALL_CMAKE_PROJECTS "${CMAKE_BINARY_DIR};${CMAKE_PROJECT_NAME};Runtime;/")
 if(WIN32 OR APPLE)
     set(CPACK_GENERATOR ZIP)
