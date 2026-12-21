@@ -26,11 +26,11 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y ninja-build autoconf automake libtool pkg-config patchelf libxerces-c-dev libgl1-mesa-dev libglu1-mesa-dev libxkbcommon-x11-0 libxcb-cursor0
+          sudo apt-get install -y ninja-build autoconf autoconf-archive automake libtool pkg-config patchelf libxerces-c-dev libgl1-mesa-dev libglu1-mesa-dev libxkbcommon-x11-0 libxcb-cursor0
 
       - name: Install macOS build tools
         if: runner.os == 'macOS'
-        run: brew install ninja xerces-c libomp
+        run: brew install ninja xerces-c libomp autoconf autoconf-archive automake libtool pkg-config
 
       - uses: jurplel/install-qt-action@v4
         with:
