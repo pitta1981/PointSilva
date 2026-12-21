@@ -44,10 +44,19 @@ jobs:
           path: .deps/vcpkg
           persist-credentials: false
 
-      - uses: actions/cache@v4
+      - name: Use fixed upstream json-schema-validator port
+        shell: bash
+        run: |
+          git -C .deps/vcpkg fetch --depth 1 origin c6ce9a33bfc559512901ccf71bcfdc947ae34f63
+          git -C .deps/vcpkg checkout FETCH_HEAD -- ports/json-schema-validator
+
+      - uses: actions/cache/restore@v4
+        id: pdal-cache
         with:
           path: .cache/vcpkg
-          key: pdal-2025.10.17-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('.github/workflows/build-binary.yml') }}
+          key: pdal-2025.10.17-${{ runner.os }}-${{ runner.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            pdal-2025.10.17-${{ runner.os }}-${{ runner.arch }}-
 
       - name: Configure native PDAL dependencies
         shell: bash
@@ -83,6 +92,13 @@ jobs:
           & ./.deps/vcpkg/bootstrap-vcpkg.bat -disableMetrics
           & ./.deps/vcpkg/vcpkg.exe install 'pdal[core]:release' "--overlay-triplets=$env:GITHUB_WORKSPACE/.deps/triplets" --disable-metrics
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Save compiled dependencies even if the build failed
+        if: always() && steps.pdal-cache.outputs.cache-primary-key != '' && steps.pdal-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .cache/vcpkg
+          key: ${{ steps.pdal-cache.outputs.cache-primary-key }}
 
       - name: Install native ONNX Runtime SDK
         shell: bash
