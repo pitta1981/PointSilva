@@ -28,6 +28,7 @@ set(STUDIO_SOURCES
     app/main.cpp
     app/MainWindow.cpp
     app/PsVersion.cpp
+    ui/AboutDialog.cpp
     ui/AlignDialog.cpp
     ui/FlowProgressDialog.cpp
     ui/LassoOverlay.cpp
