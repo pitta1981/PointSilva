@@ -53,10 +53,11 @@ jobs:
           git -C .deps/vcpkg fetch --depth 1 origin c6ce9a33bfc559512901ccf71bcfdc947ae34f63
           git -C .deps/vcpkg checkout FETCH_HEAD -- ports/json-schema-validator
 
-      - name: Disable H3 dependency linting
+      - name: Disable H3 dependency linting on Windows
+        if: runner.os == 'Windows'
         shell: bash
         run: |
-          sed -i.bak '/-DBUILD_TESTING=OFF/a\        -DENABLE_LINTING=OFF' .deps/vcpkg/ports/h3/portfile.cmake
+          sed -i.bak 's/-DBUILD_TESTING=OFF/-DBUILD_TESTING=OFF -DENABLE_LINTING=OFF/' .deps/vcpkg/ports/h3/portfile.cmake
           rm .deps/vcpkg/ports/h3/portfile.cmake.bak
 
       - uses: actions/cache/restore@v4
