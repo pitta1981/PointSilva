@@ -31,6 +31,10 @@ git tag v1.0.0
 git push origin v1.0.0
 ```
 
+The version itself is set in one place, `project(PointSilva VERSION …)` in
+`CMakeLists.txt`: update it before tagging. With `PS_EXPECTED_VERSION=v1.0.0` in
+the environment, a build whose version differs stops with an error.
+
 **Actions → Build and release → Run workflow** builds downloadable artifacts
 without publishing a release. Pull requests do not trigger the workflows.
 Packaging uses CMake/CPack, with no custom Python scripts. To package locally,
@@ -231,6 +235,10 @@ original coordinates reproduce the files as they were before alignment exactly
 cloud's in aligned exports and the original one in original exports.
 
 ## Command line
+
+`--version` prints version, build, commit and date and exits; `--no-splash`
+starts the application without the splash screen (the command-line modes below
+never show it).
 
 ```bash
 PointSilvaStudio <file>                       # open (imports first if needed)
@@ -672,3 +680,14 @@ the PDAL import path.
 
 **OpenMP not found on macOS**
 Install via `brew install libomp`; CMake will detect it automatically.
+
+## License
+
+© 2026 Simone Pittaluga, Daniela Cabiddu (IMATI-GE / CNR). PointSilva is
+dual-licensed: under the [GNU General Public License](LICENSE), version 3 or (at
+your option) any later version, or under a commercial license agreed with the
+authors and IMATI-GE / CNR.
+See [LICENSING.md](LICENSING.md). Third-party components keep their own licenses,
+listed in **About PointSilva Studio → Third-party components…** and in
+[`studio/legal/`](studio/legal/). After changing the Rust dependencies, run
+`python3 studio/legal/generate_rust_crates.py`.
