@@ -197,6 +197,17 @@ public:
     // measures the viewer's I/O regime rather than a shallower one.
     static constexpr int kMaxLoadsInFlight = 1024;
 
+    // How far ahead of the readers node read-ahead is requested. Deliberately
+    // much shallower than kMaxLoadsInFlight: hinting a whole 1024-node wave
+    // at once made cold reads SLOWER on macOS/APFS — the file system then
+    // reads far ahead of the consumers, in an order they do not follow, and
+    // on a file larger than RAM the early pages are evicted before use. Cold
+    // OOC1 traversals (F_RDADVISE read-ahead, 32 readers), window 1024 → 128:
+    // 2e7-point budget 179-184 → 200-202 Mpts/s on a 399M-point cloud,
+    // 186 → 207 on an 864M-point one; whole-file pass of the latter
+    // 56-72 → 205. 32-256 measured alike; 4096 fell to 36.
+    static constexpr int kReadAheadDepth = 128;
+
     // Reader concurrency for I/O/page-fault-bound work: node loads (a page
     // fault blocks its thread without consuming CPU, so more readers than
     // physical cores keep more faults in flight instead of fighting over

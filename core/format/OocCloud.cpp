@@ -99,6 +99,7 @@ void OocCloud::unmapFile()
         mapObject_ = nullptr;
     }
 #else
+    if (readFd_ >= 0) { ::close(readFd_); readFd_ = -1; }
     if (mappedFile_) {
         munmap(mappedFile_, mappedSize_);
         mappedFile_ = nullptr;
@@ -147,11 +148,31 @@ bool OocCloud::mapFile(const QString& path)
 
     size_t size = static_cast<size_t>(sb.st_size);
     void* m = mmap(nullptr, size, PROT_READ, MAP_SHARED, fd, 0);
-    ::close(fd);
-    if (m == MAP_FAILED) return false;
+    if (m == MAP_FAILED) { ::close(fd); return false; }
 
     mappedFile_ = m;
     mappedSize_ = size;
+    // How cold node payloads reach memory. Default on macOS: page faults on
+    // the mapping (zero-copy kept), with each node's read-ahead requested from
+    // the file system (F_RDADVISE) rather than from the VM (MADV_WILLNEED).
+    // On APFS the VM hint barely helps: a cold 2e7-point traversal of a 77M-
+    // point cloud ran at 65-100 Mpts/s with MADV_WILLNEED and 170-175 with
+    // F_RDADVISE, close to the SSD's sequential rate; the cold first frame
+    // went from 16-53 ms to 9-10 ms. OOC_READ_MODE=mmap|rdadvise|pread
+    // overrides it for A/B runs (pread: explicit read per node, no zero-copy;
+    // as fast cold, ~40% slower warm because of the copy).
+#if defined(__APPLE__)
+    readMode_   = ReadMode::RdAdvise;
+#else
+    readMode_   = ReadMode::Mmap;
+#endif
+    if (const char* rm = std::getenv("OOC_READ_MODE")) {
+        if      (std::strcmp(rm, "mmap") == 0)     readMode_ = ReadMode::Mmap;
+        else if (std::strcmp(rm, "rdadvise") == 0) readMode_ = ReadMode::RdAdvise;
+        else if (std::strcmp(rm, "pread") == 0)    readMode_ = ReadMode::Pread;
+    }
+    if (readMode_ == ReadMode::Mmap) ::close(fd);
+    else                             readFd_ = fd;   // kept for F_RDADVISE / pread
     // MADV_SEQUENTIAL, despite the LOD traversal jumping between nodes that
     // are scattered through the file. The intuition that scattered visits
     // want MADV_RANDOM is wrong here, and measurably so: a node's payload is
@@ -190,8 +211,36 @@ void OocCloud::adviseSequentialScan(bool on) const
 void OocCloud::prefetchNode(int nodeIdx) const
 {
     const NodeDesc& nd = nodes_[static_cast<size_t>(nodeIdx)];
-    FileMapping::willNeed(mappedFile_, mappedSize_, nd.dataOffset,
-                          static_cast<uint64_t>(nd.pointCount) * sizeof(Point3f));
+    const uint64_t len = static_cast<uint64_t>(nd.pointCount) * sizeof(Point3f);
+#if defined(__APPLE__)
+    if (readFd_ >= 0) {
+        if (len == 0) return;
+        // Skip the fcntl when the node is already resident (it costs ~5% of
+        // warm throughput). The probe is a page strictly INSIDE the node: its
+        // first and last pages are shared with the neighbouring nodes in the
+        // file and are often resident while the node itself is cold — testing
+        // those skipped cold nodes and lost the whole gain.
+        static const bool probe = !std::getenv("OOC_RDA_NO_PROBE");
+        if (probe) {
+            static const uint64_t page = static_cast<uint64_t>(sysconf(_SC_PAGESIZE));
+            const uint64_t firstFull = (nd.dataOffset + page - 1) & ~(page - 1);
+            const uint64_t endFull   = (nd.dataOffset + len) & ~(page - 1);
+            if (endFull > firstFull) {
+                const uint64_t mid = firstFull + ((endFull - firstFull) / page / 2) * page;
+                char v = 0;
+                if (::mincore(static_cast<char*>(mappedFile_) + mid, 1, &v) == 0
+                    && (v & MINCORE_INCORE))
+                    return;
+            }
+        }
+        radvisory ra{};
+        ra.ra_offset = static_cast<off_t>(nd.dataOffset);
+        ra.ra_count  = static_cast<int>(len);
+        ::fcntl(readFd_, F_RDADVISE, &ra);
+        return;
+    }
+#endif
+    FileMapping::willNeed(mappedFile_, mappedSize_, nd.dataOffset, len);
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
@@ -2774,6 +2823,18 @@ bool OocCloud::loadNodeData(int nodeIdx, std::vector<Point3f>& out) const
     const auto t0 = std::chrono::steady_clock::now();
     bool ok = true;
 
+#ifndef _WIN32
+    if (readMode_ == ReadMode::Pread && readFd_ >= 0) {
+        char* dst = reinterpret_cast<char*>(out.data());
+        size_t done = 0;
+        while (done < bytes) {
+            const ssize_t r = ::pread(readFd_, dst + done, bytes - done,
+                                      static_cast<off_t>(nd.dataOffset + done));
+            if (r <= 0) { ok = false; break; }
+            done += static_cast<size_t>(r);
+        }
+    } else
+#endif
     if (mappedFile_) {
         // Fast path: copy directly from mapped bytes (no seek/read syscall).
         std::memcpy(out.data(),
@@ -2871,7 +2932,7 @@ QString OocCloud::formatDetails() const
 
 const Point3f* OocCloud::nodeDataView(int nodeIdx) const
 {
-    if (!mappedFile_) return nullptr;
+    if (!mappedFile_ || readMode_ == ReadMode::Pread) return nullptr;
 
     // Counted separately from loadNodeData: a view costs nothing but the page
     // faults the caller triggers while reading, so it is neither I/O time nor

@@ -2258,8 +2258,13 @@ void LodManager::preloadTopLevels(int maxLevel)
     ICloudSource* cloud    = cloud_;
     const bool    zeroCopy = zeroCopy_;
 
+
     parallelFor(&nodeLoadPool_, static_cast<int>(order.size()), [&](int k) {
         const int idx = order[static_cast<size_t>(k)];
+        // Read-ahead first, from the pool rather than this (UI) thread: a hint
+        // can block its caller ~1 ms on some backends (see startPrefetch). For
+        // OOC1 on macOS it turns the node's page-by-page faults into one read.
+        cloud->prefetchNode(idx);
         if (zeroCopy) {
             // Nothing to materialise: warm the pages so the first frame does
             // not fault on them.
@@ -2305,7 +2310,10 @@ void LodManager::startPrefetch()
     pendingPrefetch_.clear();
 
     ICloudSource* cloud = cloud_;
-    const size_t  n     = nodes->size();
+    // Only the head of the wave is hinted here; every later node hints itself
+    // when its load starts (enqueueLoad), so read-ahead stays at most about
+    // kReadAheadDepth nodes ahead of the readers — see that constant.
+    const size_t  n     = std::min<size_t>(nodes->size(), ICloudSource::kReadAheadDepth);
     const size_t  tasks = std::min<size_t>(4, n);
     for (size_t t = 0; t < tasks; ++t)
         nodeLoadPool_.start([cloud, nodes, t, tasks, n] {
@@ -2329,8 +2337,11 @@ void LodManager::enqueueLoad(int nodeIdx)
     nodeState_[static_cast<size_t>(nodeIdx)] = kLoading;
     ++loadingCount_;
     ICloudSource*   cloud = cloud_;
-    // The read-ahead hint for this node is issued by startPrefetch(), once
-    // updateScene() has queued the whole wave — not here: see there for why.
+    // The read-ahead hint for the head of the wave is issued by
+    // startPrefetch(), once updateScene() has queued it — not here: see there
+    // for why. Nodes past kReadAheadDepth hint themselves when their load
+    // starts, keeping the read-ahead shallow (ICloudSource::kReadAheadDepth).
+    const bool hintSelf = pendingPrefetch_.size() >= static_cast<size_t>(ICloudSource::kReadAheadDepth);
     pendingPrefetch_.push_back(nodeIdx);
     // Capture current density map only if density mode is active; leaf nodes
     // compute per-point densities in the same background thread as the load.
@@ -2364,7 +2375,8 @@ void LodManager::enqueueLoad(int nodeIdx)
     // warmPages()'s page faults (or, in the fallback regime, loadNodeData()'s
     // blocking read), both page-fault-wait bound — see nodeLoadPool_'s
     // declaration in LodManager.h.
-    w->setFuture(QtConcurrent::run(&nodeLoadPool_, [cloud, nodeIdx, dm, zeroCopy, attrWarm]() -> DataPtr {
+    w->setFuture(QtConcurrent::run(&nodeLoadPool_, [cloud, nodeIdx, dm, zeroCopy, attrWarm, hintSelf]() -> DataPtr {
+        if (hintSelf) cloud->prefetchNode(nodeIdx);
         if (attrWarm) {
             if (const uint8_t* recs = attrWarm->nodeAttrView(nodeIdx))
                 warmBytes(recs, static_cast<size_t>(attrWarm->nodeAttrBytes(nodeIdx)));

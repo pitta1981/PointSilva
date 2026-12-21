@@ -375,7 +375,7 @@ public:
     // Zero-copy: direct pointer into the memory-mapped file.
     // Valid for the lifetime of this OocCloud. nullptr if not mmap'd.
     const Point3f* nodeDataView(int nodeIdx) const override;
-    bool           isMapped() const override { return mappedFile_ != nullptr; }
+    bool           isMapped() const override { return mappedFile_ != nullptr && readMode_ != ReadMode::Pread; }
 
     // Re-advises the mapping between MADV_SEQUENTIAL and the MADV_RANDOM
     // default. Both the point payload and the attribute blocks live in this
@@ -623,6 +623,14 @@ private:
     // Memory-mapped file handle (set by load(), released by destructor/next load).
     void*  mappedFile_ = nullptr;
     size_t mappedSize_ = 0;
+    // How node payloads reach memory on a cold read (set in mapFile, see the
+    // measurements there; OOC_READ_MODE overrides). Mmap = page faults +
+    // MADV_WILLNEED; RdAdvise = page faults, read-ahead via F_RDADVISE on
+    // readFd_ (macOS default); Pread = explicit pread() per node into the
+    // caller's buffer (no zero-copy), read-ahead via F_RDADVISE.
+    enum class ReadMode { Mmap, RdAdvise, Pread };
+    ReadMode readMode_ = ReadMode::Mmap;
+    int      readFd_   = -1;
 #ifdef _WIN32
     void*  mapObject_  = nullptr; // HANDLE to the Windows file-mapping object
 #endif

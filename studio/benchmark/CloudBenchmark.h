@@ -75,6 +75,11 @@ struct BenchOptions {
     int     threads         = 0;           // concurrent node loaders; 0 = the viewer's pool size
     int64_t firstFramePoints = 1'000'000;  // point budget of the "first frame" pass
     int     firstFrameWarmRepeats = 3;     // warm first-frame samples; the best wins
+    // Readers resolving the first-frame nodes. 0 = the same as the traversal
+    // (the viewer's pool size): LodManager::preloadTopLevels resolves them on
+    // the node-load pool, in parallel. 1 reproduces the serial first frame
+    // every result before this option was measured with.
+    int     firstFrameThreads = 0;
 
     // Node visit order for the traversal pass. BFS is what LodManager's
     // refinement actually produces and is the default. FileOrder models the
@@ -149,6 +154,7 @@ struct BenchResult {
 
     // ── Access regime actually used ──────────────────────────────────────────
     int      threads  = 0;             // traversal readers
+    int      firstFrameThreads = 0;    // first-frame readers
     bool     prefetch = false;         // read-ahead on (see BenchOptions)
 
     // ── Timings (milliseconds, wall clock) ───────────────────────────────────

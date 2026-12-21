@@ -1197,6 +1197,8 @@ int main(int argc, char* argv[])
                 else if (a == "--first-frame") opt.firstFramePoints = next().toLongLong();
                 else if (a == "--first-frame-warm")
                     opt.firstFrameWarmRepeats = std::max(1, next().toInt());
+                else if (a == "--first-frame-threads")
+                    opt.firstFrameThreads = std::max(1, next().toInt());
                 else if (a == "--first-frame-level")
                     opt.firstFrameMaxLevel = std::max(0, next().toInt());
                 else if (a == "--file-order") opt.order = BenchOptions::Order::FileOrder;
@@ -1224,6 +1226,7 @@ int main(int argc, char* argv[])
                     << "usage: PointSilvaStudio --bench <file> [<file2>] "
                        "[--repeat N] [--threads N] [--budget N|0] [--first-frame N]\n"
                        "                 [--first-frame-warm N] [--first-frame-level N]\n"
+                       "                 [--first-frame-threads N]\n"
                        "                 [--file-order] [--priority-order] "
                        "[--priority-spacing PX]\n"
                        "                 [--random-hint] [--no-prefetch] "

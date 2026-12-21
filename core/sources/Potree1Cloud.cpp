@@ -1,9 +1,15 @@
 #include "Potree1Cloud.h"
 #include "CloudReader.h"     // colorFromElevation
+#include "ParallelFor.h"
 
 #include <QDebug>
 #include <QFile>
+#include <QDir>
 #include <QFileInfo>
+#include <QHash>
+#include <QMutex>
+#include <QThread>
+#include <QThreadPool>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -12,6 +18,13 @@
 #include <cstring>
 #include <deque>
 #include <vector>
+
+#ifdef __APPLE__
+#include <fcntl.h>
+#include <sys/attr.h>
+#include <sys/vnode.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -63,7 +76,159 @@ struct PendingChunk {
     int     nodeIdx;
     int     level;
     double  aabbMin[3], aabbMax[3];
+    bool    announced = true;   // the parent chunk's record listed children
 };
+
+// ── Octree directory index ──────────────────────────────────────────────────
+//
+// Every file the hierarchy walk needs to know about — each node's .bin (for
+// its size) and each chunk's .hrc (for its records) — is named
+// r<digits>.<ext>, and the digits alone identify the node whatever directory
+// it sits in. Asking the filesystem one node at a time (a stat per .bin, an
+// open per .hrc, including the probes for boundary nodes that turn out to be
+// leaves) costs a cold metadata round trip each: ~40 us per node, seconds on a
+// 100k-node octree. Listing each directory ONCE instead returns every entry's
+// name and size in bulk, and the directories are independent, so they are
+// listed concurrently to keep the storage queue full. The .hrc files are tiny
+// and are read in the same pass.
+struct DirEntry {
+    QString name;
+    int64_t size  = 0;
+    bool    isDir = false;
+};
+
+#ifdef __APPLE__
+// getattrlistbulk: names, types and sizes of a whole directory in a few
+// syscalls, without a per-file stat.
+bool listDir(const QString& dir, std::vector<DirEntry>& out)
+{
+    const int fd = ::open(QFile::encodeName(dir).constData(), O_RDONLY | O_DIRECTORY);
+    if (fd < 0) return false;
+
+    attrlist al{};
+    al.bitmapcount = ATTR_BIT_MAP_COUNT;
+    al.commonattr  = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_NAME | ATTR_CMN_OBJTYPE;
+    al.fileattr    = ATTR_FILE_DATALENGTH;
+
+    // One buffer per thread, reused across directories: a fresh 64 KiB per
+    // call would cost more than the listing itself on a warm cache.
+    alignas(8) thread_local char buf[64 * 1024];
+    for (;;) {
+        const int n = ::getattrlistbulk(fd, &al, buf, sizeof buf, 0);
+        if (n < 0) { ::close(fd); return false; }
+        if (n == 0) break;
+        const char* entry = buf;
+        for (int i = 0; i < n; ++i) {
+            uint32_t len;
+            std::memcpy(&len, entry, sizeof len);
+            const char* field = entry + sizeof len;
+
+            attribute_set_t returned;
+            std::memcpy(&returned, field, sizeof returned);
+            field += sizeof returned;
+
+            attrreference_t nameRef;
+            std::memcpy(&nameRef, field, sizeof nameRef);
+            const char* name = field + nameRef.attr_dataoffset;
+            field += sizeof nameRef;
+
+            fsobj_type_t type = VNON;
+            if (returned.commonattr & ATTR_CMN_OBJTYPE) {
+                std::memcpy(&type, field, sizeof type);
+                field += sizeof type;
+            }
+            off_t size = 0;
+            if (returned.fileattr & ATTR_FILE_DATALENGTH)
+                std::memcpy(&size, field, sizeof size);
+
+            DirEntry e;
+            e.name  = QFile::decodeName(name);
+            e.isDir = type == VDIR;
+            e.size  = static_cast<int64_t>(size);
+            out.push_back(std::move(e));
+            entry += len;
+        }
+    }
+    ::close(fd);
+    return true;
+}
+#else
+// Portable fallback. On Windows the directory enumeration itself carries the
+// sizes; elsewhere QFileInfo stats each entry, which is no worse than before.
+bool listDir(const QString& dir, std::vector<DirEntry>& out)
+{
+    QDir d(dir);
+    if (!d.exists()) return false;
+    const QFileInfoList infos =
+        d.entryInfoList(QDir::Files | QDir::Dirs | QDir::NoDotAndDotDot | QDir::Hidden);
+    for (const QFileInfo& fi : infos) {
+        DirEntry e;
+        e.name  = fi.fileName();
+        e.isDir = fi.isDir();
+        e.size  = e.isDir ? 0 : fi.size();
+        out.push_back(std::move(e));
+    }
+    return true;
+}
+#endif
+
+struct OctreeIndex {
+    QHash<QString, int64_t>    binSize;   // digits -> .bin bytes
+    QHash<QString, QByteArray> hrc;       // digits -> .hrc contents
+};
+
+// Breadth-first over the directory tree under `root`, each level's
+// directories listed in parallel. Returns false only if `root` itself
+// cannot be listed.
+bool indexOctree(const QString& root, OctreeIndex& idx)
+{
+    QThreadPool pool;
+    // Metadata reads are latency-bound, not CPU-bound: more requests in
+    // flight than cores is what keeps an SSD busy. Cold open of a
+    // 10.7k-node / 3.2k-directory octree: 1 thread 257 ms, 8 → 162,
+    // 32 → 121, 64 → 113.
+    pool.setMaxThreadCount(std::max(32, QThread::idealThreadCount()));
+
+    std::vector<QString> frontier{root};
+    bool rootOk = false;
+    bool first  = true;
+    QMutex mu;
+    while (!frontier.empty()) {
+        std::vector<QString> next;
+        parallelFor(&pool, static_cast<int>(frontier.size()), [&](int i) {
+            const QString& dir = frontier[static_cast<size_t>(i)];
+            std::vector<DirEntry> entries;
+            if (!listDir(dir, entries)) return;
+
+            std::vector<QString> subdirs;
+            std::vector<std::pair<QString, int64_t>> bins;
+            std::vector<std::pair<QString, QByteArray>> hrcs;
+            for (const DirEntry& e : entries) {
+                if (e.isDir) {
+                    if (!e.name.startsWith('.')) subdirs.push_back(dir + "/" + e.name);
+                    continue;
+                }
+                if (e.name.size() < 5 || e.name[0] != 'r') continue;
+                const QString digits = e.name.mid(1, e.name.size() - 5);
+                if (e.name.endsWith(".bin")) {
+                    bins.emplace_back(digits, e.size);
+                } else if (e.name.endsWith(".hrc")) {
+                    QFile hf(dir + "/" + e.name);
+                    if (hf.open(QIODevice::ReadOnly))
+                        hrcs.emplace_back(digits, hf.readAll());
+                }
+            }
+
+            QMutexLocker lock(&mu);
+            for (auto& b : bins) idx.binSize.insert(b.first, b.second);
+            for (auto& h : hrcs) idx.hrc.insert(h.first, std::move(h.second));
+            for (auto& s : subdirs) next.push_back(std::move(s));
+        });
+        if (first) { rootOk = !idx.binSize.isEmpty() || !idx.hrc.isEmpty(); first = false; }
+        frontier.swap(next);
+    }
+    return rootOk;
+}
 
 } // namespace
 
@@ -179,6 +344,12 @@ bool Potree1Cloud::loadImpl(const QString& path, QString* error)
 
     baseDir_ = QFileInfo(path).absolutePath();
 
+    // ── List the octree directories once: every .bin size and .hrc body ────
+    OctreeIndex index;
+    const QString hierRoot = baseDir_ + "/" + octreeDir_ + "/r";
+    if (!indexOctree(hierRoot, index))
+        return fail("cannot read hierarchy directory " + hierRoot);
+
     // ── Walk the .hrc chain, one chunk (= file) at a time ────────────────────
     nodes_.emplace_back();
     nodes_[0].selfIdx = 0;
@@ -195,16 +366,17 @@ bool Potree1Cloud::loadImpl(const QString& path, QString* error)
         const PendingChunk chunk = pending.back();
         pending.pop_back();
 
-        const QString hrcPath = baseDir_ + "/" + octreeDir_ + "/" +
-            hierarchyPathFor(chunk.digits) + "r" + chunk.digits + ".hrc";
-        QFile hf(hrcPath);
-        if (!hf.open(QIODevice::ReadOnly)) {
+        const auto hit = index.hrc.constFind(chunk.digits);
+        if (hit == index.hrc.constEnd()) {
+            const QString hrcPath = baseDir_ + "/" + octreeDir_ + "/" +
+                hierarchyPathFor(chunk.digits) + "r" + chunk.digits + ".hrc";
             if (chunk.nodeIdx == 0) return fail("cannot open root hierarchy file " + hrcPath);
-            qWarning() << "Potree1: missing expected hierarchy chunk" << hrcPath
-                      << "- treating node as a leaf";
+            if (chunk.announced)
+                qWarning() << "Potree1: missing expected hierarchy chunk" << hrcPath
+                          << "- treating node as a leaf";
             continue;
         }
-        const QByteArray buf = hf.readAll();
+        const QByteArray buf = hit.value();
         sawRoot = sawRoot || chunk.nodeIdx == 0;
 
         struct QItem { int nodeIdx; int level; QString digits; double aabbMin[3], aabbMax[3]; };
@@ -236,10 +408,9 @@ bool Potree1Cloud::loadImpl(const QString& path, QString* error)
             // (writeToDisk's append branch) and has the leaf-side check
             // commented out, which is the same admission in the other
             // direction. A node file is exactly pointCount × stride bytes
-            // with no header, so the size is exact — and one stat per node is
-            // proportionate in a format that already costs one open per node
-            // to read.
-            const int64_t binBytes = QFileInfo(binPath).size();   // -1/0 if absent
+            // with no header, so the size is exact; it comes from the bulk
+            // directory listing (indexOctree), not a stat per node.
+            const int64_t binBytes = index.binSize.value(item.digits, 0);   // 0 if absent
             if (binBytes > 0 && binBytes % recordStride_ != 0)
                 qWarning() << "Potree1: node file" << binPath << "is" << binBytes
                           << "bytes, not a multiple of the" << recordStride_
@@ -266,12 +437,18 @@ bool Potree1Cloud::loadImpl(const QString& path, QString* error)
 
             const bool isBoundary = (item.level == chunk.level + hierarchyStepSize_);
             if (isBoundary) {
-                if (e.childMask != 0) {
-                    PendingChunk next;
-                    next.digits = item.digits; next.nodeIdx = item.nodeIdx; next.level = item.level;
-                    for (int a = 0; a < 3; ++a) { next.aabbMin[a] = item.aabbMin[a]; next.aabbMax[a] = item.aabbMax[a]; }
-                    pending.push_back(next);
-                }
+                // Follow the node's own chunk even when this record says it
+                // has no children: PotreeConverter 1.7 can flush a boundary
+                // node's record here before its children exist, leaving the
+                // mask 0 while its own .hrc (written later) lists them —
+                // seen on real scans, ~0.1% of the points. Potree's own
+                // loader likewise fetches the .hrc of every boundary node it
+                // opens. A leaf simply has no such file.
+                PendingChunk next;
+                next.digits = item.digits; next.nodeIdx = item.nodeIdx; next.level = item.level;
+                next.announced = e.childMask != 0;
+                for (int a = 0; a < 3; ++a) { next.aabbMin[a] = item.aabbMin[a]; next.aabbMax[a] = item.aabbMax[a]; }
+                pending.push_back(next);
                 continue;   // this chunk's buffer does not describe these children
             }
 

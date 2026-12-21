@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include "CloudBenchmark.h"
 #include "FileMapping.h"
 
@@ -607,6 +608,11 @@ void runCloudBenchmark(ICloudSource& src, const BenchOptions& opt, BenchResult& 
     for (int i = 0; i < src.nodeCount(); ++i)
         out.maxLevel = std::max(out.maxLevel, src.node(i).level);
 
+    const int ffThreads = opt.firstFrameThreads > 0
+                        ? opt.firstFrameThreads
+                        : (opt.threads > 0 ? opt.threads : ICloudSource::ioThreadCount());
+    out.firstFrameThreads = ffThreads;
+
     // ── First frame ──────────────────────────────────────────────────────────
     // Nothing can be drawn before this completes, so it is the latency between
     // "file opened" and "cloud on screen". Sampled twice — cold on the first
@@ -616,12 +622,12 @@ void runCloudBenchmark(ICloudSource& src, const BenchOptions& opt, BenchResult& 
     {
         const std::vector<int> ffOrder = bfsOrder(src, opt.firstFramePoints);
         // As LodManager::preloadTopLevels: every read is started up front, then
-        // the nodes are resolved one by one on a single thread.
+        // the nodes are resolved on the node-load pool (ffThreads readers).
         const size_t ffWindow = opt.prefetch ? ffOrder.size() : 0;
 
         src.metrics().reset();
         const auto t0 = Clock::now();
-        traverse(src, ffOrder, 1, ffWindow);
+        traverse(src, ffOrder, ffThreads, ffWindow);
         out.firstFrameMs = msSince(t0);
 
         // Best-of, same reasoning as the traversal: the fastest repeat is the
@@ -629,7 +635,7 @@ void runCloudBenchmark(ICloudSource& src, const BenchOptions& opt, BenchResult& 
         for (int rep = 0; rep < std::max(1, opt.firstFrameWarmRepeats); ++rep) {
             src.metrics().reset();
             const auto t1 = Clock::now();
-            traverse(src, ffOrder, 1, ffWindow);
+            traverse(src, ffOrder, ffThreads, ffWindow);
             const double ms = msSince(t1);
             if (rep == 0 || ms < out.firstFrameWarmMs) out.firstFrameWarmMs = ms;
         }
@@ -645,7 +651,7 @@ void runCloudBenchmark(ICloudSource& src, const BenchOptions& opt, BenchResult& 
 
         src.metrics().reset();
         const auto t0 = Clock::now();
-        const TraverseStats st0 = traverse(src, lvlOrder, 1, lvlWindow);
+        const TraverseStats st0 = traverse(src, lvlOrder, ffThreads, lvlWindow);
         out.firstFrameLevelMs     = msSince(t0);
         out.firstFrameLevelNodes  = st0.nodes;
         out.firstFrameLevelPoints = st0.points;
@@ -653,7 +659,7 @@ void runCloudBenchmark(ICloudSource& src, const BenchOptions& opt, BenchResult& 
         for (int rep = 0; rep < std::max(1, opt.firstFrameWarmRepeats); ++rep) {
             src.metrics().reset();
             const auto t1 = Clock::now();
-            traverse(src, lvlOrder, 1, lvlWindow);
+            traverse(src, lvlOrder, ffThreads, lvlWindow);
             const double ms = msSince(t1);
             if (rep == 0 || ms < out.firstFrameLevelWarmMs) out.firstFrameLevelWarmMs = ms;
         }
@@ -699,7 +705,11 @@ void runCloudBenchmark(ICloudSource& src, const BenchOptions& opt, BenchResult& 
     // number honest about "what happens in the application" instead of
     // drifting into a benchmark-only figure.
     const int threads = opt.threads > 0 ? opt.threads : ICloudSource::ioThreadCount();
-    const size_t window = opt.prefetch ? static_cast<size_t>(ICloudSource::kMaxLoadsInFlight) : 0;
+    // Read-ahead depth as in the viewer (ICloudSource::kReadAheadDepth);
+    // OOC_BENCH_WINDOW overrides it for A/B runs.
+    size_t window = opt.prefetch ? static_cast<size_t>(ICloudSource::kReadAheadDepth) : 0;
+    if (const char* w = std::getenv("OOC_BENCH_WINDOW"))
+        if (opt.prefetch) window = std::strtoull(w, nullptr, 10);
     const int64_t sectorBytes =
         (opt.prefetchMode == BenchOptions::Prefetch::Sector) ? opt.sectorBlockBytes : 0;
     out.threads  = threads;
@@ -794,8 +804,8 @@ QString formatBenchReport(const BenchResult& r)
                              : QString("off"));
 
     s += QString("   open index          %1 ms\n").arg(r.openMs, 0, 'f', 1);
-    s += QString("   first frame  cold   %1 ms  (first touch, pages not resident)\n")
-             .arg(r.firstFrameMs, 0, 'f', 1);
+    s += QString("   first frame  cold   %1 ms  (first touch, pages not resident, %2 readers)\n")
+             .arg(r.firstFrameMs, 0, 'f', 1).arg(r.firstFrameThreads);
     s += QString("                warm   %1 ms  (pages resident, best of repeats)\n")
              .arg(r.firstFrameWarmMs, 0, 'f', 1);
     s += QString("   first frame  level-capped  cold %1 ms / warm %2 ms  (%3 nodes, %4 points)\n")
@@ -970,7 +980,7 @@ QString benchCsvHeader()
            "order,traverse_cpu_ms,prefetch_calls,"
            "first_frame_level_ms,first_frame_level_warm_ms,"
            "first_frame_level_nodes,first_frame_level_points,"
-           "bfs_compare_nodes,bfs_compare_points";
+           "bfs_compare_nodes,bfs_compare_points,first_frame_threads";
 }
 
 QString benchCsvRow(const BenchResult& r)
@@ -1003,5 +1013,6 @@ QString benchCsvRow(const BenchResult& r)
         .arg(r.firstFrameLevelNodes)
         .arg(r.firstFrameLevelPoints)
         .arg(r.bfsCompareNodes)
-        .arg(r.bfsComparePoints);
+        .arg(r.bfsComparePoints)
+         + QString(",%1").arg(r.firstFrameThreads);
 }
