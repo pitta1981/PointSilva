@@ -1949,8 +1949,8 @@
     <path id="accent-line" d="M64 186 H428" stroke="#8FD9C2" stroke-width="4" stroke-linecap="round" fill="none"/>
 
     <g id="footer" font-family="Inter, sans-serif" font-size="12" fill="#8A92A6">
-      <text x="64" y="485" dominant-baseline="central">© 2026 S. Pittaluga, D. Cabiddu</text>
-      <text x="64" y="503" dominant-baseline="central">Dual license: GPL v3 or commercial</text>
+      <text x="64" y="485" dominant-baseline="central">© 2026 S. Pittaluga, D. Cabiddu (IMATI-GE / CNR)</text>
+      <text x="64" y="503" dominant-baseline="central">Dual license: GPL v3 or later, or commercial</text>
     </g>
   </g>
 </svg>

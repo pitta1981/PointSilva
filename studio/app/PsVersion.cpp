@@ -25,7 +25,7 @@ QString fullString()
     return joined({versionPart(), buildPart(), hashPart(), buildDate()});
 }
 
-QString copyrightLine() { return QStringLiteral("© 2026 S. Pittaluga, D. Cabiddu"); }
-QString licenseLine()   { return QStringLiteral("Dual license: GPL v3 or commercial"); }
+QString copyrightLine() { return QStringLiteral("© 2026 S. Pittaluga, D. Cabiddu (IMATI-GE / CNR)"); }
+QString licenseLine()   { return QStringLiteral("Dual license: GPL v3 or later, or commercial"); }
 
 }  // namespace psver

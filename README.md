@@ -683,8 +683,10 @@ Install via `brew install libomp`; CMake will detect it automatically.
 
 ## License
 
-© 2026 S. Pittaluga, D. Cabiddu. PointSilva is dual-licensed: under the
-[GNU General Public License version 3](LICENSE) or under a commercial license.
+© 2026 Simone Pittaluga, Daniela Cabiddu (IMATI-GE / CNR). PointSilva is
+dual-licensed: under the [GNU General Public License](LICENSE), version 3 or (at
+your option) any later version, or under a commercial license agreed with the
+authors and IMATI-GE / CNR.
 See [LICENSING.md](LICENSING.md). Third-party components keep their own licenses,
 listed in **About PointSilva Studio → Third-party components…** and in
 [`studio/legal/`](studio/legal/). After changing the Rust dependencies, run

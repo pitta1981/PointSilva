@@ -1,6 +1,6 @@
 ## Copyright and software license
 
-Copyright(C) 2025: Simone Pittaluga, Daniela Cabiddu (IMATI-GE / CNR)
+Copyright(C) 2026: Simone Pittaluga, Daniela Cabiddu (IMATI-GE / CNR)
 
 Consiglio Nazionale delle Ricerche  
 Istituto di Matematica Applicata e Tecnologie Informatiche  
