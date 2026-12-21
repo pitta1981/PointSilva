@@ -1,4 +1,5 @@
 #include "AboutDialog.h"
+#include "LegalDialogs.h"
 #include "PsVersion.h"
 #include "SplashArt.h"
 #include <QDialogButtonBox>
@@ -41,6 +42,13 @@ AboutDialog::AboutDialog(QWidget* parent) : QDialog(parent)
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Close);
     buttons->button(QDialogButtonBox::Close)->setDefault(true);
     connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
+    auto addButton = [&](const QString& text, auto open) {
+        QPushButton* b = buttons->addButton(text, QDialogButtonBox::ActionRole);
+        b->setAutoDefault(false);   // Close stays the one Enter presses
+        connect(b, &QPushButton::clicked, this, open);
+    };
+    addButton("License…", [this] { LicenseDialog(this).exec(); });
+    addButton("Third-party components…", [this] { ThirdPartyDialog(this).exec(); });
     buttons->setContentsMargins(16, 12, 16, 14);
 
     auto* layout = new QVBoxLayout(this);

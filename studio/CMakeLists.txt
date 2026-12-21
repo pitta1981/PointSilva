@@ -32,10 +32,12 @@ set(STUDIO_SOURCES
     ui/AlignDialog.cpp
     ui/FlowProgressDialog.cpp
     ui/LassoOverlay.cpp
+    ui/LegalDialogs.cpp
     ui/SourceCombo.cpp
     ui/SourceExportDialog.cpp
     ui/SplashArt.cpp
     ui/SplashScreen.cpp
+    ui/ThirdPartyComponents.cpp
     ui/ViewGizmo.cpp
     render/AttrColoring.cpp
     render/InteractorStyle.cpp
@@ -117,7 +119,77 @@ if(NOT CMAKE_RUNTIME_OUTPUT_DIRECTORY)
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
 endif()
 
+# ── Licences ─────────────────────────────────────────────────────────────────
+#   :/legal/LICENSE and :/legal/LICENSING.md, plus the third-party texts in
+#   studio/legal (optional: a missing one is reported as not bundled).
+qt_add_resources(PointSilvaStudio studio_license
+    PREFIX "/legal" BASE "${PROJECT_SOURCE_DIR}"
+    FILES "${PROJECT_SOURCE_DIR}/LICENSE" "${PROJECT_SOURCE_DIR}/LICENSING.md")
+file(GLOB _legal CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/legal/*.txt"
+    "${CMAKE_CURRENT_SOURCE_DIR}/legal/third_party/*.txt")
+if(_legal)
+    qt_add_resources(PointSilvaStudio studio_legal
+        PREFIX "/legal" BASE "${CMAKE_CURRENT_SOURCE_DIR}/legal"
+        FILES ${_legal})
+endif()
+
+# ── Third-party versions for the About window ────────────────────────────────
+#   The libraries that cannot report their own version at run time. Left empty
+#   when unknown: the dialog then says so.
+set(PS_XERCES_VERSION "")
+if(E57Format_FOUND)
+    find_package(XercesC QUIET)
+    set(PS_XERCES_VERSION "${XercesC_VERSION}")
+endif()
+
+set(PS_LAZPERF_VERSION "")
+if(LAZPERF_FOUND)
+    set(PS_LAZPERF_VERSION "${LAZPERF_VERSION}")
+elseif(OOC_COPC_LIB)
+    # Submodule: the version it declares and the commit in use, which may be
+    # past that release.
+    set(_lazperf "${PROJECT_SOURCE_DIR}/external/laz-perf")
+    file(STRINGS "${_lazperf}/CMakeLists.txt" _line REGEX "project\\(LAZPERF VERSION")
+    if(_line MATCHES "VERSION ([0-9.]+)")
+        set(PS_LAZPERF_VERSION "${CMAKE_MATCH_1}")
+    endif()
+    if(GIT_EXECUTABLE AND EXISTS "${_lazperf}/.git")
+        execute_process(COMMAND "${GIT_EXECUTABLE}" rev-parse --short=8 HEAD
+            WORKING_DIRECTORY "${_lazperf}"
+            OUTPUT_VARIABLE _commit OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+        if(_commit)
+            string(APPEND PS_LAZPERF_VERSION " (${_commit})")
+        endif()
+    endif()
+endif()
+
+set(PS_OPENMP_RUNTIME "")
+set(PS_OPENMP_RUNTIME_VERSION "")
+if(OOC_HAVE_OPENMP)
+    if(MSVC)
+        set(PS_OPENMP_RUNTIME msvc)
+    elseif(OpenMP_CXX_LIB_NAMES MATCHES "gomp")
+        set(PS_OPENMP_RUNTIME gcc)   # part of the compiler, same version
+        set(PS_OPENMP_RUNTIME_VERSION "${CMAKE_CXX_COMPILER_VERSION}")
+    else()
+        set(PS_OPENMP_RUNTIME llvm)
+        # Homebrew: …/Cellar/libomp/<version>/lib/libomp.dylib
+        get_filename_component(_omp "${OpenMP_omp_LIBRARY}" REALPATH)
+        if(_omp MATCHES "/Cellar/[^/]+/([0-9.]+)")
+            set(PS_OPENMP_RUNTIME_VERSION "${CMAKE_MATCH_1}")
+        endif()
+    endif()
+endif()
+configure_file(ui/PsThirdPartyConfig.h.in "${CMAKE_CURRENT_BINARY_DIR}/PsThirdPartyConfig.h" @ONLY)
+if(PDAL_FOUND)
+    # Core links PDAL privately; this one file asks it for its version.
+    set_property(SOURCE ui/ThirdPartyComponents.cpp APPEND PROPERTY
+        INCLUDE_DIRECTORIES ${PDAL_INCLUDE_DIRS})
+endif()
+
 target_include_directories(PointSilvaStudio PRIVATE
+    "${CMAKE_CURRENT_BINARY_DIR}"
     "${CMAKE_CURRENT_SOURCE_DIR}/app"
     "${CMAKE_CURRENT_SOURCE_DIR}/ui"
     "${CMAKE_CURRENT_SOURCE_DIR}/render"
@@ -134,6 +206,7 @@ target_link_libraries(PointSilvaStudio PRIVATE
 
 if(OOC_HAVE_OPENMP)
     target_link_libraries(PointSilvaStudio PRIVATE OpenMP::OpenMP_CXX)
+    target_compile_definitions(PointSilvaStudio PRIVATE OOC_HAVE_OPENMP)   # About window
 endif()
 
 if(ONNXRUNTIME_INCLUDE_DIR AND ONNXRUNTIME_LIBRARY)
