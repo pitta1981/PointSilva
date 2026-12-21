@@ -1,5 +1,9 @@
 cmake_minimum_required(VERSION 3.20)
 project(OocViewer LANGUAGES C CXX)
+option(OOC_PACKAGE "Enable ready-to-run CPack archives" OFF)
+if(OOC_PACKAGE AND UNIX AND NOT APPLE)
+    set(QT_DEPLOY_USE_PATCHELF ON)
+endif()
 
 # ── Build type ───────────────────────────────────────────────────────────────
 #   A viewer of this kind lives or dies on per-point loops (LOD selection, the
@@ -358,6 +362,9 @@ if(CMAKE_CXX_COMPILER_ID STREQUAL "MSVC")
 endif()
 
 message(STATUS "")
+if(OOC_PACKAGE)
+    include(cmake/Packaging.cmake)
+endif()
 message(STATUS "  Formats supported (import / export):")
 message(STATUS "    .las  : YES / YES  (direct reader, no extra deps; lossless)")
 if(_rust_importer)
