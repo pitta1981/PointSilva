@@ -36,7 +36,12 @@ function(ooc_add_dependency name repository tag prefix)
     set(_generator_options)
     set(_launcher)
     set(_configure_override)
+    set(_patch)
     if(DEP_QT)
+        if(APPLE AND OOC_QT_VERSION VERSION_EQUAL "6.10.2")
+            set(_patch PATCH_COMMAND "${CMAKE_COMMAND}" "-DQT_SOURCE_DIR=<SOURCE_DIR>"
+                -P "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/PatchQtArmYield.cmake")
+        endif()
         find_program(_ninja ninja HINTS
             "${CMAKE_GENERATOR_INSTANCE}/Common7/IDE/CommonExtensions/Microsoft/CMake/Ninja"
             REQUIRED)
@@ -95,7 +100,7 @@ function(ooc_add_dependency name repository tag prefix)
         SOURCE_DIR "${_source}"
         BINARY_DIR "${OOC_DEPS_ROOT}/build/${name}-${tag}"
         STAMP_DIR "${OOC_DEPS_ROOT}/stamps/${name}"
-        ${_download} UPDATE_COMMAND ""
+        ${_download} UPDATE_COMMAND "" ${_patch}
         CMAKE_GENERATOR "${_generator}" ${_generator_options}
         LIST_SEPARATOR "|"
         CMAKE_ARGS ${_common_args}

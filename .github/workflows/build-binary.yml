@@ -84,7 +84,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: build-release/_deps/install/qt-${{ env.QT_VERSION }}
-          key: qt-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.BUILD_TYPE }}-qt${{ env.QT_VERSION }}-${{ steps.vtk-toolchain.outputs.id }}-${{ hashFiles('cmake/Superbuild.cmake', 'cmake/Dependencies.cmake') }}
+          key: qt-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.BUILD_TYPE }}-qt${{ env.QT_VERSION }}-${{ steps.vtk-toolchain.outputs.id }}-${{ hashFiles('cmake/Superbuild.cmake', 'cmake/Dependencies.cmake', 'cmake/PatchQtArmYield.cmake') }}
 
       - name: Restore installed VTK
         if: steps.vtk-toolchain.outputs.id != ''
@@ -92,7 +92,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: build-release/_deps/install/vtk-${{ env.VTK_VERSION }}
-          key: vtk-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.BUILD_TYPE }}-qt${{ env.QT_VERSION }}-vtk${{ env.VTK_VERSION }}-${{ steps.vtk-toolchain.outputs.id }}-${{ hashFiles('cmake/Superbuild.cmake', 'cmake/Dependencies.cmake') }}
+          key: vtk-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.BUILD_TYPE }}-qt${{ env.QT_VERSION }}-vtk${{ env.VTK_VERSION }}-${{ steps.vtk-toolchain.outputs.id }}-${{ hashFiles('cmake/Superbuild.cmake', 'cmake/Dependencies.cmake', 'cmake/PatchQtArmYield.cmake') }}
 
       - name: Build on Unix
         if: runner.os != 'Windows'
