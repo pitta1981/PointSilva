@@ -14,78 +14,26 @@ to render hundreds of millions of points in real time.
 
 ## Downloading a ready-to-run build
 
-GitHub **Releases** provides native archives for `ubuntu-latest`, `macos-latest`
-and `windows-latest`, including Qt/VTK, PDAL, ONNX Runtime CPU and the KPConv
-models with their JSON contracts. Extract the archive and run `bin/PointSilvaStudio`
-(Linux), `bin/PointSilvaStudio.exe` (Windows) or `PointSilvaStudio.app` (macOS). Select an ONNX
-file from the included `models` directory when configuring AI classification.
+Ready-to-run binaries for **Linux, macOS and Windows** are available in
+[GitHub Releases](https://github.com/pitta1981/OOCViewer/releases).
+**[Check the latest release](https://github.com/pitta1981/OOCViewer/releases/latest)**
+and download the archive for your operating system and CPU architecture from
+its **Assets** section.
 
-The Linux build requires a graphical desktop, OpenGL drivers and a glibc version
-at least as recent as the Ubuntu runner. The macOS archive targets the runner's
-CPU architecture and is ad-hoc signed, without Apple notarization.
+Extract the archive, then launch:
 
-Push a version tag to build and publish all three archives together:
+| System | Application |
+|--------|-------------|
+| Linux | `bin/PointSilvaStudio` |
+| macOS | `PointSilvaStudio.app` |
+| Windows | `bin/PointSilvaStudio.exe` |
 
-```bash
-git tag v1.0.0
-git push origin v1.0.0
-```
+The archives include the required libraries and AI models. Keep the extracted
+files and directories together. For AI classification, select an ONNX file
+from the included `models` directory.
 
-The version itself is set in one place, `project(PointSilva VERSION …)` in
-`CMakeLists.txt`: update it before tagging. With `PS_EXPECTED_VERSION=v1.0.0` in
-the environment, a build whose version differs stops with an error.
-
-**Actions → Build and release → Run workflow** builds downloadable artifacts
-without publishing a release. Pull requests do not trigger the workflows.
-The workflows call `build_unix.sh` (Linux/macOS) and `build_windows.ps1`
-(Windows). The same scripts initialize the Git submodules, prepare PDAL with
-pinned vcpkg ports, download a
-checksum-verified ONNX Runtime SDK, build the application and package it with
-CMake/CPack. VTK is built automatically when missing. Dependencies stay in
-`.deps/`, build output in `build-release/`, and archives in `dist/`.
-
-To reproduce a release locally, install Git,
-CMake, Ninja, Python 3, a C++20 compiler and Rust/Cargo. Qt is detected by
-CMake; if missing (or older than 6.7 for packaging), the superbuild downloads
-and compiles Qt **6.10.2**, on both local machines and GitHub runners. An
-existing Qt SDK can optionally be selected with `QT_ROOT_DIR`, pointing to the
-directory containing `lib/cmake/Qt6`. On Windows use the Visual Studio C++
-tools and an MSVC x64 SDK if selecting an existing Qt installation.
-
-Linux (Ubuntu) also needs:
-
-```bash
-sudo apt-get install curl zip unzip tar bison flex perl build-essential cmake git ninja-build python3 libx11-dev libx11-xcb-dev libxcb1-dev libxcb-glx0-dev libxcb-randr0-dev libxcb-shape0-dev libxcb-shm0-dev libxcb-sync-dev libxcb-util-dev libxcb-xfixes0-dev libxext-dev libxfixes-dev libxi-dev libxrender-dev libxcb-cursor-dev libxcb-keysyms1-dev libxcb-icccm4-dev libxcb-image0-dev libxcb-render-util0-dev libxcb-xkb-dev libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev libfreetype-dev libsm-dev libice-dev libegl1-mesa-dev autoconf autoconf-archive automake libtool pkg-config patchelf libxerces-c-dev libgl1-mesa-dev libglu1-mesa-dev libxkbcommon-x11-0 libxcb-cursor0
-bash ./build_unix.sh
-```
-
-On macOS, install the Xcode command line tools and Homebrew prerequisites:
-
-```bash
-brew install cmake git ninja python xerces-c libomp autoconf autoconf-archive automake libtool pkg-config
-bash ./build_unix.sh
-```
-
-On Windows, from PowerShell:
-
-```powershell
-./build_windows.ps1
-```
-
-The default runs all phases. To run them separately, pass `dependencies`,
-`build` or `package` to the Unix script, or `-Phase dependencies`, `-Phase build`
-or `-Phase package` to the Windows script. GitHub Actions uses these phases to
-restore/save caches between steps. `BUILD_JOBS` defaults to 3; `BUILD_TYPE`
-defaults to Release, `QT_VERSION` to 6.10.2 and `VTK_VERSION` to 9.6.0. System
-tools must already be installed; the scripts do not run apt or brew. The
-workflow installs system prerequisites, then invokes these same scripts.
-
-The first build can take several hours; subsequent builds reuse
-cached PDAL dependencies and installed Qt/VTK libraries. Each is saved after a
-complete installation even if the application build or packaging later fails.
-The Qt/VTK caches are specific to the OS, CPU architecture, runner image/toolchain, Qt
-and VTK versions, build configuration and dependency build settings. Changes
-to application code or packaging alone do not invalidate it.
+Linux requires a graphical desktop and OpenGL drivers. The macOS application
+is ad-hoc signed and is not notarized by Apple.
 
 ## Storage backends
 
@@ -486,6 +434,53 @@ If you already cloned without it:
 ```bash
 git submodule update --init --recursive
 ```
+
+---
+
+## Building with the helper scripts
+
+`build_unix.sh` (Linux/macOS) and `build_windows.ps1` (Windows) initialize the
+Git submodules, build PDAL with vcpkg, download ONNX Runtime, and compile and
+package PointSilva Studio. Qt and VTK are built automatically when missing.
+Dependencies stay in `.deps/`, build output in `build-release/`, and archives
+in `dist/`.
+
+Install Git,
+CMake, Ninja, Python 3, a C++20 compiler and Rust/Cargo. Qt is detected by
+CMake; if missing (or older than 6.7 for packaging), the superbuild downloads
+and compiles Qt **6.10.2** when needed. An
+existing Qt SDK can optionally be selected with `QT_ROOT_DIR`, pointing to the
+directory containing `lib/cmake/Qt6`. On Windows use the Visual Studio C++
+tools and an MSVC x64 SDK if selecting an existing Qt installation.
+
+Linux (Ubuntu) also needs:
+
+```bash
+sudo apt-get install curl zip unzip tar bison flex perl build-essential cmake git ninja-build python3 libx11-dev libx11-xcb-dev libxcb1-dev libxcb-glx0-dev libxcb-randr0-dev libxcb-shape0-dev libxcb-shm0-dev libxcb-sync-dev libxcb-util-dev libxcb-xfixes0-dev libxext-dev libxfixes-dev libxi-dev libxrender-dev libxcb-cursor-dev libxcb-keysyms1-dev libxcb-icccm4-dev libxcb-image0-dev libxcb-render-util0-dev libxcb-xkb-dev libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev libfreetype-dev libsm-dev libice-dev libegl1-mesa-dev autoconf autoconf-archive automake libtool pkg-config patchelf libxerces-c-dev libgl1-mesa-dev libglu1-mesa-dev libxkbcommon-x11-0 libxcb-cursor0
+bash ./build_unix.sh
+```
+
+On macOS, install the Xcode command line tools and Homebrew prerequisites:
+
+```bash
+brew install cmake git ninja python xerces-c libomp autoconf autoconf-archive automake libtool pkg-config
+bash ./build_unix.sh
+```
+
+On Windows, from PowerShell:
+
+```powershell
+./build_windows.ps1
+```
+
+The default runs all phases. To run them separately, pass `dependencies`,
+`build` or `package` to the Unix script, or `-Phase dependencies`, `-Phase build`
+or `-Phase package` to the Windows script. `BUILD_JOBS` defaults to 3; `BUILD_TYPE`
+defaults to Release, `QT_VERSION` to 6.10.2 and `VTK_VERSION` to 9.6.0. System
+tools must already be installed; the scripts do not run apt or brew.
+
+The first build can take several hours. Subsequent builds reuse completed
+dependencies and the installed Qt/VTK libraries.
 
 ---
 
