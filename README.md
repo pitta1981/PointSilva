@@ -40,30 +40,30 @@ CMake/CPack. VTK is built automatically when missing. Dependencies stay in
 `.deps/`, build output in `build-release/`, and archives in `dist/`.
 
 To reproduce a release locally, initialize the submodules and install Git,
-CMake, a C++20 compiler, Rust/Cargo and Qt **6.10.2** (including OpenGLWidgets).
-On Windows use the MSVC x64 Qt SDK and Visual Studio C++ tools. Set
-`QT_ROOT_DIR` to the Qt SDK directory containing `lib/cmake/Qt6`.
+CMake, Ninja, Python 3, a C++20 compiler and Rust/Cargo. Qt is detected by
+CMake; if missing (or older than 6.7 for packaging), the superbuild downloads
+and compiles Qt **6.10.2**, on both local machines and GitHub runners. An
+existing Qt SDK can optionally be selected with `QT_ROOT_DIR`, pointing to the
+directory containing `lib/cmake/Qt6`. On Windows use the Visual Studio C++
+tools and an MSVC x64 SDK if selecting an existing Qt installation.
 
 Linux (Ubuntu) also needs:
 
 ```bash
-sudo apt-get install build-essential ninja-build autoconf autoconf-archive automake libtool pkg-config patchelf libxerces-c-dev libgl1-mesa-dev libglu1-mesa-dev libxkbcommon-x11-0 libxcb-cursor0
-export QT_ROOT_DIR="$HOME/Qt/6.10.2/gcc_64"
+sudo apt-get install build-essential cmake git ninja-build python3 libx11-dev libx11-xcb-dev libxcb1-dev libxcb-glx0-dev libxcb-randr0-dev libxcb-shape0-dev libxcb-shm0-dev libxcb-sync-dev libxcb-util-dev libxcb-xfixes0-dev libxext-dev libxfixes-dev libxi-dev libxrender-dev libxcb-cursor-dev libxcb-keysyms1-dev libxcb-icccm4-dev libxcb-image0-dev libxcb-render-util0-dev libxcb-xkb-dev libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev libfreetype-dev libsm-dev libice-dev libegl1-mesa-dev autoconf autoconf-archive automake libtool pkg-config patchelf libxerces-c-dev libgl1-mesa-dev libglu1-mesa-dev libxkbcommon-x11-0 libxcb-cursor0
 bash ./build_unix.sh
 ```
 
 On macOS, install the Xcode command line tools and Homebrew prerequisites:
 
 ```bash
-brew install ninja xerces-c libomp autoconf autoconf-archive automake libtool pkg-config
-export QT_ROOT_DIR="$HOME/Qt/6.10.2/macos"
+brew install cmake git ninja python xerces-c libomp autoconf autoconf-archive automake libtool pkg-config
 bash ./build_unix.sh
 ```
 
 On Windows, from PowerShell:
 
 ```powershell
-$env:QT_ROOT_DIR = 'C:/Qt/6.10.2/msvc2022_64'
 ./build_windows.ps1
 ```
 
@@ -71,13 +71,14 @@ The default runs all phases. To run them separately, pass `dependencies`,
 `build` or `package` to the Unix script, or `-Phase dependencies`, `-Phase build`
 or `-Phase package` to the Windows script. GitHub Actions uses these phases to
 restore/save caches between steps. `BUILD_JOBS` defaults to 3; `BUILD_TYPE`
-defaults to Release and `VTK_VERSION` to 9.6.0. System tools and Qt must already
-be installed; the scripts do not run apt, brew or install Qt themselves.
+defaults to Release, `QT_VERSION` to 6.10.2 and `VTK_VERSION` to 9.6.0. System
+tools must already be installed; the scripts do not run apt or brew. The
+workflow installs system prerequisites, then invokes these same scripts.
 
 The first build can take several hours; subsequent builds reuse
-cached PDAL dependencies and the installed VTK libraries. VTK is saved after a
+cached PDAL dependencies and installed Qt/VTK libraries. Each is saved after a
 complete installation even if the application build or packaging later fails.
-Its cache is specific to the OS, CPU architecture, runner image/toolchain, Qt
+The Qt/VTK caches are specific to the OS, CPU architecture, runner image/toolchain, Qt
 and VTK versions, build configuration and dependency build settings. Changes
 to application code or packaging alone do not invalidate it.
 
@@ -619,7 +620,7 @@ cmake -S . -B build
 cmake --build build --config Release
 ```
 
-The defaults are QtBase 6.10.1, VTK 9.6.0 and Xerces-C++ 3.3.0. Only required
+The defaults are QtBase 6.10.2, VTK 9.6.0 and Xerces-C++ 3.3.0. Only required
 VTK modules are enabled. Downloads, build trees and installations are kept
 under `build/_deps`; the application sub-build is under `build/app`. The
 executable remains `build/Release/PointSilvaStudio.exe` with Visual Studio, including
@@ -653,12 +654,12 @@ to complete upstream source trees for the missing libraries.
 | `OOC_FETCH_DEPENDENCIES` | `ON` | Download/build missing Qt, VTK and Xerces |
 | `OOC_DEPS_ROOT` | `build/_deps` | Dependency sources, build trees and installations |
 | `OOC_DEPS_JOBS` | `2` | Parallel compilation jobs per dependency |
-| `OOC_QT_VERSION` | `6.10.1` | QtBase version when Qt is missing |
+| `OOC_QT_VERSION` | `6.10.2` | QtBase version when Qt is missing |
 | `OOC_VTK_VERSION` | `9.6.0` | VTK version when VTK is missing |
 | `OOC_XERCES_VERSION` | `3.3.0` | Xerces-C++ version when Xerces is missing |
-| `Qt6_DIR` | Auto-detected | Directory containing `Qt6Config.cmake`, e.g. `C:/Qt/6.10.1/msvc2022_64/lib/cmake/Qt6` |
+| `Qt6_DIR` | Auto-detected | Directory containing `Qt6Config.cmake`, e.g. `C:/Qt/6.10.2/msvc2022_64/lib/cmake/Qt6` |
 | `VTK_DIR` | Auto-detected | Directory containing `vtk-config.cmake` or `VTKConfig.cmake`, e.g. `C:/Libraries/vtk/build/lib/cmake/vtk-9.6` |
-| `CMAKE_PREFIX_PATH` | System search paths | Installation prefixes to search for dependencies, separated by `;`, e.g. `C:/Qt/6.10.1/msvc2022_64;C:/vcpkg/installed/x64-windows` |
+| `CMAKE_PREFIX_PATH` | System search paths | Installation prefixes to search for dependencies, separated by `;`, e.g. `C:/Qt/6.10.2/msvc2022_64;C:/vcpkg/installed/x64-windows` |
 | `XercesC_INCLUDE_DIR` | Auto-detected | Include directory containing `xercesc/`, e.g. `C:/Libraries/xerces/include` |
 | `XercesC_LIBRARY_RELEASE` | Auto-detected | Full path to the Xerces release library (`.lib`, `.so` or `.dylib`) |
 | `XercesC_LIBRARY_DEBUG` | Auto-detected | Full path to the Xerces debug library, if available |
@@ -671,7 +672,7 @@ To use existing installations on Windows (PowerShell):
 
 ```powershell
 cmake -S . -B build `
-    -DQt6_DIR="C:/Qt/6.10.1/msvc2022_64/lib/cmake/Qt6" `
+    -DQt6_DIR="C:/Qt/6.10.2/msvc2022_64/lib/cmake/Qt6" `
     -DVTK_DIR="C:/Libraries/vtk/build/lib/cmake/vtk-9.6" `
     -DCMAKE_PREFIX_PATH="C:/vcpkg/installed/x64-windows"
 ```

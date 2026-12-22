@@ -11,6 +11,7 @@ function Invoke-Checked {
     if ($LASTEXITCODE -ne 0) { throw "$Program failed with exit code $LASTEXITCODE" }
 }
 $buildType = if ($env:BUILD_TYPE) { $env:BUILD_TYPE } else { 'Release' }
+$qtVersion = if ($env:QT_VERSION) { $env:QT_VERSION } else { '6.10.2' }
 $vtkVersion = if ($env:VTK_VERSION) { $env:VTK_VERSION } else { '9.6.0' }
 $jobs = if ($env:BUILD_JOBS) { $env:BUILD_JOBS } else { '3' }
 if ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString() -ne 'X64') {
@@ -19,9 +20,9 @@ if ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString
 $env:OOC_PDAL_PREFIX = "$PSScriptRoot/.deps/vcpkg/installed/release"
 $env:ONNXRUNTIME_ROOT = "$PSScriptRoot/.deps/onnxruntime-win-x64-1.23.2"
 if (!$env:VCPKG_BINARY_SOURCES) { $env:VCPKG_BINARY_SOURCES = "clear;files,$PSScriptRoot/.cache/vcpkg,readwrite" }
-if ($Phase -in @('all', 'build')) {
-    if (!$env:QT_ROOT_DIR -or !(Test-Path "$env:QT_ROOT_DIR/lib/cmake/Qt6/Qt6Config.cmake")) {
-        throw 'Set QT_ROOT_DIR to the Qt MSVC x64 SDK directory (Qt 6.10.2 for release parity).'
+if ($env:QT_ROOT_DIR) {
+    if (!(Test-Path "$env:QT_ROOT_DIR/lib/cmake/Qt6/Qt6Config.cmake")) {
+        throw 'Qt6Config.cmake not found under QT_ROOT_DIR.'
     }
 }
 if ($Phase -in @('all', 'dependencies')) {
@@ -63,8 +64,10 @@ set(VCPKG_BUILD_TYPE release)
 }
 if ($Phase -in @('all', 'build')) {
     Invoke-Checked -Program cargo -Arguments @('--version')
-    Invoke-Checked -Program cmake -Arguments @('-S', '.', '-B', 'build-release', "-DCMAKE_BUILD_TYPE=$buildType", "-DOOC_DEPS_JOBS=$jobs", '-DOOC_PACKAGE=ON', "-DOOC_VTK_VERSION=$vtkVersion",
-        "-DCMAKE_PREFIX_PATH=$env:OOC_PDAL_PREFIX;$env:QT_ROOT_DIR;$PSScriptRoot/build-release/_deps/install/vtk-$vtkVersion", "-DQt6_DIR=$env:QT_ROOT_DIR/lib/cmake/Qt6")
+    $qtArgs = @()
+    if ($env:QT_ROOT_DIR) { $qtArgs += "-DQt6_DIR=$env:QT_ROOT_DIR/lib/cmake/Qt6" }
+    Invoke-Checked -Program cmake -Arguments (@('-S', '.', '-B', 'build-release', "-DCMAKE_BUILD_TYPE=$buildType", "-DOOC_DEPS_JOBS=$jobs", '-DOOC_PACKAGE=ON', '-DOOC_FETCH_DEPENDENCIES=ON', "-DOOC_QT_VERSION=$qtVersion", "-DOOC_VTK_VERSION=$vtkVersion",
+        "-DCMAKE_PREFIX_PATH=$env:OOC_PDAL_PREFIX;$env:QT_ROOT_DIR;$PSScriptRoot/build-release/_deps/install/qt-$qtVersion;$PSScriptRoot/build-release/_deps/install/vtk-$vtkVersion") + $qtArgs)
     Invoke-Checked -Program cmake -Arguments @('--build', 'build-release', '--config', $buildType, '--parallel', $jobs)
 }
 if ($Phase -in @('all', 'package')) {

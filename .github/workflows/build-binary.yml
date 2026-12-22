@@ -29,16 +29,11 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y ninja-build autoconf autoconf-archive automake libtool pkg-config patchelf libxerces-c-dev libgl1-mesa-dev libglu1-mesa-dev libxkbcommon-x11-0 libxcb-cursor0
+          sudo apt-get install -y ninja-build python3 libx11-dev libx11-xcb-dev libxcb1-dev libxcb-glx0-dev libxcb-randr0-dev libxcb-shape0-dev libxcb-shm0-dev libxcb-sync-dev libxcb-util-dev libxcb-xfixes0-dev libxext-dev libxfixes-dev libxi-dev libxrender-dev libxcb-cursor-dev libxcb-keysyms1-dev libxcb-icccm4-dev libxcb-image0-dev libxcb-render-util0-dev libxcb-xkb-dev libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev libfreetype-dev libsm-dev libice-dev libegl1-mesa-dev autoconf autoconf-archive automake libtool pkg-config patchelf libxerces-c-dev libgl1-mesa-dev libglu1-mesa-dev libxkbcommon-x11-0 libxcb-cursor0
 
       - name: Install macOS build tools
         if: runner.os == 'macOS'
-        run: brew install ninja xerces-c libomp autoconf autoconf-archive automake libtool pkg-config
-
-      - uses: jurplel/install-qt-action@v4
-        with:
-          version: ${{ env.QT_VERSION }}
-          cache: true
+        run: brew install ninja python xerces-c libomp autoconf autoconf-archive automake libtool pkg-config
 
       - uses: actions/cache/restore@v4
         id: pdal-cache
@@ -79,9 +74,17 @@ jobs:
         shell: bash
         run: |
           if [ -z "${ImageVersion:-}" ]; then exit 0; fi
-          printf '%s\n' "$ImageOS" "$ImageVersion" "$GITHUB_WORKSPACE" "$QT_ROOT_DIR" "$(cmake --version)" > .deps/vtk-toolchain.txt
+          printf '%s\n' "$ImageOS" "$ImageVersion" "$GITHUB_WORKSPACE" "${QT_ROOT_DIR:-auto}" "$(cmake --version)" > .deps/vtk-toolchain.txt
           fingerprint="$(cmake -E sha256sum .deps/vtk-toolchain.txt)"
           echo "id=${fingerprint%% *}" >> "$GITHUB_OUTPUT"
+
+      - name: Restore installed Qt
+        if: steps.vtk-toolchain.outputs.id != ''
+        id: qt-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: build-release/_deps/install/qt-${{ env.QT_VERSION }}
+          key: qt-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.BUILD_TYPE }}-qt${{ env.QT_VERSION }}-${{ steps.vtk-toolchain.outputs.id }}-${{ hashFiles('cmake/Superbuild.cmake', 'cmake/Dependencies.cmake') }}
 
       - name: Restore installed VTK
         if: steps.vtk-toolchain.outputs.id != ''
@@ -100,6 +103,13 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: ./build_windows.ps1 -Phase build
+
+      - name: Save installed Qt even if a later build failed
+        if: always() && steps.qt-cache.outputs.cache-primary-key != '' && steps.qt-cache.outputs.cache-hit != 'true' && hashFiles('build-release/_deps/stamps/ooc-qt/**/ooc-qt-install') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: build-release/_deps/install/qt-${{ env.QT_VERSION }}
+          key: ${{ steps.qt-cache.outputs.cache-primary-key }}
 
       # ExternalProject writes the install stamp only after a complete installation.
       - name: Save installed VTK even if the application build failed

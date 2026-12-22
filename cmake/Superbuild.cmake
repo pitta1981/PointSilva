@@ -1,5 +1,5 @@
 include(ExternalProject)
-set(OOC_QT_VERSION "6.10.1" CACHE STRING "Qt source version for missing Qt")
+set(OOC_QT_VERSION "6.10.2" CACHE STRING "Qt source version for missing Qt")
 set(OOC_VTK_VERSION "9.6.0" CACHE STRING "VTK source version for missing VTK")
 set(OOC_XERCES_VERSION "3.3.0" CACHE STRING "Xerces source version for missing Xerces")
 set(OOC_DEPS_ROOT "${CMAKE_BINARY_DIR}/_deps" CACHE PATH

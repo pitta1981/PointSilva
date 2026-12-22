@@ -8,7 +8,12 @@ if(CMAKE_CROSSCOMPILING)
     return()
 endif()
 
-find_package(Qt6 QUIET COMPONENTS Core Widgets Concurrent OpenGLWidgets)
+# Packaging needs the deployment APIs introduced in Qt 6.7.
+set(_ooc_qt_min_version 6.0)
+if(OOC_PACKAGE)
+    set(_ooc_qt_min_version 6.7)
+endif()
+find_package(Qt6 ${_ooc_qt_min_version} QUIET COMPONENTS Core Widgets Concurrent OpenGLWidgets)
 if(Qt6_FOUND)
     find_package(VTK 9.0 QUIET COMPONENTS
         CommonCore CommonDataModel RenderingCore RenderingOpenGL2

@@ -6,6 +6,7 @@ root="$PWD"
 phase="${1:-all}"
 case "$phase" in all|dependencies|build|package) ;; *) echo "Usage: $0 [all|dependencies|build|package]" >&2; exit 2 ;; esac
 BUILD_TYPE="${BUILD_TYPE:-Release}"
+QT_VERSION="${QT_VERSION:-6.10.2}"
 VTK_VERSION="${VTK_VERSION:-9.6.0}"
 BUILD_JOBS="${BUILD_JOBS:-3}"
 case "$(uname -s)/$(uname -m)" in
@@ -17,8 +18,7 @@ esac
 export OOC_PDAL_PREFIX="$root/.deps/vcpkg/installed/release"
 export ONNXRUNTIME_ROOT="$root/.deps/onnxruntime-$sdk-1.23.2"
 export VCPKG_BINARY_SOURCES="${VCPKG_BINARY_SOURCES:-clear;files,$root/.cache/vcpkg,readwrite}"
-if [[ "$phase" == all || "$phase" == build ]]; then
-  : "${QT_ROOT_DIR:?Set QT_ROOT_DIR to the Qt SDK directory (Qt 6.10.2 for release parity).}"
+if [[ -n "${QT_ROOT_DIR:-}" ]]; then
   [[ -f "$QT_ROOT_DIR/lib/cmake/Qt6/Qt6Config.cmake" ]] || { echo 'Qt6Config.cmake not found under QT_ROOT_DIR.' >&2; exit 1; }
 fi
 if [[ "$phase" == all || "$phase" == dependencies ]]; then
@@ -54,9 +54,11 @@ TRIPLET
 fi
 if [[ "$phase" == all || "$phase" == build ]]; then
   cargo --version
-  cmake -S . -B build-release -DCMAKE_BUILD_TYPE="$BUILD_TYPE" -DOOC_DEPS_JOBS="$BUILD_JOBS" -DOOC_PACKAGE=ON -DOOC_VTK_VERSION="$VTK_VERSION" \
-    -DCMAKE_PREFIX_PATH="$OOC_PDAL_PREFIX;$QT_ROOT_DIR;$root/build-release/_deps/install/vtk-$VTK_VERSION" \
-    -DQt6_DIR="$QT_ROOT_DIR/lib/cmake/Qt6"
+  qt_args=()
+  if [[ -n "${QT_ROOT_DIR:-}" ]]; then qt_args+=("-DQt6_DIR=$QT_ROOT_DIR/lib/cmake/Qt6"); fi
+  cmake -S . -B build-release -DCMAKE_BUILD_TYPE="$BUILD_TYPE" -DOOC_DEPS_JOBS="$BUILD_JOBS" -DOOC_PACKAGE=ON -DOOC_FETCH_DEPENDENCIES=ON -DOOC_QT_VERSION="$QT_VERSION" -DOOC_VTK_VERSION="$VTK_VERSION" \
+    -DCMAKE_PREFIX_PATH="$OOC_PDAL_PREFIX;${QT_ROOT_DIR:-};$root/build-release/_deps/install/qt-$QT_VERSION;$root/build-release/_deps/install/vtk-$VTK_VERSION" \
+    "${qt_args[@]}"
   cmake --build build-release --config "$BUILD_TYPE" --parallel "$BUILD_JOBS"
 fi
 if [[ "$phase" == all || "$phase" == package ]]; then
