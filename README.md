@@ -54,7 +54,7 @@ tools and an MSVC x64 SDK if selecting an existing Qt installation.
 Linux (Ubuntu) also needs:
 
 ```bash
-sudo apt-get install build-essential cmake git ninja-build python3 libx11-dev libx11-xcb-dev libxcb1-dev libxcb-glx0-dev libxcb-randr0-dev libxcb-shape0-dev libxcb-shm0-dev libxcb-sync-dev libxcb-util-dev libxcb-xfixes0-dev libxext-dev libxfixes-dev libxi-dev libxrender-dev libxcb-cursor-dev libxcb-keysyms1-dev libxcb-icccm4-dev libxcb-image0-dev libxcb-render-util0-dev libxcb-xkb-dev libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev libfreetype-dev libsm-dev libice-dev libegl1-mesa-dev autoconf autoconf-archive automake libtool pkg-config patchelf libxerces-c-dev libgl1-mesa-dev libglu1-mesa-dev libxkbcommon-x11-0 libxcb-cursor0
+sudo apt-get install curl zip unzip tar build-essential cmake git ninja-build python3 libx11-dev libx11-xcb-dev libxcb1-dev libxcb-glx0-dev libxcb-randr0-dev libxcb-shape0-dev libxcb-shm0-dev libxcb-sync-dev libxcb-util-dev libxcb-xfixes0-dev libxext-dev libxfixes-dev libxi-dev libxrender-dev libxcb-cursor-dev libxcb-keysyms1-dev libxcb-icccm4-dev libxcb-image0-dev libxcb-render-util0-dev libxcb-xkb-dev libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev libfreetype-dev libsm-dev libice-dev libegl1-mesa-dev autoconf autoconf-archive automake libtool pkg-config patchelf libxerces-c-dev libgl1-mesa-dev libglu1-mesa-dev libxkbcommon-x11-0 libxcb-cursor0
 bash ./build_unix.sh
 ```
 
