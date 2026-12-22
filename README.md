@@ -1,3 +1,5 @@
+![PointSilva Studio splash screen](studio/branding/splash_studio@2x.png)
+
 # PointSilva — large point clouds, out of core
 
 PointSilva is two products built from this repository:
