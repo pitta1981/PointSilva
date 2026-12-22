@@ -14,7 +14,7 @@ to render hundreds of millions of points in real time.
 
 ## Downloading a ready-to-run build
 
-Ready-to-run binaries for **Linux, macOS and Windows** are available in
+Ready-to-run binaries for **Linux, macOS and Windows** will be available in
 [GitHub Releases](https://github.com/pitta1981/OOCViewer/releases).
 **[Check the latest release](https://github.com/pitta1981/OOCViewer/releases/latest)**
 and download the archive for your operating system and CPU architecture from
