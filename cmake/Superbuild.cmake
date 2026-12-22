@@ -120,6 +120,8 @@ if(NOT Qt6_FOUND)
     ooc_add_dependency(ooc-qt https://github.com/qt/qtbase.git
         "v${OOC_QT_VERSION}" "${_qt_prefix}" QT ARGS
         -DQT_BUILD_TESTS:BOOL=OFF -DQT_BUILD_EXAMPLES:BOOL=OFF
+        # Keep host tools such as moc independent of vcpkg's shared PCRE2.
+        -DFEATURE_system_pcre2:BOOL=OFF
         -DFEATURE_opengl:BOOL=ON -DFEATURE_widgets:BOOL=ON
         -DFEATURE_concurrent:BOOL=ON)
     list(APPEND _deps ooc-qt)
