@@ -100,10 +100,12 @@ function(ooc_add_dependency name repository tag prefix)
     endif()
     string(REPLACE ";" "|" _search_prefixes "${_prefixes}")
     if(DEP_QT)
+        # A dependency prefix can expose vcpkg headers to Qt's bundled libraries.
+        # Its pcre2.h hardcodes DLL imports, even when PCRE2_STATIC is defined.
         set(_configure_override CONFIGURE_COMMAND ${_launcher} "${CMAKE_COMMAND}"
             -G "${_generator}" -S <SOURCE_DIR> -B <BINARY_DIR>
             ${_common_args} "-DCMAKE_INSTALL_PREFIX:PATH=${prefix}"
-            "-DCMAKE_PREFIX_PATH:STRING=${_search_prefixes}" ${DEP_ARGS})
+            "-DCMAKE_PREFIX_PATH:STRING=" ${DEP_ARGS})
     endif()
     ExternalProject_Add(${name}
         PREFIX "${OOC_DEPS_ROOT}/${name}"
