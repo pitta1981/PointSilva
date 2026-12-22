@@ -26,6 +26,7 @@ if ($env:QT_ROOT_DIR) {
     }
 }
 if ($Phase -in @('all', 'dependencies')) {
+    Invoke-Checked -Program git -Arguments @('submodule', 'update', '--init', '--recursive')
     New-Item -ItemType Directory -Force .deps/triplets, .cache/vcpkg | Out-Null
     if (!(Test-Path .deps/vcpkg/.git)) {
         if (Test-Path .deps/vcpkg) { throw '.deps/vcpkg exists but is not a Git checkout.' }

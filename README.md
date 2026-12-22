@@ -38,12 +38,13 @@ the environment, a build whose version differs stops with an error.
 **Actions → Build and release → Run workflow** builds downloadable artifacts
 without publishing a release. Pull requests do not trigger the workflows.
 The workflows call `build_unix.sh` (Linux/macOS) and `build_windows.ps1`
-(Windows). The same scripts prepare PDAL with pinned vcpkg ports, download a
+(Windows). The same scripts initialize the Git submodules, prepare PDAL with
+pinned vcpkg ports, download a
 checksum-verified ONNX Runtime SDK, build the application and package it with
 CMake/CPack. VTK is built automatically when missing. Dependencies stay in
 `.deps/`, build output in `build-release/`, and archives in `dist/`.
 
-To reproduce a release locally, initialize the submodules and install Git,
+To reproduce a release locally, install Git,
 CMake, Ninja, Python 3, a C++20 compiler and Rust/Cargo. Qt is detected by
 CMake; if missing (or older than 6.7 for packaging), the superbuild downloads
 and compiles Qt **6.10.2**, on both local machines and GitHub runners. An

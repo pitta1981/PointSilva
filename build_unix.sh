@@ -22,6 +22,7 @@ if [[ -n "${QT_ROOT_DIR:-}" ]]; then
   [[ -f "$QT_ROOT_DIR/lib/cmake/Qt6/Qt6Config.cmake" ]] || { echo 'Qt6Config.cmake not found under QT_ROOT_DIR.' >&2; exit 1; }
 fi
 if [[ "$phase" == all || "$phase" == dependencies ]]; then
+  git submodule update --init --recursive
   mkdir -p .deps/triplets .cache/vcpkg
   if [[ ! -d .deps/vcpkg/.git ]]; then
     [[ ! -e .deps/vcpkg ]] || { echo '.deps/vcpkg exists but is not a Git checkout.' >&2; exit 1; }
