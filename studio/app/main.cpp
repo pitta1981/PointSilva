@@ -11,6 +11,8 @@
 #include "PointMask.h"
 #include "SourceExport.h"
 #include "SourceExportDialog.h"
+#include "PsVersion.h"
+#include "SplashScreen.h"
 #include <QThread>
 #include <QTimer>
 #include "AlignDialog.h"
@@ -18,6 +20,7 @@
 #include "MacApp.h"
 #endif
 #include <QApplication>
+#include <QIcon>
 #include <QTextStream>
 #include <QSurfaceFormat>
 #include <QVTKOpenGLNativeWidget.h>
@@ -35,6 +38,7 @@
 #include <cmath>
 #include <chrono>
 #include <limits>
+#include <memory>
 
 // ── Synthetic demo cloud ───────────────────────────────────────────────────
 //   Three recognisable shapes so lasso selection is easy to test.
@@ -813,6 +817,15 @@ static void migrateLegacySettings()
 // ── main ──────────────────────────────────────────────────────────────────
 int main(int argc, char* argv[])
 {
+    // ── --version ─────────────────────────────────────────────────────────
+    //   Before QApplication: it must work with no display available.
+    for (int i = 1; i < argc; ++i) {
+        if (qstrcmp(argv[i], "--version") != 0) continue;
+        QTextStream(stdout) << "PointSilva Studio\n" << psver::fullString() << "\n"
+                            << psver::copyrightLine() << "\n" << psver::licenseLine() << "\n";
+        return 0;
+    }
+
     // Il formato di superficie OpenGL va impostato come default PRIMA di
     // creare QApplication, altrimenti QVTKOpenGLNativeWidget non lo rispetta.
     QSurfaceFormat fmt = QVTKOpenGLNativeWidget::defaultFormat();
@@ -823,6 +836,15 @@ int main(int argc, char* argv[])
     // Identity used by QSettings (and the macOS menu bar / window list).
     app.setOrganizationName("PointSilva");
     app.setApplicationName("PointSilva Studio");
+    app.setApplicationVersion(psver::version());
+    app.setDesktopFileName("pointsilva-studio");   // Linux: matches the .desktop file / icon
+    {
+        // Window, taskbar and Dock icon, from the sizes compiled into the binary.
+        QIcon icon;
+        for (int px : {16, 32, 48, 64, 128, 256, 512})
+            icon.addFile(QStringLiteral(":/branding/icons/pointsilva-%1.png").arg(px));
+        app.setWindowIcon(icon);
+    }
     migrateLegacySettings();
 
     // ── --importer rust|cpp ───────────────────────────────────────────────
@@ -1265,6 +1287,27 @@ int main(int argc, char* argv[])
         }
     }
 
+    // ── Splash ────────────────────────────────────────────────────────────
+    //   Solo da qui in poi: tutte le modalità headless sono già uscite.
+    //   --no-splash la disattiva; i selftest la saltano da soli.
+    std::unique_ptr<SplashScreen> splash;
+    if (!app.arguments().contains("--no-splash")
+        && !qEnvironmentVariableIsSet("OOC_OPTIMIZE_SELFTEST")) {
+#ifdef __APPLE__
+        macBringAppToFront();   // altrimenti, da terminale, resta dietro alle altre finestre
+#endif
+        splash = std::make_unique<SplashScreen>();
+        splash->present();
+    }
+    // Da chiamare prima di aprire un dialogo: la splash è sempre in primo
+    // piano e lo coprirebbe.
+    auto leaveSplash = [&] {
+        if (!splash) return;
+        splash->waitMinimum();
+        splash->hide();
+        QApplication::processEvents();   // via dallo schermo prima che il dialogo si apra
+    };
+
     if (!arg.isEmpty()) {
         // ── Percorso passato da riga di comando ──────────────────────────
         if (isDirectlyViewable(arg)) {
@@ -1273,10 +1316,12 @@ int main(int argc, char* argv[])
         } else if (CloudReader::canRead(arg) || RustImporter::handles(arg)) {
             // Formato sorgente supportato (LAS/E57/LAZ): lo importa mostrando
             // il dialog di progresso e ottiene il .ooc risultante.
+            leaveSplash();
             oocPath = importWithProgress(arg, nullptr, false);
         } else {
             // Estensione non riconosciuta (o supporto non compilato, es. E57
             // senza HAVE_E57): avvisa e termina.
+            leaveSplash();
             QMessageBox::critical(nullptr, "Unsupported format",
                 "Supported: .ooc  .las"
 #ifdef HAVE_COPC
@@ -1328,6 +1373,7 @@ int main(int argc, char* argv[])
 #endif
         // Più file selezionati insieme (.las/.e57) = unione in un unico
         // .ooc multi-sorgente, con gli stessi dialog della GUI.
+        leaveSplash();
         const QStringList picked = QFileDialog::getOpenFileNames(
             nullptr, "Open point cloud (select several .las/.e57 or .ooc files to merge)", {}, filter);
         const QString chosen = picked.isEmpty() ? QString() : picked.first();
@@ -1338,7 +1384,13 @@ int main(int argc, char* argv[])
             // Utente ha annullato il dialog: invece di uscire, genera (se non
             // già presente) e apre una nuvola sintetica dimostrativa.
             oocPath = "demo.ooc";
-            if (!QFileInfo::exists(oocPath)) generateDemo(oocPath);
+            if (!QFileInfo::exists(oocPath)) {
+                if (splash) {
+                    splash->setProgress(-1, "Generating the demo cloud…");
+                    splash->present();
+                }
+                generateDemo(oocPath);
+            }
         } else {
             // File scelto: se è già apribile così com'è (.ooc oppure COPC, che
             // ha la propria gerarchia a bordo) lo si usa direttamente,
@@ -1357,9 +1409,19 @@ int main(int argc, char* argv[])
     // NON è ancora stata caricata in memoria: il caricamento vero e proprio
     // (mmap dell'indice + dei nodi) avviene dentro il costruttore di
     // MainWindow, che chiama OocCloud::load(oocPath) (vedi MainWindow.cpp).
+    if (splash) {
+        // Nessuna percentuale: l'apertura non ne fornisce una reale.
+        splash->setProgress(-1, "Opening " + QFileInfo(oocPath).fileName() + "…");
+        splash->present();
+    }
     MainWindow win(oocPath);
     win.resize(1280, 800);
+    if (splash) splash->waitMinimum();
     win.show();
+    if (splash) {
+        splash->finish(&win);
+        splash.reset();
+    }
     // Test aid (see MainWindow::onOptimizeFile): run the optimization alone.
     if (qEnvironmentVariableIsSet("OOC_OPTIMIZE_SELFTEST"))
         QTimer::singleShot(1500, &win, [&win] { QMetaObject::invokeMethod(&win, "onOptimizeFile"); QTimer::singleShot(500, qApp, &QApplication::quit); });

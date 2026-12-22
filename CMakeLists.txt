@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(PointSilva LANGUAGES C CXX)
+project(PointSilva VERSION 1.0.0 LANGUAGES C CXX)
 
 # ── Layout ───────────────────────────────────────────────────────────────────
 #   PointSilva is two products built from one tree:
@@ -20,6 +20,8 @@ project(PointSilva LANGUAGES C CXX)
 #
 #   This file holds what both share: build type, language level, and the
 #   third-party packages (found or built once, here).
+
+# Portable runtime archives (CPack), see cmake/Packaging.cmake.
 option(OOC_PACKAGE "Enable ready-to-run CPack archives" OFF)
 if(OOC_PACKAGE AND UNIX AND NOT APPLE)
     set(QT_DEPLOY_USE_PATCHELF ON)
@@ -58,12 +60,16 @@ set(CMAKE_AUTOMOC ON)
 if(APPLE)
     enable_language(OBJCXX)
 endif()
+if(WIN32)
+    enable_language(RC)   # studio/branding/PointSilvaStudio.rc: the .exe icon
+endif()
 
 # ── Qt 6 ────────────────────────────────────────────────────────────────────
 include(cmake/Dependencies.cmake)
 if(OOC_USING_SUPERBUILD)
     return()
 endif()
+include(cmake/PsVersion.cmake)
 find_package(Qt6 REQUIRED COMPONENTS Core Widgets Concurrent)
 
 # ── VTK 9.6 (Studio only) ─────────────────────────────────────────────────
@@ -75,6 +81,8 @@ find_package(VTK 9.0 REQUIRED COMPONENTS
 # Note: VTK::RenderingPoints (vtkPointGaussianMapper) is NOT required.
 # The viewer uses vtkPolyDataMapper + GL_POINTS, which lives in RenderingCore.
 
+# std::async / std::future in CloudReader need a threading runtime (pthread on
+# Unix). Qt already pulls it in transitively, but link it explicitly to be safe.
 find_package(Threads REQUIRED)
 
 # ── Optional: OpenMP acceleration ────────────────────────────────────────────
@@ -172,6 +180,10 @@ endif()
 add_subdirectory(core)
 add_subdirectory(studio)
 
+if(OOC_PACKAGE)
+    include(cmake/Packaging.cmake)
+endif()
+
 # ── Tests ────────────────────────────────────────────────────────────────────
 #   ctest --test-dir <build>
 option(OOC_BUILD_TESTS "Build the C++ unit tests" ON)
@@ -185,8 +197,4 @@ if(OOC_BUILD_TESTS)
     # The test relies on assert(): keep it active in Release builds too.
     target_compile_options(test_cloud_analysis PRIVATE -UNDEBUG)
     add_test(NAME cloud_analysis COMMAND test_cloud_analysis)
-endif()
-
-if(OOC_PACKAGE)
-    include(cmake/Packaging.cmake)
 endif()

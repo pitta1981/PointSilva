@@ -86,3 +86,6 @@ __pycache__/
 # Local release dependencies and archives
 .deps/
 dist/
+
+# Claude working outputs (drafts, figures, tables)
+Claude outputs/

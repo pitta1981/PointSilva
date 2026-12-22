@@ -1,0 +1,3 @@
+// Windows: the icon shown by Explorer, the taskbar and the Alt-Tab list.
+// The lowest ID is the one Explorer picks for the executable.
+IDI_APPICON ICON "PointSilvaStudio.ico"

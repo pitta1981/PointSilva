@@ -1,4 +1,5 @@
 #include "MainWindow.h"
+#include "AboutDialog.h"
 #include "AlignDialog.h"
 #include "SourceExport.h"
 #include "SourceExportDialog.h"
@@ -2927,6 +2928,13 @@ void MainWindow::setupMenuBar()
 
     connect(colorByGroup_, &QActionGroup::triggered,
             this, &MainWindow::onColorByTriggered);
+
+    // ── Help ─────────────────────────────────────────────────────────────────
+    auto* helpMenu = menuBar()->addMenu("&Help");
+    auto* aboutAct = helpMenu->addAction("&About PointSilva Studio…", this, [this] {
+        AboutDialog(this).exec();
+    });
+    aboutAct->setMenuRole(QAction::AboutRole);   // macOS: in the application menu
 }
 
 // ── onColorByTriggered / refreshColorByMenu ──────────────────────────────────
