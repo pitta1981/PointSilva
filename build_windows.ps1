@@ -14,7 +14,10 @@ $buildType = if ($env:BUILD_TYPE) { $env:BUILD_TYPE } else { 'Release' }
 $qtVersion = if ($env:QT_VERSION) { $env:QT_VERSION } else { '6.10.2' }
 $vtkVersion = if ($env:VTK_VERSION) { $env:VTK_VERSION } else { '9.6.0' }
 $jobs = if ($env:BUILD_JOBS) { $env:BUILD_JOBS } else { '3' }
-if ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString() -ne 'X64') {
+# Windows PowerShell 5.1 may not expose RuntimeInformation.OSArchitecture.
+# Under WOW64, PROCESSOR_ARCHITEW6432 identifies the native architecture.
+$nativeArch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
+if ($nativeArch -ne 'AMD64') {
     throw 'Only Windows x64 is supported.'
 }
 $env:OOC_PDAL_PREFIX = "$PSScriptRoot/.deps/vcpkg/installed/release"
@@ -63,13 +66,51 @@ set(VCPKG_BUILD_TYPE release)
     }
     Invoke-Checked -Program cmake -Arguments @('-E', 'chdir', '.deps', 'cmake', '-E', 'tar', 'xf', 'onnxruntime-win-x64-1.23.2.zip')
 }
+function Initialize-Rust {
+    if (Get-Command cargo.exe -CommandType Application -ErrorAction SilentlyContinue) { return }
+    if (Test-Path "$HOME/.cargo/bin/cargo.exe") {
+        $env:PATH = "$HOME/.cargo/bin;$env:PATH"
+        return
+    }
+
+    # Run rustup directly without installing proxies or modifying the user PATH.
+    $root = "$PSScriptRoot/.deps/rust"
+    $env:CARGO_HOME = "$root/cargo"
+    $env:RUSTUP_HOME = "$root/rustup"
+    $toolchain = 'stable-x86_64-pc-windows-msvc'
+    $bin = "$env:RUSTUP_HOME/toolchains/$toolchain/bin"
+    if (!(Test-Path "$bin/cargo.exe") -or !(Test-Path "$bin/rustc.exe")) {
+        New-Item -ItemType Directory -Force $root | Out-Null
+        $rustup = "$root/rustup.exe"
+        $sha = '88d8258dcf6ae4f7a80c7d1088e1f36fa7025a1cfd1343731b4ee6f385121fc0'
+        if (!(Test-Path $rustup) -or (Get-FileHash $rustup -Algorithm SHA256).Hash -ne $sha) {
+            Invoke-Checked -Program curl.exe -Arguments @('--fail', '--location', '--retry', '3',
+                'https://static.rust-lang.org/rustup/archive/1.28.2/x86_64-pc-windows-msvc/rustup-init.exe',
+                '-o', "$rustup.part")
+            if ((Get-FileHash "$rustup.part" -Algorithm SHA256).Hash -ne $sha) {
+                throw 'Rustup checksum mismatch.'
+            }
+            Move-Item "$rustup.part" $rustup -Force
+        }
+        Invoke-Checked -Program $rustup -Arguments @('toolchain', 'install', $toolchain, '--profile', 'minimal', '--no-self-update')
+    }
+    $env:PATH = "$bin;$env:PATH"
+}
 if ($Phase -in @('all', 'build')) {
-    Invoke-Checked -Program cargo -Arguments @('--version')
-    $qtArgs = @()
-    if ($env:QT_ROOT_DIR) { $qtArgs += "-DQt6_DIR=$env:QT_ROOT_DIR/lib/cmake/Qt6" }
-    Invoke-Checked -Program cmake -Arguments (@('-S', '.', '-B', 'build-release', "-DCMAKE_BUILD_TYPE=$buildType", "-DOOC_DEPS_JOBS=$jobs", '-DOOC_PACKAGE=ON', '-DOOC_FETCH_DEPENDENCIES=ON', "-DOOC_QT_VERSION=$qtVersion", "-DOOC_VTK_VERSION=$vtkVersion",
-        "-DCMAKE_PREFIX_PATH=$env:OOC_PDAL_PREFIX;$env:QT_ROOT_DIR;$PSScriptRoot/build-release/_deps/install/qt-$qtVersion;$PSScriptRoot/build-release/_deps/install/vtk-$vtkVersion") + $qtArgs)
-    Invoke-Checked -Program cmake -Arguments @('--build', 'build-release', '--config', $buildType, '--parallel', $jobs)
+    $savedPath, $savedCargo, $savedRustup = $env:PATH, $env:CARGO_HOME, $env:RUSTUP_HOME
+    try {
+        # Qt bootstrap tools such as moc can link against vcpkg's PCRE2 DLL.
+        $env:PATH = "$PSScriptRoot\.deps\vcpkg\installed\release\bin;$env:PATH"
+        Initialize-Rust
+        Invoke-Checked -Program cargo -Arguments @('--version')
+        $qtArgs = @()
+        if ($env:QT_ROOT_DIR) { $qtArgs += "-DQt6_DIR=$env:QT_ROOT_DIR/lib/cmake/Qt6" }
+        Invoke-Checked -Program cmake -Arguments (@('-S', '.', '-B', 'build-release', "-DCMAKE_BUILD_TYPE=$buildType", "-DOOC_DEPS_JOBS=$jobs", '-DOOC_PACKAGE=ON', '-DOOC_FETCH_DEPENDENCIES=ON', "-DOOC_QT_VERSION=$qtVersion", "-DOOC_VTK_VERSION=$vtkVersion",
+            "-DCMAKE_PREFIX_PATH=$env:OOC_PDAL_PREFIX;$env:QT_ROOT_DIR;$PSScriptRoot/build-release/_deps/install/qt-$qtVersion;$PSScriptRoot/build-release/_deps/install/vtk-$vtkVersion") + $qtArgs)
+        Invoke-Checked -Program cmake -Arguments @('--build', 'build-release', '--config', $buildType, '--parallel', $jobs)
+    } finally {
+        $env:PATH, $env:CARGO_HOME, $env:RUSTUP_HOME = $savedPath, $savedCargo, $savedRustup
+    }
 }
 if ($Phase -in @('all', 'package')) {
     $config = 'build-release/CPackConfig.cmake'
