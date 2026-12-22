@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <cmath>
 #include <iomanip>
+#include <numbers>
 #include <sstream>
 
 // ── Rigid3d ──────────────────────────────────────────────────────────────────
@@ -76,7 +77,7 @@ bool Rigid3d::fromMatrix(const double m[16], Rigid3d& out)
 double Rigid3d::angleDeg() const
 {
     const double c = std::clamp((R[0][0] + R[1][1] + R[2][2] - 1.0) * 0.5, -1.0, 1.0);
-    return std::acos(c) * 180.0 / M_PI;
+    return std::acos(c) * 180.0 / std::numbers::pi;
 }
 
 double Rigid3d::translationNorm() const

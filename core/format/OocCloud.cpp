@@ -827,7 +827,7 @@ static size_t extractSorted(const PtsView& v, size_t n, const std::vector<int64_
 template <class F>
 static void runBlocks(size_t nb, F&& fn)
 {
-#if defined(_OPENMP)
+#if defined(_OPENMP) && _OPENMP >= 201511  // taskloop requires OpenMP 4.5
     if (nb > 1 && omp_in_parallel()) {
         auto* f = &fn;
 #pragma omp taskloop grainsize(1) firstprivate(f)
