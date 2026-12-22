@@ -55,11 +55,10 @@ TRIPLET
 fi
 if [[ "$phase" == all || "$phase" == build ]]; then
   cargo --version
-  qt_args=()
-  if [[ -n "${QT_ROOT_DIR:-}" ]]; then qt_args+=("-DQt6_DIR=$QT_ROOT_DIR/lib/cmake/Qt6"); fi
-  cmake -S . -B build-release -DCMAKE_BUILD_TYPE="$BUILD_TYPE" -DOOC_DEPS_JOBS="$BUILD_JOBS" -DOOC_PACKAGE=ON -DOOC_FETCH_DEPENDENCIES=ON -DOOC_QT_VERSION="$QT_VERSION" -DOOC_VTK_VERSION="$VTK_VERSION" \
-    -DCMAKE_PREFIX_PATH="$OOC_PDAL_PREFIX;${QT_ROOT_DIR:-};$root/build-release/_deps/install/qt-$QT_VERSION;$root/build-release/_deps/install/vtk-$VTK_VERSION" \
-    "${qt_args[@]}"
+  set -- -S . -B build-release -DCMAKE_BUILD_TYPE="$BUILD_TYPE" -DOOC_DEPS_JOBS="$BUILD_JOBS" -DOOC_PACKAGE=ON -DOOC_FETCH_DEPENDENCIES=ON -DOOC_QT_VERSION="$QT_VERSION" -DOOC_VTK_VERSION="$VTK_VERSION" \
+    -DCMAKE_PREFIX_PATH="$OOC_PDAL_PREFIX;${QT_ROOT_DIR:-};$root/build-release/_deps/install/qt-$QT_VERSION;$root/build-release/_deps/install/vtk-$VTK_VERSION"
+  if [[ -n "${QT_ROOT_DIR:-}" ]]; then set -- "$@" "-DQt6_DIR=$QT_ROOT_DIR/lib/cmake/Qt6"; fi
+  cmake "$@"
   cmake --build build-release --config "$BUILD_TYPE" --parallel "$BUILD_JOBS"
 fi
 if [[ "$phase" == all || "$phase" == package ]]; then
