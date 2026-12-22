@@ -37,7 +37,17 @@ function(ooc_add_dependency name repository tag prefix)
     set(_launcher)
     set(_configure_override)
     set(_patch)
+    set(_install_checks)
     if(DEP_QT)
+        if(APPLE)
+            # Qt otherwise strips external library paths from installed tools.
+            list(APPEND DEP_ARGS
+                -DQT_NO_DISABLE_CMAKE_INSTALL_RPATH_USE_LINK_PATH:BOOL=ON
+                -DCMAKE_INSTALL_RPATH_USE_LINK_PATH:BOOL=ON)
+            set(_install_checks
+                COMMAND "${prefix}/libexec/moc" -v
+                COMMAND "${prefix}/libexec/rcc" --version)
+        endif()
         if(APPLE AND OOC_QT_VERSION VERSION_EQUAL "6.10.2")
             set(_patch PATCH_COMMAND "${CMAKE_COMMAND}" "-DQT_SOURCE_DIR=<SOURCE_DIR>"
                 -P "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/PatchQtArmYield.cmake")
@@ -110,6 +120,7 @@ function(ooc_add_dependency name repository tag prefix)
         BUILD_COMMAND ${_launcher} "${CMAKE_COMMAND}" --build <BINARY_DIR>
             --config "$<CONFIG>" --parallel "${OOC_DEPS_JOBS}"
         INSTALL_COMMAND ${_launcher} "${CMAKE_COMMAND}" --install <BINARY_DIR> --config "$<CONFIG>"
+            ${_install_checks}
         DEPENDS ${DEP_DEPENDS}
         USES_TERMINAL_DOWNLOAD TRUE USES_TERMINAL_CONFIGURE TRUE
         USES_TERMINAL_BUILD TRUE USES_TERMINAL_INSTALL TRUE)
