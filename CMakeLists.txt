@@ -94,12 +94,17 @@ set(OOC_HAVE_OPENMP FALSE)
 if(OOC_ENABLE_OPENMP)
     if(APPLE)
         # Apple Clang ships without OpenMP; wire up Homebrew's libomp manually.
-        execute_process(
-            COMMAND brew --prefix libomp
-            OUTPUT_VARIABLE _libomp_prefix
-            OUTPUT_STRIP_TRAILING_WHITESPACE
-            ERROR_QUIET
-        )
+        # OOC_LIBOMP_PREFIX (environment) selects another copy, e.g. one built
+        # for an older macOS than Homebrew's, to package a portable release.
+        set(_libomp_prefix "$ENV{OOC_LIBOMP_PREFIX}")
+        if(NOT _libomp_prefix)
+            execute_process(
+                COMMAND brew --prefix libomp
+                OUTPUT_VARIABLE _libomp_prefix
+                OUTPUT_STRIP_TRAILING_WHITESPACE
+                ERROR_QUIET
+            )
+        endif()
         if(_libomp_prefix)
             set(OpenMP_C_FLAGS   "-Xpreprocessor -fopenmp -I${_libomp_prefix}/include")
             set(OpenMP_CXX_FLAGS "-Xpreprocessor -fopenmp -I${_libomp_prefix}/include")

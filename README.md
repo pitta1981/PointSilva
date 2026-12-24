@@ -22,20 +22,23 @@ Ready-to-run binaries for **Linux, macOS and Windows** are available in
 and download the archive for your operating system and CPU architecture from
 its **Assets** section.
 
-Extract the archive, then launch:
+**macOS** (Apple Silicon, macOS 14 or later): open the `.dmg` and drag
+PointSilva Studio onto **Applications**. The app is not notarized by Apple, so
+the first launch is blocked: open **System Settings → Privacy & Security** and
+click **Open Anyway** (needed once). The AI models are inside the app.
+
+**Linux and Windows**: extract the archive, then launch:
 
 | System | Application |
 |--------|-------------|
 | Linux | `bin/PointSilvaStudio` |
-| macOS | `PointSilvaStudio.app` |
 | Windows | `bin/PointSilvaStudio.exe` |
 
-The archives include the required libraries and AI models. Keep the extracted
+The packages include the required libraries and AI models. Keep the extracted
 files and directories together. For AI classification, select an ONNX file
 from the included `models` directory.
 
-Linux requires a graphical desktop and OpenGL drivers. The macOS application
-is ad-hoc signed and is not notarized by Apple.
+Linux requires a graphical desktop and OpenGL drivers.
 
 ## Storage backends
 

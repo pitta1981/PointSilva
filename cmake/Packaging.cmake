@@ -16,14 +16,24 @@ endif()
 if(APPLE)
     set_target_properties(PointSilvaStudio PROPERTIES MACOSX_BUNDLE TRUE
         MACOSX_BUNDLE_GUI_IDENTIFIER org.pointsilva.PointSilvaStudio
+        MACOSX_BUNDLE_BUNDLE_NAME "PointSilva Studio"
+        MACOSX_BUNDLE_SHORT_VERSION_STRING "${PROJECT_VERSION}"
+        MACOSX_BUNDLE_BUNDLE_VERSION "${PROJECT_VERSION}"
         INSTALL_RPATH "@executable_path/../Frameworks")
 endif()
 
 install(TARGETS PointSilvaStudio BUNDLE DESTINATION . COMPONENT Runtime
     RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR} COMPONENT Runtime)
-install(DIRECTORY "${CMAKE_SOURCE_DIR}/models" DESTINATION . COMPONENT Runtime
+# macOS: inside the bundle, so that dragging the app is the whole installation.
+if(APPLE)
+    set(_models_dir PointSilvaStudio.app/Contents/Resources)
+else()
+    set(_models_dir .)
+endif()
+install(DIRECTORY "${CMAKE_SOURCE_DIR}/models" DESTINATION ${_models_dir} COMPONENT Runtime
     FILES_MATCHING PATTERN "*.onnx" PATTERN "*.json")
-install(FILES "${CMAKE_SOURCE_DIR}/README.md" DESTINATION . COMPONENT Runtime)
+install(FILES "${CMAKE_SOURCE_DIR}/README.md" "${CMAKE_SOURCE_DIR}/LICENSE"
+    "${CMAKE_SOURCE_DIR}/LICENSING.md" DESTINATION . COMPONENT Runtime)
 if(UNIX AND NOT APPLE)
     # Launcher entry and icon theme, to be copied under ~/.local/share (or
     # /usr/share) by whoever installs the archive.
@@ -105,7 +115,11 @@ endif()
 set(CPACK_PACKAGE_NAME PointSilvaStudio)
 set(CPACK_PACKAGE_FILE_NAME "PointSilvaStudio-${CMAKE_SYSTEM_NAME}-${CMAKE_SYSTEM_PROCESSOR}")
 set(CPACK_INSTALL_CMAKE_PROJECTS "${CMAKE_BINARY_DIR};${CMAKE_PROJECT_NAME};Runtime;/")
-if(WIN32 OR APPLE)
+if(APPLE)
+    # Disk image with the app next to a shortcut to /Applications.
+    set(CPACK_GENERATOR DragNDrop)
+    set(CPACK_DMG_VOLUME_NAME "PointSilva Studio")
+elseif(WIN32)
     set(CPACK_GENERATOR ZIP)
 else()
     set(CPACK_GENERATOR TGZ)

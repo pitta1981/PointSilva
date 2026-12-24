@@ -21,7 +21,7 @@ if(CMAKE_GENERATOR MATCHES "Ninja|Makefiles")
 endif()
 foreach(_var IN ITEMS CMAKE_TOOLCHAIN_FILE CMAKE_C_COMPILER CMAKE_CXX_COMPILER
         CMAKE_OSX_ARCHITECTURES CMAKE_OSX_DEPLOYMENT_TARGET CMAKE_OSX_SYSROOT
-        CMAKE_MSVC_RUNTIME_LIBRARY)
+        CMAKE_MSVC_RUNTIME_LIBRARY CMAKE_IGNORE_PREFIX_PATH)
     if(DEFINED ${_var} AND NOT "${${_var}}" STREQUAL "")
         string(REPLACE ";" "|" _value "${${_var}}")
         list(APPEND _common_args "-D${_var}:STRING=${_value}")

@@ -279,6 +279,39 @@ bool askOocBuildParams(QWidget* parent, OocBuildParams& params,
 
 // ── Constructor ───────────────────────────────────────────────────────────────
 
+#ifdef HAVE_ONNXRUNTIME
+#include <QCoreApplication>
+#include <QDir>
+#include <QFileDialog>
+#include <QFileInfo>
+#include <QInputDialog>
+
+// Asks for a KPConv model. A packaged macOS app carries its models inside the
+// bundle, where a file panel does not lead: those are offered by name first.
+// Empty result: cancelled.
+static QString chooseKPConvModel(QWidget* parent, const QString& current)
+{
+    QString startDir = current.isEmpty() ? QDir::homePath() : QFileInfo(current).path();
+#ifdef Q_OS_MACOS
+    const QDir bundled(QCoreApplication::applicationDirPath() + "/../Resources/models");
+    QStringList names = bundled.entryList({"*.onnx"}, QDir::Files, QDir::Name);
+    if (!names.isEmpty()) {
+        const QString other = "Other file…";
+        const int selected = qMax(0, int(names.indexOf(QFileInfo(current).fileName())));
+        names << other;
+        bool ok = false;
+        const QString name = QInputDialog::getItem(
+            parent, "Select KPConv ONNX model", "Model:", names, selected, false, &ok);
+        if (!ok) return {};
+        if (name != other) return QDir::cleanPath(bundled.absoluteFilePath(name));
+    }
+#endif
+    return QFileDialog::getOpenFileName(
+        parent, "Select KPConv ONNX model", startDir,
+        "ONNX model (*.onnx);;All files (*)");
+}
+#endif
+
 MainWindow::MainWindow(const QString& oocPath, QWidget* parent)
     : QMainWindow(parent)
 {
@@ -2402,11 +2435,7 @@ void MainWindow::onKPConvToggled(bool on)
     QString modelPath = settings.value("kpconv/modelPath").toString();
 
     if (modelPath.isEmpty() || !QFileInfo::exists(modelPath)) {
-        modelPath = QFileDialog::getOpenFileName(
-            this,
-            "Select KPConv ONNX model",
-            modelPath.isEmpty() ? QDir::homePath() : QFileInfo(modelPath).path(),
-            "ONNX model (*.onnx);;All files (*)");
+        modelPath = chooseKPConvModel(this, modelPath);
         if (modelPath.isEmpty()) {
             // User cancelled — uncheck the button
             if (kpconvBtn_) kpconvBtn_->setChecked(false);
@@ -2862,10 +2891,7 @@ void MainWindow::setupMenuBar()
     fileMenu->addAction("Set AI model (KPConv)…", this, [this] {
         QSettings settings;   // organisation / application set in main()
         QString current = settings.value("kpconv/modelPath").toString();
-        QString path = QFileDialog::getOpenFileName(
-            this, "Select KPConv ONNX model",
-            current.isEmpty() ? QDir::homePath() : QFileInfo(current).path(),
-            "ONNX model (*.onnx);;All files (*)");
+        const QString path = chooseKPConvModel(this, current);
         if (!path.isEmpty()) {
             settings.setValue("kpconv/modelPath", path);
             if (kpconvClassifier_) kpconvClassifier_->setModelPath(path);

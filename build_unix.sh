@@ -41,6 +41,15 @@ set(VCPKG_CMAKE_SYSTEM_NAME $system)
 TRIPLET
   if [[ "$system" == Darwin ]]; then
     echo 'set(VCPKG_LINKER_FLAGS "-Wl,-headerpad_max_install_names")' >> .deps/triplets/release.cmake
+    # vcpkg cleans the environment: the minimum macOS must be set in the triplet.
+    if [[ -n "${MACOSX_DEPLOYMENT_TARGET:-}" ]]; then
+      echo "set(VCPKG_OSX_DEPLOYMENT_TARGET $MACOSX_DEPLOYMENT_TARGET)" >> .deps/triplets/release.cmake
+    fi
+    # An SDK newer than the target can make configure checks pick up functions
+    # that older systems lack (curl: pipe2 with the macOS 27 SDK).
+    if [[ -n "${SDKROOT:-}" ]]; then
+      echo "set(VCPKG_OSX_SYSROOT $SDKROOT)" >> .deps/triplets/release.cmake
+    fi
   fi
   .deps/vcpkg/bootstrap-vcpkg.sh -disableMetrics
   .deps/vcpkg/vcpkg install 'pdal[core]:release' --overlay-triplets="$root/.deps/triplets" --disable-metrics
@@ -58,6 +67,8 @@ if [[ "$phase" == all || "$phase" == build ]]; then
   set -- -S . -B build-release -DCMAKE_BUILD_TYPE="$BUILD_TYPE" -DOOC_DEPS_JOBS="$BUILD_JOBS" -DOOC_PACKAGE=ON -DOOC_FETCH_DEPENDENCIES=ON -DOOC_QT_VERSION="$QT_VERSION" -DOOC_VTK_VERSION="$VTK_VERSION" \
     -DCMAKE_PREFIX_PATH="$OOC_PDAL_PREFIX;${QT_ROOT_DIR:-};$root/build-release/_deps/install/qt-$QT_VERSION;$root/build-release/_deps/install/vtk-$VTK_VERSION"
   if [[ -n "${QT_ROOT_DIR:-}" ]]; then set -- "$@" "-DQt6_DIR=$QT_ROOT_DIR/lib/cmake/Qt6"; fi
+  # e.g. /opt/homebrew, to keep its libraries out of a portable package.
+  if [[ -n "${OOC_IGNORE_PREFIX:-}" ]]; then set -- "$@" "-DCMAKE_IGNORE_PREFIX_PATH=$OOC_IGNORE_PREFIX"; fi
   cmake "$@"
   cmake --build build-release --config "$BUILD_TYPE" --parallel "$BUILD_JOBS"
 fi

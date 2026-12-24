@@ -32,7 +32,9 @@
 #include <QFuture>
 #include <QFile>
 #include <QRegularExpression>
+#include <QDir>
 #include <QSettings>
+#include <QStandardPaths>
 #include <array>
 #include <random>
 #include <cmath>
@@ -1383,7 +1385,12 @@ int main(int argc, char* argv[])
         } else if (chosen.isEmpty()) {
             // Utente ha annullato il dialog: invece di uscire, genera (se non
             // già presente) e apre una nuvola sintetica dimostrativa.
-            oocPath = "demo.ooc";
+            // Nella cartella dati dell'utente: aperta dal Finder, l'app ha
+            // "/" come cartella corrente, dove non si può scrivere.
+            const QString dataDir =
+                QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
+            QDir().mkpath(dataDir);
+            oocPath = QDir(dataDir).filePath("demo.ooc");
             if (!QFileInfo::exists(oocPath)) {
                 if (splash) {
                     splash->setProgress(-1, "Generating the demo cloud…");

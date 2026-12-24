@@ -134,6 +134,7 @@ jobs:
           name: binary-${{ runner.os }}-${{ runner.arch }}
           path: |
             dist/*.zip
+            dist/*.dmg
             dist/*.tar.gz
           if-no-files-found: error
           compression-level: 0
